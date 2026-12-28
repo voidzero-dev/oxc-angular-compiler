@@ -12,13 +12,15 @@ A high-performance, Rust-based Angular compiler for Node.js. Provides both a sta
   `typeCheck` of the Vite plugin
 - **Cross-file elision** - Type-only import and export detection and removal
 - **Drop-in replacement** - Compatible API with @angular/compiler-cli
+- **Migration** - [A guide](#migrating-from-the-angular-cli) for projects of the Angular CLI, and a
+  skill that lets a coding agent do it
 
 ## Installation
 
 ```bash
-npm install @oxc-angular/vite
+npm install -D @oxc-angular/vite vite
 # or
-pnpm add @oxc-angular/vite
+pnpm add -D @oxc-angular/vite vite
 ```
 
 ## Quick Start
@@ -26,7 +28,7 @@ pnpm add @oxc-angular/vite
 ### Vite Plugin
 
 ```typescript
-// vite.config.ts
+// vite.config.mts
 
 import { angular } from '@oxc-angular/vite'
 import { defineConfig } from 'vite'
@@ -34,12 +36,17 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [
     angular({
-      tsconfig: './tsconfig.json',
-      sourceMap: true,
+      // The tsconfig that names the files of the app
+      tsconfig: 'tsconfig.app.json',
+      // Type errors, those of templates too, in the terminal, over the page and in builds
+      typeCheck: true,
     }),
   ],
 })
 ```
+
+Vite starts from an `index.html` in the root of the project, which loads `/src/main.ts` and the global
+styles. For a project of the Angular CLI, see [the guide](#migrating-from-the-angular-cli).
 
 ### Standalone Transformer
 
@@ -53,6 +60,143 @@ const result = await transformAngularFile(sourceCode, 'app.component.ts', {
 
 // Compile a template only
 const template = await compileTemplate('<div>{{ title }}</div>', 'AppComponent', 'app.component.ts')
+```
+
+## Migrating from the Angular CLI
+
+For Angular 19 and later. The code of the app stays as it is. `ng generate` and `ng update` go on
+working, so `angular.json` stays too. Until you remove `@angular/build`, `ng build` and `ng test` work
+next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do all of it for you.
+
+### A normal project
+
+1. Install the plugin and Vite. With SCSS files add `sass@^1`, which came with the CLI:
+
+   ```bash
+   npm install -D @oxc-angular/vite vite@^8 sass@^1
+   ```
+
+2. Copy `src/index.html` to the root of the project. Vite starts there, and needs the `styles` and the
+   entry point of `angular.json` in it:
+
+   ```html
+   <!doctype html>
+   <html lang="en">
+     <head>
+       <meta charset="utf-8" />
+       <title>Shop</title>
+       <base href="/" />
+       <link rel="stylesheet" href="/src/styles.scss" />
+     </head>
+     <body>
+       <app-root></app-root>
+       <script type="module" src="/src/main.ts"></script>
+     </body>
+   </html>
+   ```
+
+3. Write `vite.config.mts`. `test` is for Vitest, which `ng new` installs since Angular 21:
+
+   ```typescript
+   import { angular } from '@oxc-angular/vite'
+   import { defineConfig } from 'vitest/config'
+
+   export default defineConfig({
+     plugins: [
+       angular({
+         tsconfig: 'tsconfig.app.json',
+         // Type errors, those of templates too: in the terminal, over the page, and as a failed build
+         typeCheck: true,
+         strictInjectionParameters: true,
+       }),
+     ],
+     // `paths` and `baseUrl` of the tsconfig
+     resolve: { tsconfigPaths: true },
+     server: { port: 4200 },
+     // The folder of the CLI, so that a deployment finds the files
+     build: { outDir: 'dist/shop/browser' },
+     test: {
+       globals: true,
+       environment: 'jsdom',
+       include: ['src/**/*.{spec,test}.ts'],
+       setupFiles: ['src/test-setup.ts'],
+       // Only for Vitest 5: its cache does not notice an edit of a template or stylesheet
+       fsModuleCache: false,
+     },
+   })
+   ```
+
+4. Write `src/test-setup.ts`, add it to `exclude` in `tsconfig.app.json` and to `include` in
+   `tsconfig.spec.json`:
+
+   ```typescript
+   import { getTestBed } from '@angular/core/testing'
+   import { BrowserTestingModule, platformBrowserTesting } from '@angular/platform-browser/testing'
+
+   getTestBed().initTestEnvironment(BrowserTestingModule, platformBrowserTesting(), {
+     errorOnUnknownElements: true,
+     errorOnUnknownProperties: true,
+   })
+   ```
+
+   Specs for Karma can wait: `ng test` still runs them.
+
+5. Change the scripts in `package.json`. Vitest checks no types, so `oxc-ngc` does that for the specs:
+
+   ```json
+   "start": "vite",
+   "build": "vite build",
+   "preview": "vite preview",
+   "test": "oxc-ngc -p tsconfig.spec.json && vitest run"
+   ```
+
+Scripts and styles are now in `assets/` and have other names. If the server has cache rules for
+`main-*.js`, change them.
+
+### The options of `angular.json`
+
+| `angular.json`                          | Vite                                                                                                                                                                |
+| --------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `styles`                                | `<link rel="stylesheet" href="/src/styles.scss" />` in `index.html`                                                                                                 |
+| `polyfills`                             | The first imports of `src/main.ts`, such as `import 'zone.js'`                                                                                                      |
+| `assets`                                | Nothing for `public`. Other folders: `vite-plugin-static-copy`                                                                                                      |
+| `outputPath`                            | `build.outDir`. The CLI adds `browser` to it, Vite does not                                                                                                         |
+| `fileReplacements`                      | `angular({ fileReplacements })`. In `defineConfig(({ mode }) => ({ … }))`, `mode` is `production` in a build, `development` in the dev server, and `test` in Vitest |
+| `configurations`, `ng build -c staging` | `vite build --mode staging`                                                                                                                                         |
+| `define`                                | `define`                                                                                                                                                            |
+| `inlineStyleLanguage`                   | `angular({ inlineStylesExtension: 'scss' })`                                                                                                                        |
+| `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`                                                                                                                            |
+| `baseHref`                              | `<base href="%BASE_URL%" />` and `vite build --base=/shop/`                                                                                                         |
+| `proxyConfig`                           | `server.proxy`. Vite knows no globs, and `pathRewrite` is `rewrite`                                                                                                 |
+| `server`, `ssr`, `outputMode`           | A server environment and `angular({ outputMode })`, see [the config](skills/migrate-from-angular-cli/references/ssr.md#config)                                      |
+| `localize`                              | [One build per locale](skills/migrate-from-angular-cli/references/i18n.md), with a small plugin in the project                                                      |
+| `serviceWorker`                         | [A script after the build](skills/migrate-from-angular-cli/references/service-worker.md)                                                                            |
+| Several projects, libraries             | [One Vite config per app](skills/migrate-from-angular-cli/references/workspaces.md). ng-packagr can stay                                                            |
+
+[All options](skills/migrate-from-angular-cli/references/angular-json.md), and
+[tests with zone.js, Karma or Jasmine](skills/migrate-from-angular-cli/references/tests.md).
+
+### What has no equivalent
+
+- `security.autoCsp`, budgets other than `initial`, and inlined Google Fonts.
+- `ng e2e`, `ng deploy` and other targets that start the build of `angular.json`: they still use the CLI.
+- Builders of others, such as `@angular-builders/custom-webpack`, and Native or Module Federation: what they
+  do has to be done again in Vite. Nx was only tried in its folder layout.
+
+### With a coding agent
+
+The package has a skill for this, in the [Agent Skills](https://agentskills.io) format. It tells an agent how to
+take stock of a project, migrate it step by step, and prove that the result does the same. Install the plugin,
+and tell your agent:
+
+> Migrate this project from the Angular CLI to Vite. Follow
+> `node_modules/@oxc-angular/vite/skills/migrate-from-angular-cli/SKILL.md`.
+
+Or put the skill where agents look for skills, from the installed package or from this repository:
+
+```bash
+npx skills sync
+npx skills add voidzero-dev/oxc-angular-compiler
 ```
 
 ## API Reference
@@ -379,12 +523,15 @@ interface PluginOptions {
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
   // `useDefineForClassFields: false` applies. Of its angularCompilerOptions,
   // only strictTemplates and fullTemplateTypeCheck are applied (see above); see
-  // strictInjectionParameters and strictStandalone below.
+  // strictInjectionParameters and strictStandalone below. `typeCheck` reads
+  // the other checks too, such as extendedDiagnostics.
   // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
   // `customConditions`, from the referenced project that includes the file
-  // when it only lists `references` (as ng new's tsconfig.json). Without
+  // when it only lists `references` (as ng new's tsconfig.json). For Vite to
+  // resolve the imports of the app through them, in dev and in Vitest, set
+  // its `resolve.tsconfigPaths: true`. Without
   // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
   // it exists (Vite's own tsconfig is then left as it is)
   // The dev server restarts when a value that the output depends on changes in
@@ -1227,6 +1374,7 @@ Pre-built binaries for:
 
 - Node.js 20.19.0+ or 22.12.0+
 - Vite 8.0.0+ (for Vite plugin)
+- Angular 19.0+
 
 ## Development
 
