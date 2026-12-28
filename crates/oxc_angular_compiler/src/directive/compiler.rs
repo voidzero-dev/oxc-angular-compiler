@@ -307,12 +307,15 @@ fn build_base_directive_fields<'a>(
         ));
     }
 
-    // standalone: false (only if not standalone, since true is default)
-    if !metadata.is_standalone {
+    // standalone: only if it isn't the runtime's default (true from v19, false before)
+    if metadata.is_standalone != angular_version.is_none_or(|v| v.supports_implicit_standalone()) {
         entries.push(LiteralMapEntry::new(
             Ident::from("standalone"),
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value: LiteralValue::Boolean(false), source_span: None },
+                LiteralExpr {
+                    value: LiteralValue::Boolean(metadata.is_standalone),
+                    source_span: None,
+                },
                 &allocator,
             )),
             false,

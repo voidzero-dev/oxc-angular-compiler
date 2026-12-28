@@ -242,13 +242,16 @@ fn generate_cmp_definition<'a>(
         ));
     }
 
-    // 11. standalone: false - only emit when NOT standalone (true is the default in Angular v17+)
+    // 11. standalone - only if it isn't the runtime's default (true from v19, false before)
     // Per Angular compiler.ts lines 96-98 (baseDirectiveFields)
-    if !metadata.standalone {
+    if metadata.standalone != options.implicit_standalone() {
         entries.push(LiteralMapEntry::new(
             Ident::from("standalone"),
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value: LiteralValue::Boolean(false), source_span: None },
+                LiteralExpr {
+                    value: LiteralValue::Boolean(metadata.standalone),
+                    source_span: None,
+                },
                 &allocator,
             )),
             false,

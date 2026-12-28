@@ -65,6 +65,7 @@ pub struct FullPipeDefinition<'a> {
 ///
 /// * `allocator` - Memory allocator
 /// * `metadata` - Pipe R3 metadata (already converted from decorator metadata)
+/// * `angular_version` - The version of the runtime (`None` for the latest)
 ///
 /// # Returns
 ///
@@ -87,7 +88,7 @@ pub struct FullPipeDefinition<'a> {
 ///   pure: false
 /// });
 ///
-/// // Non-standalone pipe (for v18 and earlier or explicit standalone: false):
+/// // Non-standalone pipe (v18 and earlier write `standalone: true` for a standalone one instead):
 /// LegacyPipe.ɵpipe = /*@__PURE__*/ i0.ɵɵdefinePipe({
 ///   name: "legacy",
 ///   type: LegacyPipe,
@@ -99,8 +100,10 @@ pub fn generate_pipe_definition<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
     metadata: &R3PipeMetadata<'a>,
+    angular_version: Option<crate::AngularVersion>,
 ) -> PipeDefinition<'a> {
-    let result = compile_pipe(allocator, core_namespace, metadata);
+    let implicit_standalone = angular_version.is_none_or(|v| v.supports_implicit_standalone());
+    let result = compile_pipe(allocator, core_namespace, metadata, implicit_standalone);
     PipeDefinition { pipe_definition: result.expression }
 }
 
@@ -113,6 +116,7 @@ pub fn generate_pipe_definition<'a>(
 ///
 /// * `allocator` - Memory allocator
 /// * `metadata` - Pipe metadata extracted from `@Pipe` decorator
+/// * `angular_version` - The version of the runtime (`None` for the latest)
 ///
 /// # Returns
 ///
@@ -122,9 +126,10 @@ pub fn generate_pipe_definition_from_decorator<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
     metadata: &PipeMetadata<'a>,
+    angular_version: Option<crate::AngularVersion>,
 ) -> Option<PipeDefinition<'a>> {
     let r3_metadata = metadata.to_r3_metadata(allocator)?;
-    Some(generate_pipe_definition(allocator, core_namespace, &r3_metadata))
+    Some(generate_pipe_definition(allocator, core_namespace, &r3_metadata, angular_version))
 }
 
 /// Generate both ɵpipe and ɵfac definitions from pipe decorator metadata.
@@ -159,8 +164,9 @@ pub fn generate_full_pipe_definition_from_decorator<'a>(
     match compilation_mode {
         CompilationMode::Full => {
             let fac_definition = generate_pipe_fac(allocator, core_namespace, metadata);
-            let pipe_result = compile_pipe(allocator, core_namespace, &r3_metadata);
-            Some(FullPipeDefinition { pipe_definition: pipe_result.expression, fac_definition })
+            let PipeDefinition { pipe_definition } =
+                generate_pipe_definition(allocator, core_namespace, &r3_metadata, angular_version);
+            Some(FullPipeDefinition { pipe_definition, fac_definition })
         }
         CompilationMode::Partial => {
             let fac_definition =
@@ -249,7 +255,7 @@ mod tests {
             .is_standalone(true)
             .build();
 
-        let definition = generate_pipe_definition(&allocator, "i0", &metadata);
+        let definition = generate_pipe_definition(&allocator, "i0", &metadata, None);
 
         let emitter = JsEmitter::new();
         let js = emitter.emit_expression(&definition.pipe_definition);
@@ -282,7 +288,7 @@ mod tests {
             .is_standalone(true)
             .build();
 
-        let definition = generate_pipe_definition(&allocator, "i0", &metadata);
+        let definition = generate_pipe_definition(&allocator, "i0", &metadata, None);
 
         let emitter = JsEmitter::new();
         let js = emitter.emit_expression(&definition.pipe_definition);
@@ -306,7 +312,7 @@ mod tests {
             .is_standalone(false)
             .build();
 
-        let definition = generate_pipe_definition(&allocator, "i0", &metadata);
+        let definition = generate_pipe_definition(&allocator, "i0", &metadata, None);
 
         let emitter = JsEmitter::new();
         let js = emitter.emit_expression(&definition.pipe_definition);
@@ -332,7 +338,7 @@ mod tests {
             .is_standalone(true)
             .build();
 
-        let definition = generate_pipe_definition(&allocator, "i0", &metadata);
+        let definition = generate_pipe_definition(&allocator, "i0", &metadata, None);
 
         // The pipe_definition should be an InvokeFunction with pure=true
         match &definition.pipe_definition {

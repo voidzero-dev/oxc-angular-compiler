@@ -475,7 +475,9 @@ export interface PluginOptions {
    * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
    * `platformBrowserDynamic()`, which loads it, is not replaced by
    * `platformBrowser()` then, nor in dev with an entry in
-   * `optimizeDeps.exclude`.
+   * `optimizeDeps.exclude`. A package that is compiled in full mode doesn't need
+   * the JIT compiler, but its NgModules then export nothing to the components of
+   * the app, as only the linker keeps that.
    *
    * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
    * linker also skips packages listed there, matched by their node_modules or
