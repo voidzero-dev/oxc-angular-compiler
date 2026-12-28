@@ -1,0 +1,843 @@
+/** The option `typeCheck`: what a build, a build that watches and the dev server do with errors. */
+import type { ChildProcess } from 'node:child_process'
+import { existsSync, readFileSync, symlinkSync } from 'node:fs'
+import { createServer as createHttpServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { join } from 'node:path'
+
+import { rolldown, watch } from 'rolldown'
+import {
+  build,
+  createBuilder,
+  createLogger,
+  createServer,
+  type InlineConfig,
+  type Plugin,
+  type Rolldown,
+  type ViteDevServer,
+} from 'vite'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import type { TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
+import { createProject as createFiles, type TypeCheckProject } from './type-check-project.js'
+
+// The builds and servers of one test can take seconds on a busy machine.
+const TIMEOUT = 60_000
+// For what a test waits for, so that it tells what did not come.
+const WAIT = TIMEOUT / 2
+vi.setConfig({ testTimeout: TIMEOUT })
+
+const FAKE = new URL('./fixtures/type-check-plugin-worker.mjs', import.meta.url)
+
+const checkers = vi.hoisted(() => ({
+  isLoaded: false,
+  /** All that a test started, and their processes. */
+  started: [] as TypeCheckProcess[],
+  processes: [] as ChildProcess[],
+  /** The script that they run instead of that of the package. */
+  script: undefined as URL | undefined,
+}))
+
+vi.mock('../vite-plugin/utils/type-check-process.js', async (importOriginal) => {
+  const original =
+    await importOriginal<typeof import('../vite-plugin/utils/type-check-process.js')>()
+  checkers.isLoaded = true
+  return {
+    ...original,
+    TypeCheckProcess: class extends original.TypeCheckProcess {
+      constructor(...[options, output]: ConstructorParameters<typeof original.TypeCheckProcess>) {
+        super(options, output, checkers.script)
+        checkers.started.push(this)
+      }
+    },
+  }
+})
+
+vi.mock('node:child_process', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:child_process')>()
+  return {
+    ...original,
+    fork: (...args: Parameters<typeof original.fork>) => {
+      const child = original.fork(...args)
+      checkers.processes.push(child)
+      return child
+    },
+  }
+})
+
+// As on a machine with four cores.
+vi.mock('node:os', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('node:os')>()),
+  availableParallelism: () => 4,
+}))
+
+beforeEach(() => {
+  checkers.started.length = 0
+  checkers.processes.length = 0
+  checkers.script = undefined
+})
+
+/** The processes that have not ended. */
+const processes = () =>
+  checkers.processes.filter(({ exitCode, signalCode }) => exitCode === null && signalCode === null)
+
+/** Waits until there are so many processes. */
+const hasProcesses = (count: number) =>
+  vi.waitFor(() => expect(processes().length).toBe(count), WAIT)
+
+function createProject(files?: Record<string, string>): TypeCheckProject {
+  const project = createFiles(files)
+  // Before its directory is removed, which fails if something is written there then.
+  onTestFinished(() => hasProcesses(0), TIMEOUT)
+  return project
+}
+
+/** A project that the fake type checker checks. */
+interface FakeProject extends TypeCheckProject {
+  /** Says how checks end from now on, see the script. */
+  setResult: (result: object) => void
+  /** What each check was told. */
+  checks: () => {
+    options?: object
+    changes: { changed?: string[]; isIncomplete?: boolean }[]
+  }[]
+}
+
+const ERROR = { errorCount: 1, text: 'src/app.ts:1:1 - error TS1: Wrong' }
+
+function createFakeProject(result: object = {}): FakeProject {
+  checkers.script = FAKE
+  const project = createProject()
+  const setResult = (result: object) => project.write('check.json', JSON.stringify(result))
+  setResult(result)
+  return {
+    ...project,
+    setResult,
+    checks: () => {
+      if (!existsSync(project.path('checks.txt'))) return []
+      const lines = readFileSync(project.path('checks.txt'), 'utf8').trim().split('\n')
+      return lines.map((line) => JSON.parse(line))
+    },
+  }
+}
+
+/** A logger that keeps what is about types. */
+function createLog() {
+  const log: string[] = []
+  const logger = createLogger('silent')
+  for (const type of ['info', 'warn', 'error'] as const) {
+    logger[type] = (message) => {
+      if (message.includes('Type checking') || message.includes('type checker')) {
+        log.push(`${type}: ${message}`)
+      }
+    }
+  }
+  return { log, logger }
+}
+
+const external = [/^@angular\//]
+
+function plugins({ tsconfig, root }: TypeCheckProject, options: PluginOptions = {}) {
+  return angular({ typeCheck: true, tsconfig, workspaceRoot: root, zoneless: true, ...options })
+}
+
+function buildConfig(project: TypeCheckProject, options?: PluginOptions) {
+  const { log, logger } = createLog()
+  return {
+    log,
+    config: {
+      root: project.root,
+      configFile: false,
+      logLevel: 'silent',
+      customLogger: logger,
+      plugins: [plugins(project, options)],
+      build: { minify: false, rolldownOptions: { input: project.path('src/app.ts'), external } },
+    } satisfies InlineConfig,
+  }
+}
+
+/** A project whose `environment.ts` can be replaced with an `environment.prod.ts`. */
+function createProjectWithEnvironment() {
+  const project = createProject({
+    'src/environment.ts': "export const environment = { user: 'Ada' }",
+  })
+  project.edit('src/app.ts', 'import', "import { environment } from './environment'\nimport")
+  project.edit('src/app.ts', "signal('Ada')", 'signal(environment.user)')
+  const fileReplacements = [{ replace: 'src/environment.ts', with: 'src/environment.prod.ts' }]
+  return { project, fileReplacements }
+}
+
+const hooksOf = (options: PluginOptions) =>
+  angular(options).find(({ name }) => name === '@oxc-angular/vite-type-check')
+
+describe('without a check', () => {
+  // The first test of this file.
+  it('is not there if the option is off', async () => {
+    const project = createProject()
+    project.edit('src/app.html', 'user()', 'count')
+    const { config } = buildConfig(project, { typeCheck: undefined })
+    expect(hooksOf({})).toBeUndefined()
+    await build(config)
+    expect(checkers.isLoaded).toBe(false)
+  })
+
+  it('does not check in Vitest and `vite preview`', () => {
+    const apply = hooksOf({ typeCheck: true })!.apply as Extract<Plugin['apply'], Function>
+    const env = { command: 'serve', mode: 'test' } as const
+    expect(apply({ plugins: [] }, env)).toBe(true)
+    expect(apply({ plugins: [[{ name: 'vitest' }]] }, env)).toBe(false)
+    expect(apply({ plugins: [] }, { ...env, isPreview: true })).toBe(false)
+  })
+})
+
+describe('build', () => {
+  it('fails for an error in a template and writes nothing', async () => {
+    const project = createProject({ 'dist/old.txt': '' })
+    project.edit('src/app.html', 'user()', 'count')
+    const { config, log } = buildConfig(project)
+    await expect(build(config)).rejects.toThrow(
+      /Type checking: 1 error\.\n\nsrc\/app\.html:2:12 - error TS2322: /,
+    )
+    expect(existsSync(project.path('dist/old.txt'))).toBe(true)
+
+    project.edit('src/app.html', 'count', 'user()')
+    log.length = 0
+    await build(config)
+    expect(existsSync(project.path('dist/old.txt'))).toBe(false)
+    expect(log).toEqual([])
+    expect(checkers.started).toHaveLength(2)
+    await hasProcesses(0)
+  })
+
+  it('checks the files that replace others', async () => {
+    const { project, fileReplacements } = createProjectWithEnvironment()
+    project.write('src/environment.prod.ts', 'export const environment = { user: undefined }')
+    await build(buildConfig(project).config)
+    await expect(build(buildConfig(project, { fileReplacements }).config)).rejects.toThrow(
+      /1 error\.\n\nsrc\/app\.html:2:12 - error TS2322: Type 'undefined' is not assignable to type 'string'/,
+    )
+  })
+
+  // The browser compiles the templates then, and `ngc` does not check them either.
+  it('checks only the code with `jit`', async () => {
+    const project = createProject()
+    project.edit('src/app.html', 'user()', 'nobody')
+    const run = () => build(buildConfig(project, { jit: true }).config)
+    await run()
+    project.edit('src/app.ts', 'count = 1', "count: number = '1'")
+    await expect(run()).rejects.toThrow(/1 error\.\n\nsrc\/app\.ts:11:12 - error TS2322: /)
+  })
+
+  /** `config` for a client and a server. */
+  const withServer = (project: TypeCheckProject, config: InlineConfig, isParallel: boolean) =>
+    ({
+      ...config,
+      builder: isParallel
+        ? {
+            buildApp: async (builder) => {
+              await Promise.all(Object.values(builder.environments).map((it) => builder.build(it)))
+            },
+          }
+        : {},
+      environments: {
+        client: { build: { outDir: 'dist/client' } },
+        ssr: { build: { outDir: 'dist/server' } },
+      },
+    }) satisfies InlineConfig
+
+  it.each([false, true])('checks once for all environments (parallel: %s)', async (isParallel) => {
+    const warning = 'src/app.ts:1:1 - warning NG1: Strange'
+    const project = createFakeProject({ warningCount: 1, text: warning })
+    const { config, log } = buildConfig(project)
+    const builder = await createBuilder(withServer(project, config, isParallel))
+    await builder.buildApp()
+    expect(existsSync(project.path('dist/server'))).toBe(true)
+    expect(log).toEqual([expect.stringContaining(`Type checking: 1 warning.\n\n${warning}`)])
+    expect(project.checks()).toHaveLength(1)
+  })
+
+  // Who waits for all of them at once, as tsdown does for its formats, shows one of the errors.
+  it('has the errors in each build that fails', async () => {
+    const project = createFakeProject(ERROR)
+    const { config } = buildConfig(project)
+    let results: PromiseSettledResult<unknown>[] = []
+    const builder = await createBuilder({
+      ...withServer(project, config, true),
+      builder: {
+        buildApp: async (builder) => {
+          const builds = Object.values(builder.environments).map((it) => builder.build(it))
+          results = await Promise.allSettled(builds)
+        },
+      },
+    })
+    await expect(builder.buildApp()).rejects.toThrow(ERROR.text)
+    const failed = {
+      status: 'rejected',
+      reason: expect.objectContaining({ message: expect.stringContaining(ERROR.text) }),
+    }
+    expect(results).toEqual([failed, failed])
+    expect(project.checks()).toHaveLength(1)
+  })
+
+  it('checks once for all formats of a library', async () => {
+    const project = createFakeProject()
+    const { config } = buildConfig(project)
+    const lib = { entry: project.path('src/app.ts'), formats: ['es', 'cjs'], fileName: 'lib' }
+    await build({
+      ...config,
+      build: { ...config.build, rolldownOptions: { external }, lib: lib as never },
+    })
+    expect(project.checks()).toHaveLength(1)
+  })
+
+  it('checks once for each build of Rolldown', async () => {
+    const project = createFakeProject()
+    const options = {
+      input: project.path('src/app.ts'),
+      cwd: project.root,
+      external,
+      plugins: plugins(project, { tsconfig: undefined, workspaceRoot: undefined }),
+    }
+    const run = async () => {
+      const bundle = await rolldown(options)
+      try {
+        await bundle.write({ dir: project.path('dist/es') })
+        await bundle.write({ dir: project.path('dist/cjs'), format: 'cjs' })
+      } finally {
+        await bundle.close()
+      }
+    }
+    await run()
+    expect(project.checks()).toHaveLength(1)
+    project.setResult(ERROR)
+    await expect(run()).rejects.toThrow(ERROR.text)
+    expect(project.checks()).toHaveLength(2)
+  })
+
+  it('checks after plugins have generated sources', async () => {
+    const project = createProject()
+    project.edit('src/app.ts', 'count = 1', 'count = VALUE')
+    project.edit('src/app.ts', 'import', "import { VALUE } from './generated'\nimport")
+    const { config } = buildConfig(project)
+    const generator: Plugin = {
+      name: 'generator',
+      async buildStart() {
+        // A check that has started already misses the file.
+        await vi.dynamicImportSettled()
+        await Promise.all(checkers.started.map((checker) => checker.check()))
+        project.write('src/generated.ts', 'export const VALUE = 1')
+      },
+    }
+    await build({ ...config, plugins: [config.plugins, generator] })
+    expect(checkers.started).toHaveLength(1)
+  })
+
+  it('fails with a compile error at once', async () => {
+    const project = createFakeProject({ wait: true })
+    project.write('src/app.html', '</h1>')
+    const { config } = buildConfig(project)
+    await expect(build(config)).rejects.toThrow(/NG5002(?![^]*Type checking)/)
+    // For the process, which would wait on.
+    project.setResult({})
+    await hasProcesses(0)
+  })
+
+  it('fails if the type checker crashes', async () => {
+    const { config } = buildConfig(createFakeProject({ crash: true }))
+    await expect(build(config)).rejects.toThrow(
+      /The type checker crashed \(exit code 134\)\.\nthread panicked at the disco/,
+    )
+  })
+
+  it('fails if the tsconfig has no files', async () => {
+    const project = createProject({
+      'tsconfig.app.json': '{ "extends": "./tsconfig.json" }',
+      'tsconfig.root.json': '{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }',
+    })
+    const tsconfig = project.path('tsconfig.root.json')
+    const { config } = buildConfig(project, { tsconfig })
+    await expect(build(config)).rejects.toThrow(
+      'tsconfig.root.json has no files. Set the `tsconfig`',
+    )
+  })
+
+  it('checks only some of many projects at the same time', async () => {
+    const projects = Array.from({ length: 5 }, () => createFakeProject({ wait: true }))
+    const builds = projects.map((project) => build(buildConfig(project).config))
+    const checked = () => projects.filter((project) => project.checks().length > 0)
+    const isDone = new Set<TypeCheckProject>()
+    let most = 0
+    while (isDone.size < projects.length) {
+      const next = await vi.waitFor(() => {
+        most = Math.max(most, checkers.started.filter(({ pid }) => pid !== undefined).length)
+        const next = checked().find((project) => !isDone.has(project))
+        expect(next).toBeDefined()
+        return next!
+      }, WAIT)
+      isDone.add(next)
+      next.setResult({})
+    }
+    await Promise.all(builds)
+    expect(most).toBeLessThanOrEqual(2)
+    await hasProcesses(0)
+  })
+})
+
+describe('build that watches', () => {
+  /** Closes the watcher after the test, and tells how its rounds end. */
+  function follow(watcher: Rolldown.RolldownWatcher, project?: TypeCheckProject) {
+    onTestFinished(() => watcher.close())
+    let last: string | undefined
+    watcher.on('event', (event) => {
+      if (event.code === 'ERROR') last = event.error.message
+      if (event.code === 'BUNDLE_END') last = 'no error'
+    })
+    return {
+      /**
+       * Waits until the last round has ended without an error, or with this one. On macOS, a watcher
+       * misses an edit from when it starts to watch other files, so `edited` is written again then.
+       */
+      ends: async (error = 'no error', edited?: string) => {
+        const again = setInterval(() => {
+          if (edited) project!.write(edited, readFileSync(project!.path(edited), 'utf8'))
+        }, WAIT / 6)
+        try {
+          await vi.waitFor(() => expect(last).toContain(error), WAIT)
+        } finally {
+          clearInterval(again)
+        }
+      },
+    }
+  }
+
+  it('fails a round with an error, also of a file that only has types', async () => {
+    // The root of Vite is `src`.
+    const project = createProject({ 'types/name.ts': 'export type Name = string' })
+    project.edit('src/app.ts', 'import', "import type { Name } from '../types/name'\nimport")
+    project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+    const { config, log } = buildConfig(project)
+    const watcher = (await build({
+      ...config,
+      root: project.path('src'),
+      build: { ...config.build, outDir: '../dist', emptyOutDir: true, watch: {} },
+    })) as Rolldown.RolldownWatcher
+    const { ends } = follow(watcher, project)
+    await ends()
+    expect(log).toEqual([])
+
+    project.write('dist/last.txt', '')
+    project.write('types/name.ts', 'export type Name = number')
+    await ends('src/app.ts:11:32 - error TS2345: ', 'types/name.ts')
+    project.edit('src/app.html', 'user()', 'nobody')
+    project.write('types/name.ts', 'export type Name = string')
+    await ends('src/app.html:2:19 - error TS2339: ', 'types/name.ts')
+    expect(existsSync(project.path('dist/last.txt'))).toBe(true)
+    project.edit('src/app.html', 'nobody', 'user()')
+    await ends('no error', 'src/app.html')
+    expect(existsSync(project.path('dist/last.txt'))).toBe(false)
+
+    expect(checkers.started).toHaveLength(1)
+    expect(processes()).toHaveLength(1)
+    await watcher.close()
+    await hasProcesses(0)
+  })
+
+  it('checks once for all environments in a round', async () => {
+    const project = createFakeProject(ERROR)
+    const { config, log } = buildConfig(project)
+    const watchers: Rolldown.RolldownWatcher[] = []
+    const builder = await createBuilder({
+      ...config,
+      builder: {},
+      build: { ...config.build, watch: {} },
+      environments: {
+        client: { build: { outDir: 'dist/client' } },
+        ssr: { build: { outDir: 'dist/server' } },
+      },
+    })
+    for (const environment of Object.values(builder.environments)) {
+      watchers.push((await builder.build(environment)) as Rolldown.RolldownWatcher)
+    }
+    const all = watchers.map((watcher) => follow(watcher))
+    await Promise.all(all.map(({ ends }) => ends('Type checking: 1 error.')))
+    expect(project.checks()).toHaveLength(1)
+    expect(log.filter((message) => message.includes(ERROR.text))).toHaveLength(1)
+    expect(log.filter((message) => message.includes('See the other build.'))).toHaveLength(1)
+
+    await watchers[0]!.close()
+    expect(processes()).toHaveLength(1)
+    await watchers[1]!.close()
+    await hasProcesses(0)
+  })
+
+  // With the types that a build writes, one would start the next one.
+  it.each(['Vite', 'Rolldown'])('does not watch the output of %s', async (bundler) => {
+    const project = createProject({
+      'dist/app.d.ts': 'export {}',
+      'src/types.ts': 'export type Name = string',
+    })
+    project.edit('tsconfig.json', '["src"]', '["."]')
+    const { config } = buildConfig(project)
+    const input = config.build.rolldownOptions.input
+    const files: string[] = []
+    const own = config.plugins[0]!.map((plugin) => {
+      if (plugin.name !== '@oxc-angular/vite-type-check') return plugin
+      const buildEnd = plugin.buildEnd as Extract<Plugin['buildEnd'], Function>
+      const own = { ...plugin }
+      own.buildEnd = function (error) {
+        const addWatchFile = (file: string) => files.push(file.replaceAll('\\', '/'))
+        const { environment, meta } = this
+        return buildEnd.call({ environment, meta, addWatchFile } as never, error)
+      }
+      return own
+    })
+    const watcher =
+      bundler === 'Vite'
+        ? await build({ ...config, plugins: own, build: { ...config.build, watch: {} } })
+        : watch({ input, cwd: project.root, external, plugins: own, output: { dir: 'dist' } })
+    await follow(watcher as Rolldown.RolldownWatcher).ends()
+    const sources = files.filter((file) => /\/(?:src|dist)\//.test(file)).sort()
+    expect(sources).toEqual(['src/app.html', 'src/app.ts', 'src/types.ts'].map(project.path))
+  })
+
+  // tsdown empties its output before each build.
+  it.each([
+    [ERROR.text, ERROR],
+    ['The type checker crashed', { crash: true }],
+  ])('writes the output outside of Vite: %s', async (message, result) => {
+    const project = createFakeProject(result)
+    const warnings: string[] = []
+    const watcher = watch({
+      input: project.path('src/app.ts'),
+      cwd: project.root,
+      external,
+      onLog: (level, { message }) => void warnings.push(`${level}: ${message}`),
+      plugins: plugins(project),
+      output: { dir: 'dist' },
+    })
+    await follow(watcher).ends()
+    expect(existsSync(project.path('dist/app.js'))).toBe(true)
+    expect(warnings).toEqual([expect.stringMatching(/^warn: /)])
+    expect(warnings[0]).toContain(message)
+  })
+})
+
+describe('dev server', () => {
+  /** Starts a server for `project`. Changes of files are only what `change` says. */
+  async function start(
+    project: TypeCheckProject,
+    options: PluginOptions = {},
+    config: InlineConfig = {},
+  ) {
+    const http = createHttpServer()
+    onTestFinished(() => void http.close())
+    await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve))
+    const { log, logger } = createLog()
+    const server = await createServer({
+      root: project.root,
+      configFile: false,
+      customLogger: logger,
+      optimizeDeps: { noDiscovery: true },
+      plugins: [plugins(project, options)],
+      ...config,
+      server: {
+        middlewareMode: true,
+        ws: { server: http },
+        preTransformRequests: false,
+        watch: { ignored: ['**'] },
+        ...config.server,
+      },
+    })
+    onTestFinished(() => server.close())
+    server.ws.on('test:ping', (_, client) => client.send('test:pong'))
+    const { port } = http.address() as AddressInfo
+    return {
+      server,
+      log,
+      /** What Vite does first for an event of its watcher. */
+      change: (file: string, event: 'create' | 'update' | 'delete' = 'update') =>
+        server.environments.client.pluginContainer.watchChange(project.path(file), { event }),
+      open: () => openPage(server, port),
+    }
+  }
+
+  /** The connection of a page. */
+  async function openPage({ config }: ViteDevServer, port: number) {
+    const url = `ws://127.0.0.1:${port}/?token=${config.webSocketToken}`
+    const socket = new WebSocket(url, 'vite-hmr')
+    onTestFinished(() => socket.close())
+    const received: unknown[] = []
+    const pongs: (() => void)[] = []
+    socket.addEventListener('message', ({ data }) => {
+      const { event, data: error } = JSON.parse(String(data))
+      if (event === 'angular:type-errors') received.push(error)
+      if (event === 'test:pong') pongs.shift()!()
+    })
+    await new Promise((resolve, reject) => {
+      socket.addEventListener('open', resolve)
+      socket.addEventListener('error', reject)
+    })
+    const send = (event: string) => socket.send(JSON.stringify({ type: 'custom', event }))
+    send('angular:type-errors')
+    return {
+      received,
+      /** Waits until this is the last that the page was told. */
+      shows: (error: unknown) =>
+        vi.waitFor(() => {
+          expect(received).not.toEqual([])
+          expect(received.at(-1)).toEqual(error)
+        }, WAIT),
+      /** Whether the server knows what to show, and not that another check follows. */
+      async isAnswered() {
+        const { length } = received
+        send('angular:type-errors')
+        await new Promise<void>((resolve) => {
+          pongs.push(resolve)
+          send('test:ping')
+        })
+        return received.length > length
+      },
+    }
+  }
+
+  const logs = (log: string[], expected: unknown[]) =>
+    vi.waitFor(() => expect(log).toEqual(expected), WAIT)
+
+  it('tells the errors in the terminal and to the page, and when there are none', async () => {
+    const project = createProject()
+    const { server, log, open } = await start(project)
+    const page = await open()
+    await page.shows(null)
+    expect(log).toEqual([])
+
+    const edit = (file: string, from: string, to: string) => {
+      project.edit(file, from, to)
+      server.watcher.emit('change', project.path(file))
+    }
+    edit('src/app.html', 'user()', 'count')
+    const text = expect.stringMatching(
+      /^error: \[@oxc-angular\/vite\] Type checking: 1 error\.\n\nsrc\/app\.html:2:12 - error TS2322: /,
+    )
+    await logs(log, [text])
+    const file = project.path('src/app.html')
+    await page.shows({
+      plugin: '@oxc-angular/vite',
+      message: expect.stringMatching(/^TS2322: /),
+      loc: { file, line: 2, column: 12 },
+      frame: expect.stringMatching(/2 {2}\| {2}<app-user \[name\]="count" \/>\r?\n {3}\| {13}\^/),
+      stack: '',
+    })
+    // One that comes later.
+    await (await open()).shows(page.received.at(-1))
+
+    edit('src/app.html', 'Hello', '{{ nobody }}')
+    await vi.waitFor(() => expect(log.at(-1)).toContain('Type checking: 2 errors.'), WAIT)
+    const others = `1 other error:\n${file}:2:12 - TS2322: `
+    await page.shows(expect.objectContaining({ stack: expect.stringContaining(others) }))
+
+    log.length = 0
+    edit('src/app.html', '{{ nobody }}', 'Hello')
+    edit('src/app.html', 'count', 'user()')
+    await logs(log, ['info: [@oxc-angular/vite] Type checking: no errors.'])
+    await page.shows(null)
+    expect(checkers.started).toHaveLength(1)
+  })
+
+  /** What the page is told if this is why there was no check. */
+  const failed = (message: string) => ({
+    plugin: '@oxc-angular/vite',
+    message: expect.stringContaining(message),
+    stack: '',
+  })
+
+  it('does not wait for the check', async () => {
+    const project = createFakeProject({ wait: true })
+    const { server, log, open } = await start(project)
+    const { code } = (await server.transformRequest('/src/app.ts'))!
+    expect(code).toContain('ɵɵdefineComponent')
+    await vi.waitFor(() => expect(project.checks()).toHaveLength(1), WAIT)
+    // A page that asks now is told when the check is done.
+    const page = await open()
+    project.setResult(ERROR)
+    await logs(log, [`error: [@oxc-angular/vite] Type checking: 1 error.\n\n${ERROR.text}`])
+    await vi.waitFor(() => expect(page.received).toHaveLength(1), WAIT)
+  })
+
+  it('checks once for many edits, and tells only the last result', async () => {
+    const project = createFakeProject()
+    const { log, open, change } = await start(project)
+    const page = await open()
+    await page.shows(null)
+
+    project.setResult({ wait: true })
+    for (let i = 0; i < 20; i++) await change('src/app.ts')
+    await vi.waitFor(() => expect(project.checks()).toHaveLength(2), WAIT)
+    // During that check, which then runs again.
+    await change('src/app.ts')
+    const update = vi.spyOn(checkers.started[0]!, 'update')
+    await vi.waitFor(() => expect(update).toHaveBeenCalled(), WAIT)
+    project.setResult({ ...ERROR, warningCount: 2 })
+    await logs(log, [expect.stringContaining('Type checking: 1 error and 2 warnings.')])
+    expect(project.checks()).toHaveLength(3)
+  })
+
+  it('checks again only for files that the result depends on', async () => {
+    const result = { ...ERROR, files: ['src/app.ts', 'src/app.tpl'] }
+    const project = createFakeProject(result)
+    const { log, open, change } = await start(project)
+    const page = await open()
+    await logs(log, [expect.anything()])
+    const isChecked = async (...args: Parameters<typeof change>) => {
+      const count = log.length
+      project.setResult({ wait: true })
+      await change(...args)
+      const isChecked = !(await page.isAnswered())
+      project.setResult(result)
+      if (isChecked) await vi.waitFor(() => expect(log).toHaveLength(count + 1), WAIT)
+      return isChecked
+    }
+    expect(await isChecked('server.log')).toBe(false)
+    expect(await isChecked('server.log', 'create')).toBe(false)
+    expect(await isChecked('server.log', 'delete')).toBe(false)
+    expect(await isChecked('data.json')).toBe(false)
+    expect(await isChecked('src/other.ts')).toBe(false)
+    expect(await isChecked('src/app.tpl')).toBe(true)
+    // It is told of the others, too.
+    const [change1] = project.checks().at(-1)!.changes
+    expect(change1!.changed).toEqual(
+      ['server.log', 'data.json', 'src/other.ts', 'src/app.tpl'].map(project.path),
+    )
+    expect(await isChecked('src/app.tpl', 'delete')).toBe(true)
+    for (const file of ['new.ts', 'new.html', 'new.scss', 'new.json']) {
+      expect(await isChecked(file, 'create')).toBe(true)
+      expect(await isChecked(file, 'delete')).toBe(true)
+    }
+  })
+
+  // The file was not known when it was edited, and the check may have read it before.
+  it('checks again for an edit of a file that is new in the result', async () => {
+    const project = createFakeProject()
+    const { log, change, open } = await start(project)
+    await (await open()).shows(null)
+    project.setResult({ wait: true })
+    await change('src/app.ts')
+    await vi.waitFor(() => expect(project.checks()).toHaveLength(2), WAIT)
+    await change('src/other.ts')
+    project.setResult({ ...ERROR, files: ['src/app.ts', 'src/other.ts'] })
+    await logs(log, [expect.stringContaining(ERROR.text)])
+    expect(project.checks()).toHaveLength(3)
+  })
+
+  it('knows a file by the path of a link', async () => {
+    const project = createFakeProject()
+    const link = `${project.root}/link`
+    symlinkSync(join(project.root, 'src'), link, 'junction')
+    project.setResult({ files: ['link/app.ts'] })
+    const { log, change, open } = await start(project)
+    await (await open()).shows(null)
+    project.setResult(ERROR)
+    await change('src/app.ts')
+    await logs(log, [expect.stringContaining(ERROR.text)])
+  })
+
+  it('watches the files outside of the root', async () => {
+    const project = createFakeProject({ files: ['src/app.ts', 'lib/a.ts', 'lib/b.ts'] })
+    const { server, log, change, open } = await start(project, {}, { root: project.path('src') })
+    const add = vi.spyOn(server.watcher, 'add')
+    const page = await open()
+    await page.shows(null)
+    const files = ['lib/a.ts', 'lib/b.ts'].map(project.path)
+    // In one call: each of them can take long.
+    expect(add.mock.calls).toEqual([[files]])
+    await change('lib/a.ts', 'delete')
+    expect(add.mock.calls.slice(1)).toEqual([[project.path('lib/a.ts')]])
+    await change('lib/a.ts', 'create')
+    await logs(log, [])
+  })
+
+  it('checks again for a file that replaces another one', async () => {
+    const { project, fileReplacements } = createProjectWithEnvironment()
+    const { log, change } = await start(project, { fileReplacements })
+    const has = (text: string) => vi.waitFor(() => expect(log.at(-1)).toContain(text), WAIT)
+    await has("error TS2307: Cannot find module './environment'")
+    project.write('src/environment.prod.ts', "export const environment = { user: 'Bob' }")
+    await change('src/environment.prod.ts', 'create')
+    await has('no errors')
+    project.edit('src/environment.prod.ts', "'Bob'", 'undefined')
+    await change('src/environment.prod.ts')
+    await has('src/app.html:2:12 - error TS2322: ')
+  })
+
+  it('shows that the type checker crashed', async () => {
+    const project = createFakeProject()
+    const { log, change, open } = await start(project)
+    const page = await open()
+    await page.shows(null)
+    project.setResult({ crash: true })
+    const crash = 'The type checker crashed (exit code 134).\nthread panicked at the disco'
+    await change('src/app.ts')
+    await logs(log, [`error: [@oxc-angular/vite] ${crash}`])
+    await page.shows(failed(crash))
+    // Again, and the message only once.
+    await change('src/app.ts')
+    await vi.waitFor(() => expect(project.checks().length).toBeGreaterThan(3), WAIT)
+    project.setResult({})
+    await change('src/app.ts')
+    await page.shows(null)
+    expect(log.slice(1)).toEqual(['info: [@oxc-angular/vite] Type checking: no errors.'])
+  })
+
+  it('says once that the tsconfig has no files', async () => {
+    const project = createFakeProject({ files: ['tsconfig.json'] })
+    const { log, change, open } = await start(project)
+    const page = await open()
+    const message = 'tsconfig.json has no files. Set the `tsconfig` option to '
+    await page.shows(failed(message))
+    await change('tsconfig.json')
+    await vi.waitFor(() => expect(page.received.length).toBeGreaterThan(1), WAIT)
+    await page.shows(failed(message))
+    expect(log).toEqual([expect.stringContaining(message)])
+  })
+
+  it('has one process, also after a restart, and none after the end', async () => {
+    const project = createFakeProject(ERROR)
+    const { server, log, change } = await start(project)
+    await logs(log, [expect.anything()])
+    process.kill(processes()[0]!.pid!, 'SIGKILL')
+    await hasProcesses(0)
+    await change('src/app.ts')
+    await logs(log, [expect.anything(), expect.anything()])
+    expect(checkers.started).toHaveLength(1)
+    expect(processes()).toHaveLength(1)
+
+    await server.restart()
+    await vi.waitFor(() => expect(log).toHaveLength(3), WAIT)
+    expect(checkers.started).toHaveLength(2)
+    await hasProcesses(1)
+    await server.close()
+    await hasProcesses(0)
+  })
+
+  it('has the overlay in the page if there is one', async () => {
+    const project = createFakeProject()
+    const { server } = await start(project, {}, { base: '/base/' })
+    const html = await server.transformIndexHtml('/', '<head></head>')
+    expect(html).toContain('<script type="module" src="/base/@ng/type-errors"></script>')
+    const { code } = (await server.transformRequest('/@ng/type-errors'))!
+    expect(code).toContain('import.meta.hot = ')
+    // The URL that Vite has for it in the page, or this would be another one.
+    expect(html).toContain('src="/base/@vite/client"')
+    expect(code).toMatch(/import \{ ErrorOverlay \} from ["']\/base\/@vite\/client["']/)
+  })
+
+  it.each([{ hmr: false }, { ws: false }, { hmr: { overlay: false } }] as const)(
+    'has no overlay with %o',
+    async (config) => {
+      const project = createFakeProject(ERROR)
+      const { server, log } = await start(project, {}, { server: config })
+      expect(await server.transformIndexHtml('/', '<head></head>')).not.toContain('type-errors')
+      await logs(log, [expect.stringContaining(ERROR.text)])
+    },
+  )
+})
