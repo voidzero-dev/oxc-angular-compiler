@@ -174,8 +174,11 @@ fn lists_the_files_of_a_project_in_a_package() {
     let overlay = Overlay::on_disk();
     let config = read_configuration(&watched.path("config"), "/", &overlay);
     let program = NgProgram::open(config, &overlay, cases::one_checker());
+    let mut used = program.used_files();
+    // The directory of the tests is in a package of its own if it is in the repository.
+    used.retain(|name| name.starts_with(&watched.path("")));
     let all = ["config/tsconfig.json", "src/main.ts"].map(|name| watched.path(name));
-    assert_eq!(program.used_files(), all);
+    assert_eq!(used, all);
 
     let overlay = Overlay::in_memory();
     let base = "node_modules/base/tsconfig.json";
