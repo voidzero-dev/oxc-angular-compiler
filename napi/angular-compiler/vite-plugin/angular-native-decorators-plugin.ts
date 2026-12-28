@@ -65,8 +65,10 @@ export class NativeDecorators {
    */
   async optionsOf(id: string): Promise<FileOptions> {
     const config = this.#config
-    const { decorator, tsconfig } = config
-      ? { decorator: (config.oxc || undefined)?.decorator, tsconfig: config.tsconfig }
+    // Vite takes its own option `tsconfig` from `config`, if it has it: before 8.3 it strips
+    // TypeScript with the nearest `tsconfig.json`, and before 8.2 it fails with a path here.
+    const { decorator, tsconfig }: StripOptions = config
+      ? { decorator: (config.oxc || undefined)?.decorator }
       : this.#rolldownOptions
     const result = await transformWithOxc(
       '@d class A { f = 1 }',
