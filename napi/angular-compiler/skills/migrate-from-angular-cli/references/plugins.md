@@ -3,6 +3,7 @@
 Read only the part of the option that the project has. A plugin goes into `vite.config.mts` or into a file next to it.
 
 - [`loader`](#loader), also for `import … with { loader: 'text' }`
+- [`require('…')`](#require) in the code of the app
 - [`externalDependencies`](#externaldependencies)
 - [`styles` with `inject: false`](#stylesheets-with-inject-false)
 
@@ -56,6 +57,37 @@ const loader = (
 
 `import x from './a.md' with { loader: 'text' }` is an error in Vite, unless this plugin has `'.md': 'text'`. Write
 `./a.md?raw`.
+
+## `require()`
+
+The CLI bundles `require('./a.svg')` and `require('../package.json').version`. In dev, the browser has no `require`, and
+in a build a file with a `loader` is a module instead of its text, without a message. This plugin makes imports of them.
+It comes before `angular()`:
+
+```typescript
+import type { Plugin } from 'vite'
+
+/** `require('…')` with a fixed name. A file that `values` matches is its content, everything else a module. */
+const requireCalls = (values = /\.(?:json|svg)$/): Plugin => ({
+  name: 'require-calls',
+  enforce: 'pre',
+  transform: {
+    filter: { id: /\/src\/.*\.ts$/, code: /\brequire\(\s*['"]/ },
+    handler(code) {
+      let imports = ''
+      const calls = /\brequire\(\s*(['"])([^'"]+)\1\s*\)/g
+      const result = code.replace(calls, (_call, _quote, path: string, offset: number) => {
+        imports += `import ${values.test(path) ? '' : '* as '}__require${offset} from '${path}'; `
+        return `__require${offset}`
+      })
+      // On the first line, so the lines of the source map stay right
+      return { code: imports + result, map: null }
+    },
+  },
+})
+
+// plugins: [requireCalls(), loader({ '.svg': 'text' }), angular({ … })]
+```
 
 ## `externalDependencies`
 
