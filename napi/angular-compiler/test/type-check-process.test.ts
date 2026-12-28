@@ -171,6 +171,9 @@ describe('TypeCheckProcess', () => {
       expect((await checker.check()).errorCount).toBe(2)
       checker.update({ files: { [other]: wrong } })
       expect((await checker.check()).errorCount).toBe(1)
+      // The last one of two texts at the same time.
+      checker.update({ files: { [other]: `${wrong}{{ missing }}`, [html]: wrong } })
+      expect((await checker.check()).errorCount).toBe(1)
       checker.update({ changed: [html] })
       expect((await checker.check()).errorCount).toBe(0)
       const pid = checker.pid!

@@ -4,9 +4,9 @@
 //! tsrs reserves and starts stays until the process ends. None of that is there before the first
 //! call of something in this file: tsrs has no code that runs when the binding is loaded.
 
-use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use indexmap::IndexMap;
 use napi::{Task, bindgen_prelude::AsyncTask};
 use napi_derive::napi;
 
@@ -41,7 +41,7 @@ pub struct TypeCheckOptions {
     /// 4 (on a machine with fewer cores, as many as there are).
     pub checkers: Option<u32>,
     /// Texts to use instead of those on the disk, by the absolute path of the file.
-    pub files: Option<HashMap<String, String>>,
+    pub files: Option<IndexMap<String, String>>,
 }
 
 /// What changed since the last check. All paths are absolute.
@@ -52,7 +52,7 @@ pub struct TypeCheckChanges {
     /// to name one that has not changed, or that has nothing to do with the project.
     pub changed: Option<Vec<String>>,
     /// Texts to use instead of those on the disk.
-    pub files: Option<HashMap<String, String>>,
+    pub files: Option<IndexMap<String, String>>,
     /// Whether there are changes that nobody knows of, as when a watcher has lost events. The next
     /// check looks at all files then. Default: `false`.
     pub is_incomplete: Option<bool>,
@@ -396,8 +396,8 @@ impl TypeChecker {
     }
 }
 
-/// Texts that are not on the disk.
-fn texts(files: Option<HashMap<String, String>>) -> napi::Result<Vec<(String, Option<Arc<str>>)>> {
+/// Texts that are not on the disk, in their order: of two names for one file, the last text counts.
+fn texts(files: Option<IndexMap<String, String>>) -> napi::Result<Vec<(String, Option<Arc<str>>)>> {
     let texts = files.into_iter().flatten();
     texts.map(|(path, text)| Ok((absolute(path)?, Some(text.into())))).collect()
 }
