@@ -15,7 +15,8 @@ A high-performance Angular template compiler written in Rust, leveraging the [Ox
 - **Style Encapsulation** - ViewEncapsulation.Emulated, None, and ShadowDom support
 - **i18n Ready** - Message extraction with XLIFF 1.2/2.0, XMB, and XTB formats
 - **Build Optimizations** - Constant folding, pure function extraction, unused code removal
-- **Type Checking** - `oxc-ngc` reports what `ngc --noEmit` reports, templates included
+- **Type Checking** - `oxc-ngc` reports what `ngc --noEmit` reports, templates included, and
+  so does the Vite plugin with `typeCheck: true`
   ([more](napi/angular-compiler/README.md#type-checking))
 
 ## Installation

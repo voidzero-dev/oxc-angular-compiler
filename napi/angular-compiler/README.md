@@ -8,7 +8,8 @@ A high-performance, Rust-based Angular compiler for Node.js. Provides both a sta
 - **Vite integration** - Full-featured Vite plugin with HMR support
 - **Template compilation** - Angular template to JavaScript transformation
 - **Style encapsulation** - ViewEncapsulation.Emulated support
-- **Type checking** - `oxc-ngc`, which reports what `ngc --noEmit` reports
+- **Type checking** - `oxc-ngc`, which reports what `ngc --noEmit` reports, and the option
+  `typeCheck` of the Vite plugin
 - **Cross-file elision** - Type-only import and export detection and removal
 - **Drop-in replacement** - Compatible API with @angular/compiler-cli
 
@@ -138,8 +139,8 @@ There is a warning when a value of the same file fails then because it needs its
 the `ReferenceError` or `RangeError` of the engine.
 
 Each file is compiled on its own. These errors of Angular's compiler are missing when
-what a decorator lists comes from another file. `oxc-ngc` reports them, as it reads the
-whole program ([Type Checking](#type-checking)):
+what a decorator lists comes from another file. `oxc-ngc` and the option `typeCheck` report
+them, as they read the whole program ([Type Checking](#type-checking)):
 
 - NG1010 for `schemas`, and in most cases for what is no class in a list of classes;
 - NG2005 (a class in `providers` has parameters, but no decorator of Angular) when the class
@@ -393,6 +394,9 @@ interface PluginOptions {
   // TypeScript transform keeps options such as `verbatimModuleSyntax` or
   // `useDefineForClassFields` until you start the build again (with a warning)
   tsconfig?: string
+  // Report type errors, those of templates too, in the terminal and over the page, and
+  // fail a build for one (default: false), see "Type errors in the Vite plugin"
+  typeCheck?: boolean
   // Default: the working directory, or the `cwd` of a build without Vite
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
@@ -890,8 +894,9 @@ is `never`, where ngc lists the selectors.
 
 ## Type Checking
 
-The Vite plugin does not check types. `oxc-ngc` does, for the TypeScript of a
-project and its templates, as `ngc --noEmit` of Angular 22 does it:
+`oxc-ngc` checks the TypeScript of a project and its templates, as `ngc --noEmit` of
+Angular 22 does it. The Vite plugin compiles each file on its own and does not check
+types, unless you [set `typeCheck`](#type-errors-in-the-vite-plugin).
 
 ```bash
 npx oxc-ngc -p tsconfig.app.json
@@ -939,6 +944,73 @@ sees of its TypeScript, 5.5 to 6.0, is that of the installed one:
 - the parts of a package that are for some versions of TypeScript (`typesVersions`,
   `types@<5.7`)
 - what `import * as name` of a CommonJS module is without `esModuleInterop`
+
+### Type errors in the Vite plugin
+
+```typescript
+// vite.config.ts
+export default defineConfig({
+  plugins: [angular({ tsconfig: 'tsconfig.app.json', typeCheck: true })],
+})
+```
+
+The plugin then reports what `oxc-ngc` reports for its `tsconfig`, so CI needs only one
+of the two. The tsconfig has to name the files of the app. The `tsconfig.json` that
+`ng new` makes names none, and the plugin has an error that says so. As with `ngc`, an
+error in the TypeScript hides those of the templates.
+
+In dev:
+
+- The errors are in the terminal and in an overlay over the page, which has the code of
+  the first one and the places of up to ten more. Both follow each edit.
+- Neither the page nor a hot update waits for the check. The page runs the new code in
+  spite of errors, where `ng serve` keeps the last code without one.
+- The overlay lies behind the one that Vite has for compile errors. If you close it, it
+  comes back with a reload and with an edit that changes the errors or their places.
+  Vite's `server.hmr.overlay: false` turns off both overlays.
+- Files of the project outside of Vite's root are watched too, and an edit of one reloads
+  the page, also if the file has only types.
+- The type checker is a process of its own, which ends with the server. For the client of
+  PeerTube (660 TypeScript files, 300 templates) it takes about 350 MB.
+
+In a build:
+
+- An error fails the build before Vite empties the output directory. A warning does not.
+- The check runs beside the build, once for all environments and formats. With it,
+  `vite build` of that client takes 6.3 s instead of 6.0 s on 4 cores.
+- With `vite build --watch`, an error fails the round, and the last output stays. Each
+  edit of a file of the project starts a round, also if the file has only types, and
+  always for all environments.
+- tsdown empties its output directory before the build starts, so an error leaves nothing
+  there. With `--watch`, tsdown and Rolldown therefore print the errors and write the
+  output. Without it, they fail.
+
+To check builds only:
+
+```typescript
+export default defineConfig(({ command }) => ({
+  plugins: [angular({ tsconfig: 'tsconfig.app.json', typeCheck: command === 'build' })],
+}))
+```
+
+Vitest and `vite preview` check nothing. With `fileReplacements`, the types are those of
+the files that take the place of others. With `jit: true` there are only the errors of
+TypeScript, as in the Angular CLI with `aot: false`.
+
+What to know if other plugins or tools write files:
+
+- Templates are checked as they are in the files, without `templateTransform`.
+- The check of a build starts after the `buildStart` of all plugins. It misses what a
+  plugin generates later, for example in `transform` or in the build of another
+  environment, and an import of it is an error. The dev server checks again when the file
+  is there.
+- `vite build --watch` does not notice a file that was missing. Save the file that
+  imports it, too.
+- A plugin that writes types into the sources in each round of `vite build --watch`
+  starts the next round with that, without end, even if the text is the same. Let it
+  write only what changed. Files in the output directory start no round.
+- As with `oxc-ngc --watch`, changes in `node_modules` are not noticed. Those in the
+  packages of a workspace are.
 
 ### Differences from `ngc`
 
@@ -1065,6 +1137,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
 - **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
 - **`vite-downlevel-async`** - Downlevels `async` for zone.js
+- **`vite-type-check`** - Reports type errors with `typeCheck`
 
 ### HMR Route
 

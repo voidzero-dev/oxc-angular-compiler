@@ -63,6 +63,7 @@ import {
 } from './angular-native-decorators-plugin.js'
 import { hasVitestPlugin, serverEnvironmentPlugin } from './angular-server-plugin.js'
 import { createStampFile, ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
+import { typeCheckPlugin } from './angular-type-check-plugin.js'
 import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
@@ -120,6 +121,23 @@ export interface PluginOptions {
    * `tsconfig`; the fallbacks leave it as it is.
    */
   tsconfig?: string
+
+  /**
+   * Report type errors, those of templates too, as `oxc-ngc` does for the files of the `tsconfig`
+   * and what they import. Default: `false`.
+   *
+   * In dev, they are in the terminal and in an overlay. Neither the page nor HMR waits for the
+   * check, so the page runs the new code in spite of errors. Vite's `server.hmr.overlay: false`
+   * turns off this overlay and that of Vite.
+   *
+   * In a build, an error fails it before Vite empties the output directory, and a warning does not.
+   * tsdown has emptied it before the build starts, so without Vite, a build that watches prints the
+   * errors and writes the output.
+   *
+   * There is no check in Vitest and `vite preview`. For builds only, use the `command` that Vite
+   * gives to the function in the config: `typeCheck: command === 'build'`.
+   */
+  typeCheck?: boolean
 
   /**
    * Workspace root directory. Default: the working directory, or the `cwd` of a
@@ -4462,6 +4480,16 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       sourcemap: pluginOptions.sourceMap,
       partial: pluginOptions.compilationMode === 'partial',
     }),
+    // The last one: a build that fails for another reason does not wait for the check.
+    options.typeCheck &&
+      typeCheckPlugin(() => ({
+        tsconfig:
+          appTsconfigPath(resolvedConfig) ??
+          join(resolvedConfig?.root ?? workspaceRoot, 'tsconfig.json'),
+        angularVersion: pluginOptions.angularVersion,
+        fileReplacements: replacementsPlugin?.compilerReplacements(),
+        jit: pluginOptions.jit,
+      })),
   ].filter(Boolean) as Plugin[]
 }
 
