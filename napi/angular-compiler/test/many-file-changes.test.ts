@@ -1,0 +1,199 @@
+/**
+ * What Vite's dev server does with the plugin when very many files change at once, as when another
+ * branch is checked out: the work for each of them must not grow with the number of files. The
+ * tests count the work of 20 to 100 files, which would be that number squared.
+ */
+import { EventEmitter } from 'node:events'
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import fsp from 'node:fs/promises'
+import { syncBuiltinESMExports } from 'node:module'
+import { tmpdir } from 'node:os'
+import { basename, join } from 'node:path'
+
+import { createServer, normalizePath, type ViteDevServer } from 'vite'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { FileChanges } from '../vite-plugin/utils/file-changes.js'
+
+const spies = vi.hoisted(() => ({
+  normalizePath: undefined as unknown as ReturnType<typeof vi.fn>,
+}))
+
+vi.mock('vite', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('vite')>()
+  spies.normalizePath = vi.fn(actual.normalizePath)
+  return { ...actual, normalizePath: spies.normalizePath }
+})
+
+vi.setConfig({ testTimeout: 60_000 })
+
+const cleanups: (() => unknown)[] = []
+
+afterEach(async () => {
+  for (const cleanup of cleanups.splice(0).reverse()) await cleanup()
+})
+
+/** The files that `file` gives for each number below `count`. */
+const many = (count: number, file: (n: number) => Record<string, string>) =>
+  Object.assign({}, ...Array.from({ length: count }, (_, n) => file(n))) as Record<string, string>
+
+const component = (metadata: string) => `import { Component } from '@angular/core';
+@Component({ ${metadata} })
+export class A {}
+`
+
+/** Starts a dev server for a new project of `files`. */
+async function start(files: Record<string, string>, options: PluginOptions = {}) {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'many-file-changes-')))
+  cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  const write = (files: Record<string, string>) => {
+    for (const [file, content] of Object.entries(files)) writeFileSync(join(root, file), content)
+  }
+  write(files)
+
+  let handled = () => {}
+  const server = await createServer({
+    root,
+    configFile: false,
+    logLevel: 'silent',
+    optimizeDeps: { noDiscovery: true },
+    server: {
+      middlewareMode: true,
+      ws: false,
+      preTransformRequests: false,
+      // The events come from `edit`.
+      watch: { ignored: ['**'] },
+      async hotUpdateEnvironments(server, hmr) {
+        await Promise.all(Object.values(server.environments).map((environment) => hmr(environment)))
+        handled()
+      },
+    },
+    plugins: [
+      {
+        // Nothing to resolve packages from in the temp root.
+        name: 'external-packages',
+        resolveId: (source) =>
+          source.startsWith('@angular/') ? { id: source, external: true } : null,
+      },
+      angular({ workspaceRoot: root, zoneless: true, ...options }),
+    ],
+  })
+  cleanups.push(() => server.close())
+
+  const { client } = server.environments
+  return {
+    server,
+    /** Writes `files`, reports them like the watcher, all at once, and waits until Vite is done. */
+    edit: async (files: Record<string, string>) => {
+      write(files)
+      let left = Object.keys(files).length
+      const done = new Promise<void>((resolve) => {
+        handled = () => --left === 0 && resolve()
+      })
+      for (const file of Object.keys(files)) {
+        server.watcher.emit('change', normalizePath(join(root, file)))
+      }
+      await done
+    },
+    load: async (files: Record<string, string>) => {
+      for (const file of Object.keys(files)) await client.transformRequest(`/${file}`)
+    },
+  }
+}
+
+/** Counts how often each file is read with `readFile`, and how many are read at once. */
+function spyOnReads() {
+  const reads = new Map<string, number>()
+  const most = { atOnce: 0 }
+  let reading = 0
+  const { readFile } = fsp
+  const spy = vi.spyOn(fsp, 'readFile').mockImplementation((async (
+    ...args: Parameters<typeof readFile>
+  ) => {
+    const file = basename(args[0] as string)
+    reads.set(file, (reads.get(file) ?? 0) + 1)
+    most.atOnce = Math.max(most.atOnce, ++reading)
+    try {
+      return await readFile(...args)
+    } finally {
+      reading--
+    }
+  }) as typeof readFile)
+  syncBuiltinESMExports()
+  cleanups.push(() => {
+    spy.mockRestore()
+    syncBuiltinESMExports()
+  })
+  return { reads, most }
+}
+
+function useFakeTimers(): void {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] })
+  cleanups.push(() => vi.useRealTimers())
+}
+
+describe('many files that change at once', () => {
+  it('are each read twice, and only some at the same time', async () => {
+    const files = many(100, (n) => ({ [`s${n}.ts`]: 'export const value = 1' }))
+    const { edit } = await start(files)
+    const { reads, most } = spyOnReads()
+    useFakeTimers()
+    await edit(files)
+    const total = () => [...reads.values()].reduce((sum, count) => sum + count, 0)
+    expect(total()).toBe(100)
+    // The watcher may have dropped a second change of each.
+    await vi.advanceTimersByTimeAsync(100)
+    vi.useRealTimers()
+    await vi.waitFor(() => expect(total()).toBeGreaterThanOrEqual(200), 10_000)
+    await new Promise((resolve) => setTimeout(resolve, 100))
+    expect(new Set(reads.values())).toEqual(new Set([2]))
+    expect(most.atOnce).toBeLessThanOrEqual(10)
+  })
+
+  it('are not all looked at for each module that has been compiled', async () => {
+    const readersOf = vi.fn((file: string) => new Set([file.replace('.html', '.ts')]))
+    const changes = new FileChanges(readersOf, async () => {})
+    const server = { watcher: new EventEmitter() } as unknown as ViteDevServer
+    const modules = Array.from({ length: 100 }, (_, n) => `/${n}.ts`)
+    const compilations = modules.map(() => changes.start())
+    for (const n of modules.keys()) {
+      await changes.add(`/${n}.html`, false, server)
+      changes.addMissing(`/missing-${n}.html`)
+    }
+    readersOf.mockClear()
+    for (const [n, compilation] of compilations.entries()) {
+      // Two stylesheets can be built from the same one.
+      const files = [`/${n}.html`, `/missing-${n}.css`, `/${n}.html`]
+      changes.end(compilation, [modules[n]!], () => files, false, server)
+    }
+    expect(readersOf).toHaveBeenCalledTimes(100)
+  })
+
+  it.each([
+    ['', 'b { top: 0 }'],
+    [' that has an error', 'b { top: $no }'],
+  ])('are not looked for in each stylesheet of JIT mode%s', async (_, style) => {
+    const components = many(40, (n) => ({
+      [`a${n}.ts`]: component(`template: '', styleUrl: './a${n}.scss'`),
+    }))
+    const styles = many(40, (n) => ({ [`a${n}.scss`]: style }))
+    const scripts = many(40, (n) => ({ [`s${n}.css`]: 'b { top: 0 }' }))
+    const { edit, load, server } = await start(
+      { ...components, ...styles, ...scripts },
+      { jit: true },
+    )
+    const { client } = server.environments
+    await load(components)
+    for (const file of Object.keys(components)) {
+      const { code } = (await client.transformRequest(`/${file}`))!
+      const [, url] = /from "([^"]*angular:jit[^"]*)"/.exec(code)!
+      // As Vite's middleware does.
+      const id = url!.replace('/@id/__x00__', '\0').replace('?import&', '?')
+      await client.transformRequest(id).catch(() => {})
+    }
+    spies.normalizePath.mockClear()
+    await edit(scripts)
+    expect(spies.normalizePath.mock.calls.length).toBeLessThan(40 * 40)
+  })
+})

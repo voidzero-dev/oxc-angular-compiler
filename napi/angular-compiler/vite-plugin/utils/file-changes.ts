@@ -24,6 +24,8 @@ interface FileChange {
   state: string | undefined
   /** Whether the file was still as in `state` after the watcher would have dropped a change. */
   isCompared: boolean
+  /** Whether it is read for that. */
+  isComparing: boolean
   /** Whether another module, that began to compile until then, is compiled from the file. */
   hasNewReader: boolean
   /** The modules that may have been compiled from what the file was before. */
@@ -76,7 +78,8 @@ export class FileChanges {
   readonly #missing = new Set<string>()
   /** How often to look for them again. */
   #missingChecks = 0
-  #isSettling = false
+  /** When `#settle` is called next, as `performance.now()`. */
+  #settlesAt = Infinity
   readonly #readersOf: (file: string) => ReadonlySet<string>
   readonly #tellMissed: (missed: MissedEvents, server: ViteDevServer) => Promise<void>
 
@@ -112,6 +115,7 @@ export class FileChanges {
       isText,
       state: undefined,
       isCompared: false,
+      isComparing: false,
       hasNewReader: false,
       missedBy: new Set(),
     }
@@ -120,7 +124,7 @@ export class FileChanges {
     change.at = performance.now()
     return () => {
       change.isTold = true
-      this.#settleAfter(change.at + WATCHER_WAIT_MS - performance.now(), server)
+      this.#settleAt(change.at + WATCHER_WAIT_MS, server)
     }
   }
 
@@ -144,29 +148,27 @@ export class FileChanges {
   }
 
   /**
-   * `compilation` has ended, and the files that `modules` are compiled from are known.
+   * `compilation` has ended, and the files that `modules` are compiled from are known: `files` gives
+   * the ones that it may have found, as very many others can have changed, or be missing.
    * `hasFailed`: a page shows their error.
    */
   end(
     compilation: Compilation,
-    modules: Iterable<string>,
+    modules: string[],
+    files: () => Iterable<string>,
     hasFailed: boolean,
     server: ViteDevServer,
   ): void {
     this.#running.delete(compilation)
-    // A component that has the file makes the watcher watch it, which may not report it then.
-    const isThere = () =>
-      [...this.#missing].some((file) => {
-        const readers = this.#readersOf(file)
-        return [...modules].some((module) => readers.has(module))
-      })
-    if (hasFailed || isThere()) this.#checkMissing(server)
+    if (hasFailed || this.#isAnyMissing(modules, files)) this.#checkMissing(server)
     if (this.#changes.size === 0 && !this.#creation) return
     const { startedAt } = compilation
-    for (const [file, change] of this.#changes) {
-      const isEarlier = startedAt <= change.at
+    const known = hasFailed ? [...modules.map(normalizePath), ...files()] : files()
+    for (const file of new Set(known)) {
+      const change = this.#changes.get(file)
       // The watcher drops nothing after that.
-      if (startedAt > change.at + WATCHER_THROTTLE_MS) continue
+      if (!change || startedAt > change.at + WATCHER_THROTTLE_MS) continue
+      const isEarlier = startedAt <= change.at
       const readers = this.#readersOf(file)
       for (const module of modules) {
         if (change.readers.has(module) && !(isEarlier && hasFailed)) continue
@@ -178,10 +180,23 @@ export class FileChanges {
     if (hasFailed && this.#creation && startedAt <= this.#creation.at) {
       for (const module of modules) this.#creation.missedBy.add(module)
     }
-    if (this.#isSettling) return
-    this.#isSettling = true
-    // After the caller has recorded the failure.
-    this.#settleAfter(0, server)
+    // After the caller has recorded the failure. And less often with very many changes, as many
+    // compilations can end before nothing can miss these any more.
+    this.#settleAt(performance.now() + this.#changes.size / 100, server)
+  }
+
+  /**
+   * Whether one of `modules` has one of `files` that was not there. That makes the watcher watch
+   * it, which may not report it then.
+   */
+  #isAnyMissing(modules: string[], files: () => Iterable<string>): boolean {
+    if (this.#missing.size === 0) return false
+    for (const file of new Set(files())) {
+      if (!this.#missing.has(file)) continue
+      const readers = this.#readersOf(file)
+      if (modules.some((module) => readers.has(module))) return true
+    }
+    return false
   }
 
   /**
@@ -204,18 +219,39 @@ export class FileChanges {
     check()
   }
 
-  #settleAfter(ms: number, server: ViteDevServer): void {
+  /** Calls `#settle` at `time`, or before: once for very many changes at the same time. */
+  #settleAt(time: number, server: ViteDevServer): void {
+    if (time >= this.#settlesAt) return
+    this.#settlesAt = time
     const settle = () => {
-      this.#isSettling = false
+      // There was a sooner one, which has called this again if it was needed.
+      if (this.#settlesAt !== time) return
+      this.#settlesAt = Infinity
       this.#settle(server).catch((error: unknown) => {
         server.config.logger.error(String(error), { timestamp: true })
       })
     }
-    setTimeout(settle, Math.max(0, ms)).unref?.()
+    setTimeout(settle, Math.max(0, time - performance.now())).unref?.()
   }
 
   /** Tells what was missed of the events that nothing can miss any more. */
   async #settle(server: ViteDevServer): Promise<void> {
+    const now = performance.now()
+    const changes: [file: string, change: FileChange][] = []
+    let next = Infinity
+    for (const entry of this.#changes) {
+      const [, change] = entry
+      if (!change.isTold || change.isComparing) continue
+      if (now > change.at + WATCHER_THROTTLE_MS) changes.push(entry)
+      else next = Math.min(next, change.at + WATCHER_WAIT_MS)
+    }
+    if (next < Infinity) this.#settleAt(next, server)
+
+    const compared = changes.filter(
+      ([, change]) => !change.isCompared && (change.isText || change.hasNewReader),
+    )
+    await Promise.all(compared.map(([file, change]) => this.#compare(file, change, server)))
+
     const [oldest] = this.#running
     const hasEnded = (at: number) => !oldest || oldest.startedAt > at
     const missed: MissedEvents = { files: [], modules: new Set() }
@@ -223,21 +259,9 @@ export class FileChanges {
       missed.modules = this.#creation.missedBy
       this.#creation = undefined
     }
-
-    const now = performance.now()
-    const settleChange = async (file: string, change: FileChange) => {
-      if (!change.isCompared && (change.isText || change.hasNewReader)) {
-        const state = await stateOf(file, change.isText)
-        // The watcher reported another one meanwhile.
-        if (this.#changes.get(file) !== change) return
-        if (state !== change.state && state !== undefined) {
-          if (change.state !== undefined || change.missedBy.size > 0) {
-            server.watcher.emit('change', file)
-            return
-          }
-        }
-        change.isCompared = true
-      }
+    for (const [file, change] of changes) {
+      // Another one was reported meanwhile.
+      if (this.#changes.get(file) !== change) continue
       if (change.missedBy.size > 0 && hasEnded(change.at)) {
         // The watcher reports when it is deleted after that.
         if (change.state === undefined || existsSync(file)) {
@@ -248,13 +272,19 @@ export class FileChanges {
       }
       if (hasEnded(change.at + WATCHER_THROTTLE_MS)) this.#changes.delete(file)
     }
-    const isDropped = ({ at }: FileChange) => now > at + WATCHER_THROTTLE_MS
-    await Promise.all(
-      [...this.#changes]
-        .filter(([, change]) => change.isTold && isDropped(change))
-        .map(([file, change]) => settleChange(file, change)),
-    )
     if (missed.modules.size > 0) await this.#tellMissed(missed, server)
+  }
+
+  /** Reports another change of `file` that the watcher dropped after `change`. */
+  async #compare(file: string, change: FileChange, server: ViteDevServer): Promise<void> {
+    change.isComparing = true
+    const state = await stateOf(file, change.isText)
+    change.isComparing = false
+    change.isCompared = true
+    // The watcher reported another one meanwhile.
+    if (this.#changes.get(file) !== change) return
+    if (state === change.state || state === undefined) return
+    if (change.state !== undefined || change.missedBy.size > 0) server.watcher.emit('change', file)
   }
 }
 

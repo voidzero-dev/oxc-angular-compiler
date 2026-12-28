@@ -1075,13 +1075,32 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   // In JIT mode, templates and styles are modules of their own. The files (normalized) that each
-  // style was compiled from, or that have the error of a module.
+  // style was compiled from, or that have the error of a module, and the reverse.
   const jitResourceFiles = new Map<string, string[]>()
+  const jitResourceReaders = new Map<string, Set<string>>()
 
-  const fileChanges = new FileChanges((file) => {
-    const styles = [...jitResourceFiles].filter(([, files]) => files.includes(normalizePath(file)))
-    return new Set([...readersOf(file), ...styles.map(([id]) => id)])
-  }, updateMissed)
+  function setJitResourceFiles(id: string, files: string[]): void {
+    for (const file of jitResourceFiles.get(id) ?? []) removeOwner(jitResourceReaders, file, id)
+    const normalizedFiles = files.map(normalizePath)
+    jitResourceFiles.set(id, normalizedFiles)
+    for (const file of normalizedFiles) addOwner(jitResourceReaders, file, id)
+  }
+
+  // The files (normalized) that `module` is compiled from: `readersOf` has it for all of them that
+  // are not just any asset.
+  function* filesOf(module: string): Iterable<string> {
+    yield* readerScriptDeps.get(module) ?? []
+    yield* jitResourceFiles.get(module) ?? []
+    for (const resource of componentResources.get(module) ?? []) {
+      yield resource
+      yield* styleDepsCache.get(resource) ?? []
+    }
+  }
+
+  const fileChanges = new FileChanges(
+    (file) => new Set([...readersOf(file), ...(jitResourceReaders.get(normalizePath(file)) ?? [])]),
+    updateMissed,
+  )
 
   // Drop the cached transform of the modules `ids`, so the next request (after
   // the reload `handleHotUpdate` or Vite sends) compiles them again. For the
@@ -1332,7 +1351,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       return result
     } finally {
       mayMissFile ||= hasFailed
-      fileChanges.end(compilation, [id], hasFailed, viteServer)
+      fileChanges.end(compilation, [id], () => filesOf(id), hasFailed, viteServer)
     }
   }
 
@@ -2123,15 +2142,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   /** What `combineErrors` needs for an error of the module `id`. */
   const errorModule = (id: string) => (watchMode ? undefined : id)
 
-  // The templates and styles of JIT mode that could not be loaded, with the files
-  // that have the error or are missing: Vite knows no module for these, and an
-  // edit would leave the page with the error.
-  const failedJitResources = new Map<string, string[]>()
+  // The templates and styles of JIT mode that could not be loaded. Vite knows no
+  // module for the files that have the error or are missing, and an edit of these
+  // would leave the page with the error.
+  const failedJitResources = new Set<string>()
 
   function failJitResource(id: string, files: string[]): void {
     if (!watchMode) return
-    failedJitResources.set(id, files.map(normalizePath))
-    jitResourceFiles.set(id, files.map(normalizePath))
+    failedJitResources.add(id)
+    setJitResourceFiles(id, files)
     for (const file of files) watchFile(file)
   }
 
@@ -2139,12 +2158,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function mayFixJitResource(file: string, isNew: boolean, server: ViteDevServer): boolean {
     if (failedJitResources.size === 0) return false
     const { moduleGraph } = server.environments.client
-    return [...failedJitResources].some(
-      ([id, files]) =>
-        // A new file may be the partial that a stylesheet could not find.
-        (isNew || files.includes(normalizePath(file))) &&
-        // The component may not use it any more.
-        moduleGraph.getModuleById(id)?.importers.size,
+    // A new file may be the partial that a stylesheet could not find.
+    const ids = isNew ? failedJitResources : (jitResourceReaders.get(normalizePath(file)) ?? [])
+    return [...ids].some(
+      // The component may not use it any more.
+      (id) => failedJitResources.has(id) && moduleGraph.getModuleById(id)?.importers.size,
     )
   }
 
@@ -2202,7 +2220,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     })
     styleDeps.push(...files)
     for (const file of styleDeps) plugin.addWatchFile(file)
-    jitResourceFiles.set(id, [ownFile, ...styleDeps].map(normalizePath))
+    setJitResourceFiles(id, [ownFile, ...styleDeps])
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }
@@ -2647,7 +2665,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       return await updateOwnersOf(file, server)
     } finally {
       // A stylesheet can import others than before.
-      fileChanges.end(compilation, readersOf(file), false, server)
+      const styles = [normalizePath(file), ...(styleDepOwners.get(normalizePath(file)) ?? [])]
+      const files = () => styles.flatMap((style) => styleDepsCache.get(style) ?? [])
+      fileChanges.end(compilation, [...readersOf(file)], files, false, server)
     }
   }
 
@@ -3478,7 +3498,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               fail([{ message: (e as Error).message }])
               return
             } finally {
-              fileChanges.end(compilation, [fileId], hasFailed, server)
+              fileChanges.end(compilation, [fileId], () => filesOf(fileId), hasFailed, server)
             }
 
             // The file does not have the class, for longer than `readSource` waits
