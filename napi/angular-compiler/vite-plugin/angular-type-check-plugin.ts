@@ -339,14 +339,14 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
 
   function checkSoon() {
     shown = undefined
-    timer ??= setTimeout(() => {
-      timer = undefined
-      void check()
-    }, DELAY)
+    timer ??= setTimeout(() => void check(), DELAY)
   }
 
   async function check() {
     if (!checker) return
+    // The first check can come before that of a change, and has the change too.
+    clearTimeout(timer)
+    timer = undefined
     if (changed.size > 0) {
       const keyOf = fileKeys()
       // A new file outside of the root is not noticed. It can be what an import did not find.

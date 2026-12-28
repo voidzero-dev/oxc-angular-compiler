@@ -1143,6 +1143,26 @@ describe('dev server', () => {
     })
   })
 
+  // The first check may be done before the next one would be, and has the change.
+  it('tells the first result also after an edit at the start', async () => {
+    const project = createFakeProject(ERROR)
+    let server: ViteDevServer
+    const editor: Plugin = {
+      name: 'editor',
+      configureServer: (started) => void (server = started),
+      buildStart: {
+        order: 'post',
+        sequential: true,
+        handler() {
+          const { pluginContainer } = server.environments.client
+          void pluginContainer.watchChange(project.path('src/app.ts'), { event: 'update' })
+        },
+      },
+    }
+    const { log } = await start(project, {}, { plugins: [plugins(project), editor] })
+    await logs(log, [expect.stringContaining(ERROR.text)])
+  })
+
   it('has nothing to say once it is closed', async () => {
     const project = createFakeProject({ wait: true })
     const { server, log } = await start(project)
