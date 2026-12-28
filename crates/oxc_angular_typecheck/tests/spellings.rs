@@ -176,3 +176,14 @@ export class UserModule {}
         expect_codes(&found, &["TS2322", "TS1149"], &["TS2307"]);
     }
 }
+
+/// `rootDirs` are compared as TypeScript compares paths.
+#[test]
+fn finds_files_in_root_directories_in_another_case() {
+    let options = r#""rootDirs": ["Src", "generated"], "strict": true"#;
+    let tsconfig = TSCONFIG.replace(r#""strict": true"#, options);
+    let main = main_with("./user");
+    let files = [("tsconfig.json", &*tsconfig), ("src/user.ts", USER), ("src/main.ts", &main)];
+    let found = describe(&Project::new("/Users/me/App", &files, &[]).open());
+    expect_codes(&found, &["TS2322"], &["NG3004", "TS1149"]);
+}

@@ -208,21 +208,21 @@ impl<'p> Registry<'p> {
         let in_place = matches!(into, EmitInto::CheckFile(_)).then(|| self.in_place_of(target));
         let in_place = in_place.flatten();
         let root_dirs = &project.options().root_dirs;
+        let logical_path = |path| logical_path(root_dirs, path, project.host().is_case_sensitive());
         let mut module = None;
         if !root_dirs.is_empty() {
-            match logical_path(root_dirs, path) {
+            match logical_path(path) {
                 None if !flags.allow_relative_dts_imports || !is_declaration_file(path) => {
                     return Err(format!("The file {path} is outside of the configured 'rootDir'."));
                 }
                 None => {}
                 Some(target_path) => {
                     // Upstream has an assertion that a source file is in one of them.
-                    let origin = logical_path(root_dirs, origin).unwrap_or(origin);
+                    let origin = logical_path(origin).unwrap_or(origin);
                     if origin == target_path && matches!(into, EmitInto::SourceFile(_)) {
                         return Err(format!("Unable to write a reference to {}.", target.name));
                     }
-                    let in_place =
-                        in_place.as_deref().and_then(|path| logical_path(root_dirs, path));
+                    let in_place = in_place.as_deref().and_then(logical_path);
                     module = Some(relative_import(origin, in_place.unwrap_or(target_path)));
                 }
             }
@@ -322,9 +322,17 @@ fn is_declaration_file(path: &str) -> bool {
 
 /// The path of a file from the longest of the `rootDirs` that it is in, without its extension
 /// (`LogicalFileSystem.logicalPathOfFile`).
-fn logical_path<'a>(root_dirs: &[String], path: &'a str) -> Option<&'a str> {
+fn logical_path<'a>(
+    root_dirs: &[String],
+    path: &'a str,
+    is_case_sensitive: bool,
+) -> Option<&'a str> {
     let inside = root_dirs.iter().filter_map(|root| {
-        let logical = path.strip_prefix(root.trim_end_matches('/'))?;
+        let root = root.trim_end_matches('/');
+        let logical = path.strip_prefix(root);
+        let logical = logical.or_else(|| {
+            if is_case_sensitive { None } else { strip_prefix_in_any_case(path, root) }
+        })?;
         logical.starts_with('/').then_some(logical)
     });
     // There are no special `node_modules` directories in it.
@@ -332,6 +340,17 @@ fn logical_path<'a>(root_dirs: &[String], path: &'a str) -> Option<&'a str> {
         .filter(|logical| !logical.contains("/node_modules/"))
         .min_by_key(|logical| logical.len())
         .map(strip_extension)
+}
+
+/// What follows on `prefix` in a path of a file system that ignores the case of names, which compares
+/// letter by letter.
+fn strip_prefix_in_any_case<'a>(path: &'a str, prefix: &str) -> Option<&'a str> {
+    let mut rest = path.chars();
+    let is_prefix = prefix.chars().all(|expected| {
+        let next = rest.next();
+        next.is_some_and(|next| next == expected || next.to_lowercase().eq(expected.to_lowercase()))
+    });
+    is_prefix.then(|| rest.as_str())
 }
 
 /// `stripExtension`. Like upstream it does not know `.mts` and `.cts`.
@@ -444,8 +463,25 @@ mod tests {
             ("/src/generated/app/a.ts", Some("/app/a")),
             ("/source/a.ts", None),
             ("/dist/node_modules/x/a.d.ts", None),
+            ("/Src/app/a.ts", None),
         ] {
-            assert_eq!(logical_path(&roots, path), expected, "{path}");
+            assert_eq!(logical_path(&roots, path, true), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn finds_a_root_directory_in_another_case() {
+        // The Kelvin sign is a `k` in another case, and needs more bytes.
+        let roots = ["c:/Work/src".to_owned(), "C:/work/src/Übung/".to_owned()];
+        for (path, expected) in [
+            ("C:/work/Src/App/A.ts", Some("/App/A")),
+            ("C:/wor\u{212a}/src/App/a.ts", Some("/App/a")),
+            ("C:/work/src/übung/a.ts", Some("/a")),
+            ("C:/work/source/a.ts", None),
+            ("C:/work/src", None),
+            ("C:/work", None),
+        ] {
+            assert_eq!(logical_path(&roots, path, false), expected, "{path}");
         }
     }
 }

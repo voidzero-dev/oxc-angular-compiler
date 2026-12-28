@@ -67,6 +67,10 @@ impl Host for ProgramHost {
         self.overlay.is_readable(path)
     }
 
+    fn is_case_sensitive(&self) -> bool {
+        self.overlay.is_case_sensitive()
+    }
+
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
         let guard = self.program.0.read().unwrap_or_else(PoisonError::into_inner);
         let program = (*guard)?;

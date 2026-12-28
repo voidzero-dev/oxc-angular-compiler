@@ -87,6 +87,13 @@ pub trait Host: Send + Sync {
         self.read(path).is_some()
     }
 
+    /// Whether names that only differ in their case are different files, as TypeScript sees it
+    /// (`useCaseSensitiveFileNames`). A file still has one name for the project, which is the one that
+    /// all other functions give it.
+    fn is_case_sensitive(&self) -> bool {
+        true
+    }
+
     /// The file that the import of `specifier` in the file `from` leads to, as TypeScript resolves
     /// it for types: a source file, or the declaration file of a package. It has to be a file of the
     /// program, which a JavaScript file is only with `allowJs`.
@@ -166,6 +173,11 @@ impl Host for FileSystemHost {
 
     fn exists(&self, path: &str) -> bool {
         Path::new(path).is_file()
+    }
+
+    fn is_case_sensitive(&self) -> bool {
+        // By default the case counts on no disk of these.
+        !cfg!(any(windows, target_os = "macos"))
     }
 
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {

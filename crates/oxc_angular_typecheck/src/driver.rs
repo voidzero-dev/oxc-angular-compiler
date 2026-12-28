@@ -110,6 +110,10 @@ impl Host for ProjectHost {
         exists || self.allow_missing_styles && has_extension(path, &STYLES)
     }
 
+    fn is_case_sensitive(&self) -> bool {
+        self.program.is_case_sensitive()
+    }
+
     fn resolve_module(&self, specifier: &str, from: &str) -> Option<String> {
         self.program.resolve_module(specifier, from)
     }
