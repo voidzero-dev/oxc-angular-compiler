@@ -6,7 +6,9 @@
 import { EventEmitter } from 'node:events'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
+import { createServer as createHttpServer } from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
+import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 
@@ -15,12 +17,14 @@ import {
   normalizePath,
   type FullReloadPayload,
   type HotPayload,
+  type InlineConfig,
   type ViteDevServer,
 } from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 import { FileChanges } from '../vite-plugin/utils/file-changes.js'
+import { SharedRuns } from '../vite-plugin/utils/shared-runs.js'
 
 const spies = vi.hoisted(() => ({
   normalizePath: undefined as unknown as ReturnType<typeof vi.fn>,
@@ -50,7 +54,11 @@ export class A {}
 `
 
 /** Starts a dev server for a new project of `files`. */
-async function start(files: Record<string, string>, options: PluginOptions = {}) {
+async function start(
+  files: Record<string, string>,
+  options: PluginOptions = {},
+  config: InlineConfig = {},
+) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'many-file-changes-')))
   cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
   const write = (files: Record<string, string>) => {
@@ -64,6 +72,7 @@ async function start(files: Record<string, string>, options: PluginOptions = {})
     configFile: false,
     logLevel: 'silent',
     optimizeDeps: { noDiscovery: true },
+    ...config,
     server: {
       middlewareMode: true,
       ws: false,
@@ -86,6 +95,10 @@ async function start(files: Record<string, string>, options: PluginOptions = {})
     ],
   })
   cleanups.push(() => server.close())
+  const http = createHttpServer(server.middlewares).listen(0, '127.0.0.1')
+  await new Promise((done) => http.once('listening', done))
+  cleanups.push(() => http.close())
+  const { port } = http.address() as AddressInfo
 
   const { client, ssr } = server.environments
   return {
@@ -104,6 +117,10 @@ async function start(files: Record<string, string>, options: PluginOptions = {})
     },
     load: async (files: Record<string, string>, environment = client) => {
       for (const file of Object.keys(files)) await environment.transformRequest(`/${file}`)
+    },
+    update: async (id: string) => {
+      const query = `c=${encodeURIComponent(id)}&t=${Date.now()}`
+      return (await fetch(`http://127.0.0.1:${port}/@ng/component?${query}`)).text()
     },
     toPage: vi.spyOn(client.hot, 'send'),
     toRunner: vi.spyOn(ssr.hot, 'send'),
@@ -237,6 +254,66 @@ describe('many files that change at once', () => {
       const [mod] = ssr.moduleGraph.getModulesByFile(normalizePath(join(ssr.config.root, file)))!
       expect(mod!.transformResult).toBeNull()
     }
+  })
+
+  it('compile the stylesheets that use them a few times', async () => {
+    const partials = (value: number) =>
+      many(20, (n) => ({ [`_p${n}.scss`]: `$v${n}: ${value}px;` }))
+    const names = [...Array(20).keys()]
+    const style = `${names.map((n) => `@use "./p${n}";`).join('')}
+b { margin: ${names.map((n) => `p${n}.$v${n}`).join(' + ')} }`
+    const compiled = vi.fn()
+    let wait: Promise<void> | undefined
+    const plugin = {
+      postcssPlugin: 'count',
+      async Once() {
+        compiled()
+        await wait
+      },
+    }
+    const { edit, load, update, toPage } = await start(
+      {
+        'a.ts': component("template: '<b></b>', styleUrl: './a.scss'"),
+        'b.ts': component("template: '<b></b>', styles: '@use \"./a\";'"),
+        'a.scss': style,
+        ...partials(1),
+      },
+      { inlineStylesExtension: 'scss' },
+      { css: { postcss: { plugins: [plugin] } } },
+    )
+    await load({ 'a.ts': '', 'b.ts': '' })
+    compiled.mockClear()
+    toPage.mockClear()
+    // Until all of them are waiting for that.
+    const { reads } = spyOnReads()
+    wait = vi
+      .waitFor(() => names.forEach((n) => expect(reads.has(`_p${n}.scss`)).toBe(true)), 10_000)
+      .then(() => new Promise((resolve) => setTimeout(resolve, 100)))
+    await edit(partials(2))
+    // Not 20 times each.
+    expect(compiled.mock.calls.length).toBeLessThan(2 * 10)
+    const updates = namesOf(toPage)
+    expect(new Set(updates)).toEqual(new Set(['angular:component-update']))
+    expect(updates.length).toBeLessThan(2 * 10)
+    expect(await update('a.ts@A')).toContain('margin: 40px')
+    expect(await update('b.ts@A')).toContain('margin: 40px')
+  })
+
+  it('share a run that begins after them', async () => {
+    const runs = new SharedRuns<number>()
+    const ends: (() => void)[] = []
+    const run = vi.fn(async () => {
+      const n = run.mock.calls.length
+      await new Promise<void>((resolve) => ends.push(resolve))
+      return n
+    })
+    const results = Array.from({ length: 20 }, () => runs.run('a', run))
+    expect(run).toHaveBeenCalledTimes(2)
+    ends[0]!()
+    expect(await results[0]).toBe(1)
+    await vi.waitFor(() => expect(run).toHaveBeenCalledTimes(3))
+    for (const end of ends) end()
+    expect(await Promise.all(results)).toEqual([1, 2, ...Array(18).fill(3)])
   })
 
   it.each([

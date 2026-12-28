@@ -91,6 +91,7 @@ import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compile
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { RolldownStyles } from './utils/rolldown-styles.js'
+import { SharedRuns } from './utils/shared-runs.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
@@ -1671,6 +1672,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return (await compileComponentStyle(stylePath, content, styleContextFor(''))).css
   }
 
+  // Very many files that a stylesheet is compiled from can change at once.
+  const styleRefreshes = new SharedRuns<string | undefined>()
+  const inlineStyleRefreshes = new SharedRuns<(live: LiveComponent | undefined) => boolean>()
+
   // The same for `stylePath`, a normalized path or `inlineStylesKey`, that a
   // changed file is a dependency of. If that switched a nested `@use`/`@import`,
   // the newly loaded file must be tracked, too. Returns whether the CSS of a
@@ -1680,9 +1685,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   ): Promise<(live: LiveComponent | undefined) => boolean> {
     resourceCache.delete(stylePath)
     if (stylePath.endsWith(INLINE_STYLES)) {
-      return refreshInlineStyles(stylePath.slice(0, -INLINE_STYLES.length))
+      const file = stylePath.slice(0, -INLINE_STYLES.length)
+      return inlineStyleRefreshes.run(file, () => refreshInlineStyles(file))
     }
-    const css = await refreshStyleDeps(stylePath)
+    const css = await styleRefreshes.run(stylePath, () => refreshStyleDeps(stylePath))
     return (live) => css === undefined || live?.resources.get(stylePath) !== css
   }
 
@@ -2716,6 +2722,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // so wait for that before anything is compiled with it.
     const content =
       readersOf(file).size > 0 ? await readSource(file).catch(() => undefined) : undefined
+    // An update that is told after this has the file, too.
+    const readAt = lastTimestamp
     let handled = false
     let reloaded = false
     // The components to update. An event is not idempotent, and a component
@@ -2786,7 +2794,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // component and a templateUrl of another, so both owner sets are
     // dispatched (issue #450).
     if (styleComponentOwners.has(normalizedFile)) {
-      const css = await refreshStyleDeps(file)
+      const css = await styleRefreshes.run(normalizedFile, () => refreshStyleDeps(file))
       for (const owner of styleComponentOwners.get(normalizedFile) ?? []) {
         if (dispatchOwner(owner, normalizedFile, css)) {
           debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
@@ -2811,7 +2819,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       }
     }
     for (const [owner, changes] of updates) {
-      const classNames = [...componentsByFile.get(owner)!].filter((name) => changes.has(name))
+      const classNames = [...componentsByFile.get(owner)!].filter(
+        (name) => changes.has(name) && updateOf(`${owner}@${name}`) <= readAt,
+      )
       dispatchChangedComponents(server, owner, classNames, (_, name) => changes.get(name)!)
     }
     return handled
