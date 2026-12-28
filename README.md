@@ -13,20 +13,24 @@ A high-performance Angular template compiler written in Rust, leveraging the [Ox
 - **Full Angular Support** - Components, directives, pipes, injectables, and NgModules
 - **Hot Module Replacement** - Fast refresh for templates and styles during development
 - **Style Encapsulation** - ViewEncapsulation.Emulated, None, and ShadowDom support
-- **i18n Ready** - Message extraction with XLIFF 1.2/2.0, XMB, and XTB formats
+- **i18n Ready** - `i18n` attributes and `$localize`, with the message IDs of the Angular CLI
 - **Build Optimizations** - Constant folding, pure function extraction, unused code removal
 - **Type Checking** - `oxc-ngc` reports what `ngc --noEmit` reports, templates included, and
   so does the Vite plugin with `typeCheck: true`
   ([more](napi/angular-compiler/README.md#type-checking))
+- **Migration** - [A guide](napi/angular-compiler/README.md#migrating-from-the-angular-cli) for
+  projects of the Angular CLI, and a
+  [skill](napi/angular-compiler/skills/migrate-from-angular-cli/SKILL.md) that lets a coding agent do
+  it
 
 ## Installation
 
 ```bash
-npm install @oxc-angular/vite
+npm install -D @oxc-angular/vite vite
 # or
-pnpm add @oxc-angular/vite
+pnpm add -D @oxc-angular/vite vite
 # or
-yarn add @oxc-angular/vite
+yarn add -D @oxc-angular/vite vite
 ```
 
 ## Quick Start
@@ -34,7 +38,7 @@ yarn add @oxc-angular/vite
 ### Vite Plugin
 
 ```typescript
-// vite.config.ts
+// vite.config.mts
 
 import { angular } from '@oxc-angular/vite'
 import { defineConfig } from 'vite'
@@ -42,13 +46,19 @@ import { defineConfig } from 'vite'
 export default defineConfig({
   plugins: [
     angular({
-      // Optional configuration
-      angularVersion: { major: 21, minor: 0, patch: 0 },
-      liveReload: true,
+      // The tsconfig that names the files of the app
+      tsconfig: 'tsconfig.app.json',
+      // Type errors, those of templates too, in the terminal, over the page and in builds
+      typeCheck: true,
     }),
   ],
 })
 ```
+
+Vite starts from an `index.html` in the root of the project, which loads `/src/main.ts` and the global
+styles. The [migration guide](napi/angular-compiler/README.md#migrating-from-the-angular-cli) has the
+steps for a project of the Angular CLI, and the
+[README of the package](napi/angular-compiler/README.md) all options.
 
 ### Programmatic API
 
@@ -189,6 +199,7 @@ Pre-built binaries are available for:
 
 - Node.js 20.19.0+ or 22.12.0+
 - Vite 8.0.0+ (for Vite plugin)
+- Angular 19.0+
 
 ## Development
 

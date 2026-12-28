@@ -23,7 +23,8 @@
     "bin/**/*",
     "index.d.ts",
     "index.js",
-    "dist/**/*"
+    "dist/**/*",
+    "skills/**/*"
   ],
   "type": "module",
   "typesVersions": {
