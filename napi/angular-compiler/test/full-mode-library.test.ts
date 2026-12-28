@@ -24,7 +24,7 @@ const root = join(fileURLToPath(new URL('.', import.meta.url)), '.full-mode-libr
 const library = join(root, 'node_modules/ui')
 
 const LIBRARY = `
-import { Component, Directive, NgModule } from '@angular/core';
+import { Component, Directive, NgModule, forwardRef } from '@angular/core';
 
 @Component({ selector: 'ui-badge', template: 'badge', standalone: false }) export class Badge {}
 @NgModule({ declarations: [Badge], exports: [Badge] }) export class BadgeModule {}
@@ -32,15 +32,18 @@ import { Component, Directive, NgModule } from '@angular/core';
 @Directive({ selector: '[uiMark]', standalone: false }) export class Mark {}
 @NgModule({ declarations: [Mark], exports: [BadgeModule, Mark] }) export class UiModule {}
 
+@NgModule({ declarations: [forwardRef(() => Late)], exports: [forwardRef(() => Late)] }) export class LateModule {}
+@Directive({ selector: '[uiLate]', standalone: false }) export class Late {}
+
 @Component({ selector: 'ui-unused', template: 'nothing uses this', standalone: false }) export class Unused {}
 @NgModule({ declarations: [Unused], exports: [Unused] }) export class UnusedModule {}
 `
 
 const APP = `
 import { Component, NgModule } from '@angular/core';
-import { UiModule } from 'ui';
+import { LateModule, UiModule } from 'ui';
 
-@Component({ selector: 'app-root', imports: [UiModule], template: '<ui-badge uiMark />' })
+@Component({ selector: 'app-root', imports: [UiModule, LateModule], template: '<ui-badge uiMark uiLate />' })
 export class App {}
 
 @Component({ selector: 'app-old', template: '<ui-badge uiMark />', standalone: false }) export class Old {}
@@ -68,7 +71,15 @@ beforeAll(() => {
     },
   })
   expect(diagnostics.map((d) => ts.flattenDiagnosticMessageText(d.messageText, '\n'))).toEqual([])
-  expect(readFileSync(join(library, 'index.js'), 'utf8')).toContain('ngJitMode')
+  const code = readFileSync(join(library, 'index.js'), 'utf8')
+  expect(code).toContain('ngJitMode')
+  expect(code).toContain('exports: () => [Late]')
+  // What esbuild makes of a function with `keepNames`.
+  writeFileSync(
+    join(library, 'index.js'),
+    `const __name = (target, value) => Object.defineProperty(target, 'name', { value, configurable: true });
+${code.replace('exports: () => [Late]', 'exports: __name(() => [Late], "exports")')}`,
+  )
 })
 
 afterAll(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
@@ -105,7 +116,7 @@ describe('a library in full mode', () => {
     // `ngJitMode` is `false`, so nothing sets the scopes of the library.
     expect(output[0].code).not.toContain('ngJitMode')
     const { App, Old } = await load(join(root, 'dist/app.mjs'))
-    expect(directives(App)).toEqual(['App', 'Badge', 'Mark'])
+    expect(directives(App)).toEqual(['App', 'Badge', 'Mark', 'Late'])
     expect(directives(Old)).toEqual(['Badge', 'Mark', 'Old'])
     // An NgModule that nothing uses is still dropped, with its components.
     expect(output[0].code).not.toContain('nothing uses this')
@@ -126,6 +137,7 @@ describe('a library in full mode', () => {
       const ui = await load(file)
       expect(ui.UiModule.ɵmod.exports()).toEqual([ui.BadgeModule, ui.Mark])
       expect(ui.BadgeModule.ɵmod.exports()).toEqual([ui.Badge])
+      expect(ui.LateModule.ɵmod.exports()).toEqual([ui.Late])
     } finally {
       await server.close()
     }

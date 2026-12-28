@@ -123,6 +123,27 @@ fn sets_the_scope_where_the_exports_mean_something_else() {
     }
 }
 
+/// With `keepNames`, esbuild puts a call around the function that ngtsc writes for forward references.
+/// The code doesn't tell what the others give, either.
+#[test]
+fn sets_the_scope_where_the_exports_are_no_list_or_function() {
+    for scope in [
+        "{ declarations: /* @__PURE__ */ __name(() => [A], \"declarations\"), exports: /* @__PURE__ */ __name(() => [A], \"exports\") }",
+        "{exports:n(function(){return[A]},\"exports\")}",
+        "{ exports: LIST }",
+        "{ exports() { return [A]; } }",
+        "{ ...SCOPE }",
+        "SCOPE",
+    ] {
+        let code = format!(
+            "class M {{ static ɵmod = i0.ɵɵdefineNgModule({{ type: M }}); }}\n(function () {{ (typeof ngJitMode === \"undefined\" || ngJitMode) && i0.ɵɵsetNgModuleScope(M, {scope}); }})();\nclass A {{}}\n"
+        );
+        let expected =
+            edited(&code, &[("(typeof ngJitMode === \"undefined\" || ngJitMode)", "true")]);
+        assert_eq!(link(&code, &NO_JIT), Some(expected));
+    }
+}
+
 #[test]
 fn leaves_other_scopes_as_they_are() {
     for scope in [

@@ -539,16 +539,18 @@ impl<'a> DeclarationCollector<'_, 'a> {
     fn keep_ng_module_exports(&mut self, guard: &Expression<'a>, call: &CallExpression<'a>) {
         // The call follows the class. Minifiers can give the class another name inside it.
         let definition = self.ng_module.take();
-        let Some(exports) = call
-            .arguments
-            .get(1)
-            .and_then(|scope| AstValue::new(scope.as_expression()?).object().ok()?.get("exports"))
-        else {
+        let scope = call.arguments.get(1).and_then(|scope| scope.as_expression());
+        let scope = scope.and_then(|scope| AstValue::new(scope).object().ok());
+        let exports = scope.and_then(|scope| scope.get("exports"));
+        if scope.is_some() && exports.is_none() {
             return;
-        };
-        let mut references = ReferenceCollector(Vec::new());
-        references.visit_expression(exports.expression());
-        let definition = definition.filter(|&(_, scope)| {
+        }
+        // Any other expression can give a list or a function: esbuild's `keepNames` writes
+        // `exports: __name(() => [A], "exports")`
+        let exports = exports.filter(|exports| exports.is_array() || exports.is_function());
+        let definition = definition.zip(exports).filter(|&((_, scope), exports)| {
+            let mut references = ReferenceCollector(Vec::new());
+            references.visit_expression(exports.expression());
             references.0.iter().all(|&reference| {
                 let symbol = self.scoping.get_reference(reference).symbol_id();
                 symbol.is_some_and(|symbol| {
@@ -558,13 +560,13 @@ impl<'a> DeclarationCollector<'_, 'a> {
             })
         });
         let edit = match definition {
-            Some((insert_at, _)) => {
+            Some(((insert_at, _), exports)) => {
                 // Read lazily, as in `link_ng_module`
                 let arrow = if exports.is_function() { "" } else { "() => " };
                 let exports = exports.source(self.source);
                 Edit::insert(insert_at, format!(" exports: {arrow}{exports},"))
             }
-            // The names in `exports` mean something else in the definition
+            // The definition can't have the `exports`, or their names mean something else in it
             None => Edit::replace(guard.span().start, guard.span().end, "true".to_string()),
         };
         self.edits.push(edit);
