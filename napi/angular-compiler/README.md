@@ -1241,7 +1241,8 @@ Pre-built binaries for:
 ## Requirements
 
 - Node.js 20.19.0+ or 22.12.0+
-- Vite 8.0.0+ (for Vite plugin)
+- Vite 8.0.0+ (for Vite plugin); 8.0.1+ for an app with zone.js that the dev server renders, as
+  8.0.0 cannot load the helpers of `async` functions there ("module is not defined")
 - Angular 19 or later; the plugin warns of an older one
 
 ## Development
