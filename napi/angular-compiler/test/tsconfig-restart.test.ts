@@ -3,7 +3,15 @@
  * the app's tsconfig, a config it extends or one it references. Vite's resolver
  * keeps the `paths` that it has read, so compiling again would not be enough.
  */
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 
@@ -335,7 +343,7 @@ describe('a changed tsconfig in `vite build --watch`', () => {
       },
     })) as Rolldown.RolldownWatcher
     onTestFinished(() => watcher.close())
-    return { write, messages, builds: (text: string) => expectBuild(root, text) }
+    return { write, messages, watcher, builds: (text: string) => expectBuild(root, text) }
   }
 
   it.each(Object.entries(cases))(
@@ -367,6 +375,25 @@ describe('a changed tsconfig in `vite build --watch`', () => {
       },
       { timeout: 20_000, interval: 50 },
     )
+  })
+
+  // On Windows, the main thread can hang for ever when a watched directory changes while
+  // Rolldown's watcher stops: https://github.com/notify-rs/notify/issues/1051
+  it('does not remove its own watched file when the watcher closes', async () => {
+    const { dir: temp } = createProject({})
+    for (const name of ['TMPDIR', 'TEMP', 'TMP']) vi.stubEnv(name, temp)
+    onTestFinished(() => void vi.unstubAllEnvs())
+    const config = { compilerOptions: { ...OPTIONS, ...paths('one') } }
+    const app = await watchApp({ 'app/tsconfig.json': config })
+    await app.builds('ONE')
+    const stamps = () =>
+      readdirSync(temp, { encoding: 'utf-8', recursive: true }).filter((file) =>
+        file.endsWith('client.stamp'),
+      )
+    const watched = stamps()
+    expect(watched).toHaveLength(1)
+    await app.watcher.close()
+    expect(stamps()).toEqual(watched)
   })
 })
 

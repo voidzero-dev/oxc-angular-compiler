@@ -3181,11 +3181,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       },
       closeWatcher() {
         if (!watchedTsconfig) return
-        const { stamp, environments } = watchedTsconfig
+        const { environments } = watchedTsconfig
         environments.delete(this.environment)
-        if (environments.size > 0) return
-        watchedTsconfig = undefined
-        if (stamp !== undefined) rmSync(dirname(stamp), { recursive: true, force: true })
+        // The stamp is still watched here, so it stays until the process exits. On Windows, the
+        // main thread can hang for ever when a watched directory changes while Rolldown's watcher
+        // stops (https://github.com/notify-rs/notify/issues/1051, not fixed in Rolldown 1.6).
+        if (environments.size === 0) watchedTsconfig = undefined
       },
       buildEnd() {
         return rolldownStyles.endBuild()
