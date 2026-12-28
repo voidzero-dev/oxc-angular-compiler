@@ -13,7 +13,7 @@ const JIT_RESOURCE_REGEX = /^angular:jit:(template|style):(file|inline);(.*)$/s
  * The id of a style's module: the path of the stylesheet, or a hash for an inline style. It must
  * not end like the file: Vite would take the module for CSS.
  */
-const JIT_STYLE_REGEX = /^\0angular:jit:style:(file|inline);(.*);$/
+export const JIT_STYLE_REGEX = /^\0angular:jit:style:(file|inline);(.*);$/
 
 interface InlineStyle {
   source: string
