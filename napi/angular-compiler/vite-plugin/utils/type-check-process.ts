@@ -1,8 +1,10 @@
 import { fork, type ChildProcess } from 'node:child_process'
+import { existsSync } from 'node:fs'
 
 import type { TypeCheckChanges, TypeCheckOptions, TypeCheckOutput, TypeCheckResult } from '#binding'
 
 import type { TypeCheckRequest, TypeCheckResponse } from '../type-check/protocol.js'
+import { swapCase } from './case-sensitive.ts'
 
 /** The type checker ended its process, or something else did. */
 export class TypeCheckCrash extends Error {
@@ -55,8 +57,8 @@ export class TypeCheckProcess {
   readonly #options: TypeCheckOptions
   readonly #output: TypeCheckOutput | undefined
   readonly #script: URL
-  /** The texts that are used instead of those on the disk, for a new process. */
-  readonly #files: Map<string, string>
+  /** The texts that are used instead of those on the disk, for a new process, by {@link keyOf}. */
+  readonly #files = new Map<string, { path: string; text: string }>()
   #worker: Worker | undefined
   /** What the process was not told yet. */
   #changes: TypeCheckChanges[] = []
@@ -76,7 +78,7 @@ export class TypeCheckProcess {
   constructor(options: TypeCheckOptions = {}, output?: TypeCheckOutput, script?: URL) {
     this.#options = options
     this.#output = output
-    this.#files = new Map(Object.entries(options.files ?? {}))
+    this.#setFiles(options.files)
     // The sources of this package run in Node as they are.
     const extension = import.meta.url.endsWith('.ts') ? 'ts' : 'js'
     this.#script = script ?? new URL(`../type-check/worker.${extension}`, import.meta.url)
@@ -92,8 +94,8 @@ export class TypeCheckProcess {
    * the result for the files before the change.
    */
   update(changes: TypeCheckChanges): void {
-    for (const path of changes.changed ?? []) this.#files.delete(path)
-    for (const [path, text] of Object.entries(changes.files ?? {})) this.#files.set(path, text)
+    for (const path of changes.changed ?? []) this.#files.delete(keyOf(path))
+    this.#setFiles(changes.files)
     // A process that is not there yet finds everything as it is then.
     if (this.#worker) this.#changes.push(changes)
     this.#revision++
@@ -118,6 +120,14 @@ export class TypeCheckProcess {
   close(): void {
     this.#isClosed = true
     if (this.#worker) this.#stop(this.#worker)
+  }
+
+  #setFiles(files: Record<string, string> | undefined) {
+    for (const [path, text] of Object.entries(files ?? {})) {
+      const key = keyOf(path)
+      // A process goes on to call a file as it did when its text came.
+      this.#files.set(key, { path: this.#files.get(key)?.path ?? path, text })
+    }
   }
 
   /** Ends a process at once, also during a check. */
@@ -192,8 +202,10 @@ export class TypeCheckProcess {
     // `close` rather than `exit`: only then stderr is complete.
     child.on('close', (exitCode, signal) => this.#end(worker, crash(worker, exitCode, signal)))
     child.on('error', (error) => this.#end(worker, error))
-    const options = { ...this.#options, files: Object.fromEntries(this.#files) }
-    worker.opened = this.#send(worker, { type: 'open', options })
+    const files = Object.fromEntries(
+      Array.from(this.#files.values(), ({ path, text }) => [path, text]),
+    )
+    worker.opened = this.#send(worker, { type: 'open', options: { ...this.#options, files } })
     return worker
   }
 
@@ -220,6 +232,22 @@ export class TypeCheckProcess {
 }
 
 type DistributiveOmit<T, K extends PropertyKey> = T extends unknown ? Omit<T, K> : never
+
+let isCaseSensitive: boolean | undefined
+
+/**
+ * The same for each way to write the path of a file, as the type checker compares paths: Windows
+ * has two separators, and there and mostly on macOS the case does not count.
+ */
+function keyOf(path: string): string {
+  const isWindows = process.platform === 'win32'
+  // The type checker looks for its executable too.
+  isCaseSensitive ??= !existsSync(swapCase(process.execPath))
+  if (isCaseSensitive && !isWindows) return path
+  // Each character for itself, or the last `Σ` of a word becomes another letter than the others.
+  const key = path.replace(/[A-Z]|[^\0-\x7f\u0130]/gu, (character) => character.toLowerCase())
+  return isWindows ? key.replaceAll('\\', '/') : key
+}
 
 /** Whether this process waits for the other one before it ends. */
 function setReferenced(child: ChildProcess, isReferenced: boolean) {

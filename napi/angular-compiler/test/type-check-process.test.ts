@@ -1,11 +1,13 @@
 /** The process that type checks, seen from the one that starts it. */
 import { fork, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
-import { readFileSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { pathToFileURL } from 'node:url'
 
+import type { TypeCheckChanges } from '#binding'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
+import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
 import { TypeCheckCrash, TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
 import { createProject } from './type-check-project.js'
 
@@ -153,6 +155,71 @@ describe('TypeCheckProcess', () => {
     const check = checker.check()
     process.kill(pid, 'SIGKILL')
     expect((await check).errorCount).toBe(1)
+    expect(checker.pid).not.toBe(pid)
+  })
+
+  it('knows a file by each way to write its path, as the type checker does', async () => {
+    const { path, tsconfig } = createProject()
+    const html = path('src/app.html')
+    const other = existsSync(swapCase(html)) ? swapCase(html) : html
+    const others = process.platform === 'win32' ? [other, html.replaceAll('/', '\\')] : [other]
+    for (const other of others) {
+      const wrong = '<app-user [name]="count" />'
+      const checker = closed(new TypeCheckProcess({ tsconfig, files: { [other]: wrong } }))
+      // Before there is a process, in one that has the text, and in the next one.
+      checker.update({ files: { [html]: `${wrong}{{ missing }}` } })
+      expect((await checker.check()).errorCount).toBe(2)
+      checker.update({ files: { [other]: wrong } })
+      expect((await checker.check()).errorCount).toBe(1)
+      checker.update({ changed: [html] })
+      expect((await checker.check()).errorCount).toBe(0)
+      const pid = checker.pid!
+      checker.update({ changed: [] })
+      process.kill(pid, 'SIGKILL')
+      expect((await checker.check()).errorCount).toBe(0)
+      expect(checker.pid).not.toBe(pid)
+    }
+  })
+
+  it('compares paths as on Windows there', async () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!
+    Object.defineProperty(process, 'platform', { ...platform, value: 'win32' })
+    onTestFinished(() => void Object.defineProperty(process, 'platform', platform))
+    const texts = async (files: Record<string, string>, ...changes: TypeCheckChanges[]) => {
+      const checker = closed(new TypeCheckProcess({ files }, undefined, FAKE))
+      for (const change of changes) checker.update(change)
+      return (await checker.check()).text.split(' ').slice(1).join(' ')
+    }
+    const files = { 'C:\\app\\main.ts': 'main', 'C:\\app\\ΟΔΟΣ.ts': 'street', 'C:\\İ.ts': 'dot' }
+    expect(await texts(files)).toBe('main,street,dot')
+    expect(await texts(files, { changed: ['C:/app/main.ts'] })).toBe('street,dot')
+    expect(await texts(files, { changed: ['c:\\APP/Main.ts'] })).toBe('street,dot')
+    // Each character alone: the last Σ of a word is not ς, and İ is no i.
+    expect(await texts(files, { changed: ['C:/app/οδοσ.ts'] })).toBe('main,dot')
+    expect(await texts(files, { changed: ['C:/app/οδος.ts', 'C:/i.ts', 'C:/i̇.ts'] })).toBe(
+      'main,street,dot',
+    )
+    expect(await texts(files, { files: { 'c:/app/main.ts': 'new' } })).toBe('new,street,dot')
+    // The name of a file is the one that came first, unless it is another file now.
+    const names = { files: { 'c:/app/Main.ts': 'paths' } }
+    const main = { 'C:/app/main.ts': 'main' }
+    expect(await texts(main, names)).toBe('C:/app/main.ts')
+    expect(await texts(main, { ...names, changed: ['C:/APP/main.ts'] })).toBe('c:/app/Main.ts')
+  })
+
+  it('calls a file that is only in memory as before after a restart', async () => {
+    const { path, tsconfig } = createProject({ 'src/b.ts': "import { a } from './New'\na.at(0)\n" })
+    const file = path('src/New.ts')
+    const isSame = existsSync(swapCase(path('src/b.ts')))
+    const files = { [file]: "export const a = 'a'\n" }
+    const checker = closed(new TypeCheckProcess({ tsconfig, files }))
+    expect((await checker.check()).errorCount).toBe(0)
+    checker.update({ files: { [isSame ? path('src/new.ts') : file]: "export const a = ['b']\n" } })
+    const result = await checker.check()
+    const pid = checker.pid!
+    checker.update({ changed: [] })
+    process.kill(pid, 'SIGKILL')
+    expect(await checker.check()).toEqual(result)
     expect(checker.pid).not.toBe(pid)
   })
 

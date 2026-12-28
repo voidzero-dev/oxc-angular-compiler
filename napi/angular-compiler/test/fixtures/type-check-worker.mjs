@@ -1,6 +1,7 @@
 /**
  * Stands in for the script that type checks. What it does is in the texts of the files that it
- * gets: the last one is a list of commands. A result has all texts so far as its `text`.
+ * gets: the last one is a list of commands. A result has all texts so far as its `text`, or the
+ * paths.
  */
 let files = {}
 
@@ -24,9 +25,10 @@ process.on('message', async (request) => {
     }
     if (command === 'error') return process.send({ id, error: 'something went wrong' })
   }
+  const found = commands.includes('paths') ? Object.keys(files) : Object.values(files)
   process.send({
     id,
-    result: { text: `${process.pid} ${Object.values(files).join()}` },
+    result: { text: `${process.pid} ${found.join()}` },
     memory: commands.includes('grow') ? 2 ** 31 : 2 ** 28,
   })
 })
