@@ -10,7 +10,7 @@ import { createServer as createHttpServer } from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
-import { basename, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import {
@@ -137,10 +137,11 @@ const namesOf = ({ mock }: { mock: { calls: unknown[][] } }) =>
   })
 
 /**
- * Counts how often each file is read with `readFile`, and how many are read at once. After `hold`,
- * the next read of a file waits until the function is called that it returns.
+ * Counts how often each file in `root` is read with `readFile`, and how many are read at once. After
+ * `hold`, the next read of a file waits until the function is called that it returns. The server of
+ * an earlier test can still read a file of the same name in its own folder.
  */
-function spyOnReads() {
+function spyOnReads(root: string) {
   const reads = new Map<string, number>()
   const held = new Map<string, Promise<void>>()
   const most = { atOnce: 0 }
@@ -149,7 +150,9 @@ function spyOnReads() {
   const spy = vi.spyOn(fsp, 'readFile').mockImplementation((async (
     ...args: Parameters<typeof readFile>
   ) => {
-    const file = basename(args[0] as string)
+    const path = args[0] as string
+    if (normalizePath(dirname(path)) !== root) return readFile(...args)
+    const file = basename(path)
     reads.set(file, (reads.get(file) ?? 0) + 1)
     most.atOnce = Math.max(most.atOnce, ++reading)
     const wait = held.get(file)
@@ -182,8 +185,8 @@ function useFakeTimers(): void {
 describe('many files that change at once', () => {
   it('are each read twice, and only some at the same time', async () => {
     const files = many(100, (n) => ({ [`s${n}.ts`]: 'export const value = 1' }))
-    const { edit } = await start(files)
-    const { reads, most } = spyOnReads()
+    const { edit, server } = await start(files)
+    const { reads, most } = spyOnReads(server.config.root)
     useFakeTimers()
     await edit(files)
     const total = () => [...reads.values()].reduce((sum, count) => sum + count, 0)
@@ -285,7 +288,7 @@ b { margin: ${names.map((n) => `p${n}.$v${n}`).join(' + ')} }`
         await wait
       },
     }
-    const { edit, load, update, toPage } = await start(
+    const { edit, load, server, update, toPage } = await start(
       {
         'a.ts': component("template: '<b></b>', styleUrl: './a.scss'"),
         'b.ts': component("template: '<b></b>', styles: '@use \"./a\";'"),
@@ -299,7 +302,7 @@ b { margin: ${names.map((n) => `p${n}.$v${n}`).join(' + ')} }`
     compiled.mockClear()
     toPage.mockClear()
     // Until all of them are waiting for that.
-    const { reads } = spyOnReads()
+    const { reads } = spyOnReads(server.config.root)
     wait = vi
       .waitFor(() => names.forEach((n) => expect(reads.has(`_p${n}.scss`)).toBe(true)), 10_000)
       .then(() => new Promise((resolve) => setTimeout(resolve, 100)))
@@ -389,7 +392,7 @@ describe('a file that is saved twice in a moment while many others change', () =
     const { client } = server.environments
     const code = async () => (await client.transformRequest('/a.ts'))!.code
     expect(await code()).toContain('"text"')
-    const { reads, hold } = spyOnReads()
+    const { reads, hold } = spyOnReads(server.config.root)
     const release = hold('text.ts')
     const edited = edit(script('first'))
     await vi.waitFor(() => expect(reads.has('text.ts')).toBe(true), 10_000)
@@ -412,7 +415,7 @@ describe('a file that is saved twice in a moment while many others change', () =
     const server = { watcher: new EventEmitter() } as unknown as ViteDevServer
     const reported = vi.fn()
     server.watcher.on('change', reported)
-    const { reads, hold } = spyOnReads()
+    const { reads, hold } = spyOnReads(normalizePath(root))
     useFakeTimers()
 
     writeFileSync(template!, 'first')
