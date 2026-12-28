@@ -51,8 +51,15 @@ const CHECKED = /\.(?:[cm]?[jt]sx?|html?|svg|css|s[ac]ss|less|json)$/i
 
 /** The checks of builds that run now or wait for their turn, by their options. */
 const running = new Map<string, Promise<TypeCheckResult>>()
-/** Those of a builder, which builds its environments one after the other, or of one build. */
-const checksOf = new WeakMap<object, Map<string, Promise<TypeCheckResult>>>()
+
+/** What a builder does, which builds its environments one after the other, or one build. */
+interface Run {
+  /** By their options. */
+  checks: Map<string, Promise<TypeCheckResult>>
+  /** The builds that have ended. One that starts again is part of another run. */
+  ended: Set<object>
+}
+const runs = new WeakMap<object, Run>()
 const builderOf = new WeakMap<object, object>()
 /** The results that a build has printed. */
 const printed = new WeakSet<TypeCheckResult>()
@@ -116,7 +123,8 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
         }
         const build = this.environment ?? self
         if (this.meta.watchMode) {
-          project ??= watchProject(getOptions())
+          // Without builds, it was closed.
+          if (!project?.builds.size) project = watchProject(getOptions())
           project.builds.set(
             build,
             [...outputs].map((directory) => resolve(cwd, directory)),
@@ -167,8 +175,10 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
       watched.delete(project.key)
       void project.checker.then((checker) => checker.close())
     },
-    // A server closes its environments, and a restarted one starts another plugin.
     closeBundle() {
+      const build = this.environment ?? self
+      runs.get(builderOf.get(build) ?? build)?.ended.add(build)
+      // A server closes its environments, and a restarted one starts another plugin.
       if (this.environment?.name === 'client') dev?.close()
     },
     resolveId: {
@@ -206,10 +216,13 @@ const BUILD_OUTPUT: TypeCheckOutput = { diagnostics: false, text: 'plain' }
 /** One check for all environments of a builder, and for all builds that run at the same time. */
 function checkOnce(options: TypeCheckOptions, build: object): Promise<TypeCheckResult> {
   const key = JSON.stringify(options)
-  const run = builderOf.get(build) ?? build
-  const checks = checksOf.get(run) ?? new Map<string, Promise<TypeCheckResult>>()
-  checksOf.set(run, checks)
-  let check = checks.get(key) ?? running.get(key)
+  const builder = builderOf.get(build) ?? build
+  let run = runs.get(builder)
+  if (!run || run.ended.has(build)) {
+    run = { checks: new Map(), ended: new Set() }
+    runs.set(builder, run)
+  }
+  let check = run.checks.get(key) ?? running.get(key)
   if (!check) {
     check = inTurn(async () => {
       const checker = await open(options, BUILD_OUTPUT)
@@ -219,7 +232,7 @@ function checkOnce(options: TypeCheckOptions, build: object): Promise<TypeCheckR
     const end = () => running.delete(key)
     check.then(end, end)
   }
-  checks.set(key, check)
+  run.checks.set(key, check)
   return check
 }
 

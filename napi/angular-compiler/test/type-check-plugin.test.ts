@@ -262,12 +262,15 @@ describe('build', () => {
     const project = createFakeProject(ERROR)
     const { config } = buildConfig(project)
     let results: PromiseSettledResult<unknown>[] = []
+    let checks = 0
     const builder = await createBuilder({
       ...withServer(project, config, true),
       builder: {
         buildApp: async (builder) => {
           const builds = Object.values(builder.environments).map((it) => builder.build(it))
           results = await Promise.allSettled(builds)
+          // Vite builds all of them again if none could be built.
+          checks = project.checks().length
         },
       },
     })
@@ -277,7 +280,26 @@ describe('build', () => {
       reason: expect.objectContaining({ message: expect.stringContaining(ERROR.text) }),
     }
     expect(results).toEqual([failed, failed])
-    expect(project.checks()).toHaveLength(1)
+    expect(checks).toBe(1)
+  })
+
+  it('checks again if a builder builds again', async () => {
+    const project = createFakeProject()
+    const { config } = buildConfig(project)
+    const builder = await createBuilder({
+      ...withServer(project, config, false),
+      builder: {
+        buildApp: async (builder) => {
+          for (const it of Object.values(builder.environments)) await builder.build(it)
+        },
+      },
+    })
+    await builder.buildApp()
+    project.setResult(ERROR)
+    await expect(builder.buildApp()).rejects.toThrow(ERROR.text)
+    project.setResult({})
+    await builder.buildApp()
+    expect(project.checks()).toHaveLength(3)
   })
 
   it('checks once for all formats of a library', async () => {
@@ -469,6 +491,21 @@ describe('build that watches', () => {
     expect(processes()).toHaveLength(1)
     await watchers[1]!.close()
     await hasProcesses(0)
+  })
+
+  it('checks if it watches again', async () => {
+    const project = createFakeProject()
+    const { config } = buildConfig(project)
+    const options = { ...config, builder: {}, build: { ...config.build, watch: {} } }
+    const builder = await createBuilder(options)
+    const other = await createBuilder({ ...options, plugins: [plugins(project)] })
+    for (const it of [builder, builder, other]) {
+      const watcher = (await it.build(it.environments.client!)) as Rolldown.RolldownWatcher
+      await follow(watcher).ends()
+      await watcher.close()
+      await hasProcesses(0)
+    }
+    expect(checkers.started).toHaveLength(3)
   })
 
   // With the types that a build writes, one would start the next one.
