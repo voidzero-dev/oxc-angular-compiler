@@ -1,9 +1,11 @@
 /** The type checker of the binding. */
+import { existsSync, renameSync, symlinkSync } from 'node:fs'
 import { EOL } from 'node:os'
 
 import { describe, expect, it, vi } from 'vitest'
 
 import { TypeChecker, typeCheckProject } from '../index.js'
+import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
 import { createProject } from './type-check-project.js'
 
 vi.setConfig({ testTimeout: 60_000 })
@@ -163,6 +165,69 @@ describe('TypeChecker', () => {
     const files = { [path('src/app.html')]: '<app-user [name]="count" />' }
     const { errorCount } = await new TypeChecker({ tsconfig, angularVersion, files }).check()
     expect(errorCount).toBe(1)
+  })
+
+  it('checks a linked package from a drive in another case', async () => {
+    const project = createProject({
+      'libs/lib/package.json': '{ "name": "lib", "types": "index.ts" }',
+      'libs/lib/index.ts': "export { BadgeModule } from './badge.module'",
+      'libs/lib/badge.ts': `import { Component, input } from '@angular/core'
+        @Component({ selector: 'lib-badge', standalone: false, template: '{{ text() }}' })
+        export class Badge {
+          readonly text = input.required<string>()
+        }`,
+      'libs/lib/badge.module.ts': `import { NgModule } from '@angular/core'
+        import { Badge } from './badge'
+        @NgModule({ declarations: [Badge], exports: [Badge] })
+        export class BadgeModule {}`,
+      'src/a.ts': `import { Component } from '@angular/core'
+        import { BadgeModule } from 'lib'
+        @Component({ selector: 'app-a', imports: [BadgeModule], template: '<lib-badge [text]="1" />' })
+        export class A {}`,
+    })
+    symlinkSync(project.path('libs/lib'), project.path('node_modules/lib'), 'junction')
+    // `C:` in what the system says, and `c:` in some shells. There are no drives elsewhere.
+    const swapDrive = (path: string) => path.replace(/^[a-z]:/i, swapCase)
+    for (const spell of [(path: string) => path, swapDrive]) {
+      const options = { tsconfig: spell(project.tsconfig), currentDirectory: spell(project.root) }
+      const checker = new TypeChecker({ ...options, angularVersion })
+      const check = async () => {
+        const { diagnostics } = await checker.check()
+        return diagnostics.map(({ code, location }) => [code, location?.file])
+      }
+      expect(await check()).toEqual([['TS2322', spell(project.path('src/a.ts'))]])
+      project.edit('libs/lib/badge.ts', '<string>', '<number>')
+      checker.update({ changed: [project.path('libs/lib/badge.ts')] })
+      expect(await check()).toEqual([])
+      project.edit('libs/lib/badge.ts', '<number>', '<string>')
+    }
+  })
+
+  it('follows a rename that only changes the case', async () => {
+    const project = createProject({
+      'src/badge.ts': `import { Component } from '@angular/core'
+        @Component({ selector: 'app-badge', template: '{{ missing }}' })
+        export class Badge {}`,
+      'src/a.ts': "export { Badge } from './Badge'\n",
+    })
+    const options = { tsconfig: project.tsconfig, angularVersion }
+    const checker = new TypeChecker(options)
+    const names = [project.path('src/badge.ts'), project.path('src/Badge.ts')] as const
+    // Without an import that works, nothing is said about the templates.
+    const wrong = [existsSync(names[1]) ? 'TS1261' : 'TS2307']
+    const check = async () => {
+      const result = await checker.check()
+      // Whatever the system takes for the same file, it is as in a new process.
+      expect(result).toEqual(await new TypeChecker(options).check())
+      return result.diagnostics.map(({ code }) => code)
+    }
+    expect(await check()).toEqual(wrong)
+    renameSync(...names)
+    checker.update({ changed: [...names] })
+    expect(await check()).toEqual(['TS2339'])
+    renameSync(names[1], names[0])
+    checker.update({ changed: [...names] })
+    expect(await check()).toEqual(wrong)
   })
 
   it('throws for a path that is not absolute', async () => {
