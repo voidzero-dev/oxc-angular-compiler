@@ -103,6 +103,7 @@ async function start(
   const { client, ssr } = server.environments
   return {
     server,
+    write,
     /** Writes `files`, reports them like the watcher, all at once, and waits until Vite is done. */
     edit: async (files: Record<string, string>) => {
       write(files)
@@ -134,9 +135,13 @@ const namesOf = ({ mock }: { mock: { calls: unknown[][] } }) =>
     return 'event' in payload ? payload.event : payload.type
   })
 
-/** Counts how often each file is read with `readFile`, and how many are read at once. */
+/**
+ * Counts how often each file is read with `readFile`, and how many are read at once. After `hold`,
+ * the next read of a file waits until the function is called that it returns.
+ */
 function spyOnReads() {
   const reads = new Map<string, number>()
+  const held = new Map<string, Promise<void>>()
   const most = { atOnce: 0 }
   let reading = 0
   const { readFile } = fsp
@@ -146,7 +151,10 @@ function spyOnReads() {
     const file = basename(args[0] as string)
     reads.set(file, (reads.get(file) ?? 0) + 1)
     most.atOnce = Math.max(most.atOnce, ++reading)
+    const wait = held.get(file)
+    held.delete(file)
     try {
+      await wait
       return await readFile(...args)
     } finally {
       reading--
@@ -157,7 +165,12 @@ function spyOnReads() {
     spy.mockRestore()
     syncBuiltinESMExports()
   })
-  return { reads, most }
+  const hold = (file: string): (() => void) => {
+    let release = () => {}
+    held.set(file, new Promise((resolve) => (release = resolve)))
+    return release
+  }
+  return { reads, most, hold }
 }
 
 function useFakeTimers(): void {
@@ -358,5 +371,31 @@ b { margin: ${names.map((n) => `p${n}.$v${n}`).join(' + ')} }`
     spies.normalizePath.mockClear()
     await edit(scripts)
     expect(spies.normalizePath.mock.calls.length).toBeLessThan(40 * 40)
+  })
+})
+
+// The watcher drops the event of the second time. Files are read later when many others are, too.
+describe('a file that is saved twice in a moment while many others change', () => {
+  it.each([
+    ['another text', 'text-2'],
+    ['the text it had', 'text'],
+  ])('gives %s to what was compiled before it was read', async (_, last) => {
+    const script = (text: string) => ({ 'text.ts': `export const TEXT = '${text}'` })
+    const { edit, server, write } = await start({
+      'a.ts': `import { TEXT } from './text'\n${component('template: TEXT')}`,
+      ...script('text'),
+    })
+    const { client } = server.environments
+    const code = async () => (await client.transformRequest('/a.ts'))!.code
+    expect(await code()).toContain('"text"')
+    const { reads, hold } = spyOnReads()
+    const release = hold('text.ts')
+    const edited = edit(script('first'))
+    await vi.waitFor(() => expect(reads.has('text.ts')).toBe(true), 10_000)
+    expect(await code()).toContain('"first"')
+    write(script(last))
+    release()
+    await edited
+    await vi.waitFor(async () => expect(await code()).toContain(`"${last}"`), 10_000)
   })
 })

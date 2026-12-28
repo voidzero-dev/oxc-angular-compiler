@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, statSync } from 'node:fs'
 import { stat } from 'node:fs/promises'
 
 import { normalizePath, type ViteDevServer } from 'vite'
@@ -22,6 +22,8 @@ interface FileChange {
   /** Whether `state` is the text of the file, or else what the file system says of it. */
   isText: boolean
   state: string | undefined
+  /** Whether the file was written again before `state` was read, which many others can delay. */
+  isRewritten: boolean
   /** Whether the file was still as in `state` after the watcher would have dropped a change. */
   isCompared: boolean
   /** Whether it is read for that. */
@@ -114,14 +116,17 @@ export class FileChanges {
       isTold: false,
       isText,
       state: undefined,
+      isRewritten: false,
       isCompared: false,
       isComparing: false,
       hasNewReader: false,
       missedBy: new Set(),
     }
     this.#changes.set(file, change)
+    const stamp = stampOf(file)
     change.state = await stateOf(file, isText)
     change.at = performance.now()
+    change.isRewritten = stamp !== undefined && stamp !== stampOf(file)
     return () => {
       change.isTold = true
       this.#settleAt(change.at + WATCHER_WAIT_MS, server)
@@ -275,7 +280,10 @@ export class FileChanges {
     if (missed.modules.size > 0) await this.#tellMissed(missed, server)
   }
 
-  /** Reports another change of `file` that the watcher dropped after `change`. */
+  /**
+   * Reports another change of `file` that the watcher dropped after `change`. Also one from before
+   * `state` was read: something may have been compiled from the file until then.
+   */
   async #compare(file: string, change: FileChange, server: ViteDevServer): Promise<void> {
     change.isComparing = true
     const state = await stateOf(file, change.isText)
@@ -283,8 +291,21 @@ export class FileChanges {
     change.isCompared = true
     // The watcher reported another one meanwhile.
     if (this.#changes.get(file) !== change) return
-    if (state === change.state || state === undefined) return
+    if (state === undefined || (state === change.state && !change.isRewritten)) return
     if (change.state !== undefined || change.missedBy.size > 0) server.watcher.emit('change', file)
+  }
+}
+
+/**
+ * What is another one after `file` was written, without reading it. Nothing for an empty file: it is
+ * being saved, and `readModifiedFile` waits for the contents.
+ */
+function stampOf(file: string): string | undefined {
+  try {
+    const { mtimeMs, size } = statSync(file)
+    return size > 0 ? `${mtimeMs} ${size}` : undefined
+  } catch {
+    return undefined
   }
 }
 
