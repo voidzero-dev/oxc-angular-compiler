@@ -410,6 +410,8 @@ interface PluginOptions {
   // JIT: components compiled at run time. Each app module first imports
   // @angular/compiler (resolved from Vite's root; install it in the app),
   // like the Angular CLI's polyfills for aot: false. Not in partial mode.
+  // Without it, `platformBrowserDynamic()` becomes `platformBrowser()`, as in
+  // the CLI, so that the app does not load the compiler.
   jit?: boolean
   liveReload?: boolean
   // Default: zoneless unless zone.js is installed (see below)

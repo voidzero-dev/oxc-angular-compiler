@@ -51,6 +51,7 @@ import {
 } from '#binding'
 
 import { asyncDownlevelPlugin, usesZoneJs } from './angular-async-downlevel-plugin.js'
+import { bootstrapPlugin } from './angular-bootstrap-plugin.js'
 import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { cspNoncePlugin } from './angular-csp-nonce-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
@@ -4499,16 +4500,17 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return plugin
   }
 
+  const scripts = {
+    // In dev, the entry of a worker has a query.
+    include: /\.[cm]?tsx?(?:\?|$)/,
+    exclude: [NODE_MODULES_REGEX, DTS_REGEX],
+  }
   return [
     replacementsPlugin,
     angularPlugin(),
     // tsdown only wants the declarations of that pass.
-    !tsdownCjsDtsPass &&
-      nativeDecoratorsPlugin(nativeDecorators, {
-        // In dev, the entry of a worker has a query.
-        include: /\.[cm]?tsx?(?:\?|$)/,
-        exclude: [NODE_MODULES_REGEX, DTS_REGEX],
-      }),
+    !tsdownCjsDtsPass && nativeDecoratorsPlugin(nativeDecorators, scripts),
+    !pluginOptions.jit && pluginOptions.compilationMode !== 'partial' && bootstrapPlugin(scripts),
     fileEventsPlugin(),
     globPlugin(),
     dtsPlugin(),
