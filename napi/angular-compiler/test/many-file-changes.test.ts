@@ -103,6 +103,7 @@ async function start(
 
   const { client, ssr } = server.environments
   return {
+    root,
     server,
     write,
     /** Writes `files`, reports them like the watcher, all at once, and waits until Vite is done. */
@@ -137,12 +138,13 @@ const namesOf = ({ mock }: { mock: { calls: unknown[][] } }) =>
   })
 
 /**
- * Counts how often each file is read with `readFile`, and how many are read at once. After `hold`,
- * the next read of a file waits until the function is called that it returns.
+ * Counts how often each file is read with `readFile`, and how many are read at once. `hold` has the
+ * next read of a file wait for `release`. It takes a path: the server of an earlier test may still
+ * read its file of the same name.
  */
 function spyOnReads() {
   const reads = new Map<string, number>()
-  const held = new Map<string, Promise<void>>()
+  const held = new Map<string, () => Promise<void>>()
   const most = { atOnce: 0 }
   let reading = 0
   const { readFile } = fsp
@@ -152,10 +154,10 @@ function spyOnReads() {
     const file = basename(args[0] as string)
     reads.set(file, (reads.get(file) ?? 0) + 1)
     most.atOnce = Math.max(most.atOnce, ++reading)
-    const wait = held.get(file)
-    held.delete(file)
+    const wait = held.get(args[0] as string)
+    held.delete(args[0] as string)
     try {
-      await wait
+      await wait?.()
       return await readFile(...args)
     } finally {
       reading--
@@ -166,10 +168,16 @@ function spyOnReads() {
     spy.mockRestore()
     syncBuiltinESMExports()
   })
-  const hold = (file: string): (() => void) => {
+  const hold = (dir: string, file: string) => {
     let release = () => {}
-    held.set(file, new Promise((resolve) => (release = resolve)))
-    return release
+    const released = new Promise<void>((resolve) => (release = resolve))
+    const isRead = new Promise<void>((resolve) => {
+      held.set(normalizePath(join(dir, file)), () => {
+        resolve()
+        return released
+      })
+    })
+    return { isRead, release }
   }
   return { reads, most, hold }
 }
@@ -382,17 +390,16 @@ describe('a file that is saved twice in a moment while many others change', () =
     ['the text it had', 'text'],
   ])('gives %s to what was compiled before it was read', async (_, last) => {
     const script = (text: string) => ({ 'text.ts': `export const TEXT = '${text}'` })
-    const { edit, server, write } = await start({
+    const { edit, root, server, write } = await start({
       'a.ts': `import { TEXT } from './text'\n${component('template: TEXT')}`,
       ...script('text'),
     })
     const { client } = server.environments
     const code = async () => (await client.transformRequest('/a.ts'))!.code
     expect(await code()).toContain('"text"')
-    const { reads, hold } = spyOnReads()
-    const release = hold('text.ts')
+    const { isRead, release } = spyOnReads().hold(root, 'text.ts')
     const edited = edit(script('first'))
-    await vi.waitFor(() => expect(reads.has('text.ts')).toBe(true), 10_000)
+    await isRead
     expect(await code()).toContain('"first"')
     write(script(last))
     release()
@@ -424,7 +431,7 @@ describe('a file that is saved twice in a moment while many others change', () =
     for (const tell of told) tell()
     const compilation = changes.start()
     writeFileSync(template!, 'second')
-    const release = hold('s.ts')
+    const { release } = hold(root, 's.ts')
     await vi.advanceTimersByTimeAsync(60)
     expect(reads.get('s.ts')).toBe(2)
     readers.push('/a.ts')
