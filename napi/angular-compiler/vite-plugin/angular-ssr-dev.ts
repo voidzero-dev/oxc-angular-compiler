@@ -157,6 +157,12 @@ interface ServerEntry {
   file: string
 }
 
+/** The export of the server entry, and how to call it. */
+interface Handler {
+  reqHandler: unknown
+  handle: NodeHandler
+}
+
 /** The entry files of the servers that Vite can run in this process. */
 function serverEntries({ config, environments }: ViteDevServer): ServerEntry[] {
   const entries: ServerEntry[] = []
@@ -204,15 +210,17 @@ export async function ssrMiddleware(
   }
 
   /** What answers a request, if the server entry has a request handler. */
-  async function loadHandler() {
+  async function loadHandler(): Promise<Handler | undefined> {
     const entry = await findEntry(entries)
     if (!entry) return undefined
     const { pluginContainer, runner } = entry.environment
     const { reqHandler } = await runner.import<{ reqHandler?: unknown }>(entry.file)
     const has = (mark: string) => typeof reqHandler === 'function' && mark in reqHandler
-    if (has('__ng_node_request_handler__')) return reqHandler as NodeHandler
+    if (has('__ng_node_request_handler__')) {
+      return { reqHandler, handle: reqHandler as NodeHandler }
+    }
     if (has('__ng_request_handler__')) {
-      return async (req: Connect.IncomingMessage, res: ServerResponse, next: Next) => {
+      const handle: NodeHandler = async (req, res, next) => {
         // By its file: Vite loads it again by the URL that it had, which is no name of an export.
         const node = await pluginContainer.resolveId('@angular/ssr/node', entry.file)
         const { createWebRequestFromNodeRequest, writeResponseToNodeResponse } =
@@ -221,6 +229,7 @@ export async function ssrMiddleware(
         if (!response) return next()
         await writeResponseToNodeResponse(response, res)
       }
+      return { reqHandler, handle }
     }
     if (!warned) {
       warned = true
@@ -238,6 +247,11 @@ export async function ssrMiddleware(
     // page of the project, or index.html.
     const page = config.appType !== 'custom' && /^[^?#]*\.html(?:[?#]|$)/.test(req.url ?? '')
     if (res.writableEnded || (page && !/^\/index\.html(?:[?#]|$)/.test(req.url!))) return next()
+    await render(req, res, next)
+  }
+
+  /** Has the server answer, once more if it was loaded again meanwhile. */
+  async function render(req: Connect.IncomingMessage, res: ServerResponse, next: Next) {
     const handler = await loadHandler()
     if (!handler) return next()
 
@@ -248,7 +262,22 @@ export async function ssrMiddleware(
     for (const [name, value] of Object.entries(config.server.headers ?? {})) {
       if (value !== undefined) res.setHeader(name, value)
     }
-    await handler(req, res, next)
+
+    // When files change, Vite unloads the server. A page that it still renders then loads the rest of
+    // the app anew, with a second copy of Angular, and fails. That error would stay in the browser,
+    // which Vite has told to reload before.
+    const fail = async (error: unknown): Promise<void> => {
+      if (!res.headersSent && !res.destroyed && /^(?:GET|HEAD)$/.test(req.method ?? '')) {
+        const current = await loadHandler()
+        if (current && current.reqHandler !== handler.reqHandler) return render(req, res, next)
+      }
+      next(error)
+    }
+    try {
+      await handler.handle(req, res, (error) => (error ? void fail(error).catch(next) : next()))
+    } catch (error) {
+      await fail(error)
+    }
   }
 
   /**

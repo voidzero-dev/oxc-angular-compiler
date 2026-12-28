@@ -282,6 +282,41 @@ describe('src/server.ts in the dev server', () => {
     expect(logged).not.toHaveBeenCalled()
   })
 
+  it.each([
+    ['node', SERVER],
+    ['web', WEB_SERVER],
+  ])('renders again what fails because files changed meanwhile: %s', async (_, server) => {
+    // What the old server loads after the change comes with a second copy of Angular.
+    let fail = (_error: Error) => {}
+    const failure = new Promise<never>((_resolve, reject) => (fail = reject))
+    const [render, load] = [vi.fn(() => failure), vi.fn()]
+    vi.stubGlobal('__test', { render, load })
+    onTestFinished(() => void vi.unstubAllGlobals())
+    const root = project({
+      'src/server.ts': `${server}\n__test.load()`,
+      'src/main.server.ts': app(
+        "{ route: '/', renderMode: RenderMode.Server }",
+        'render: () => __test.render()',
+      ),
+    })
+    const { url, vite } = await start(root)
+    const page = get(url)
+    const posted = get(url, { method: 'POST' })
+    await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2), 10_000)
+
+    const file = join(root, 'src/main.server.ts')
+    writeFileSync(file, MAIN)
+    vite.watcher.emit('change', normalizePath(file))
+    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2), 10_000)
+    fail(new Error('No provider found'))
+    expect(await page).toMatchObject({
+      status: 200,
+      text: expect.stringContaining('<app-root>server /</app-root>'),
+    })
+    // Its body has been read.
+    expect((await posted).status).toBe(500)
+  })
+
   it('shows no error of a request that the browser aborted', async () => {
     const handle = vi.fn((res: ServerResponse, next: (error: Error) => void) => {
       res.once('close', () => next(new Error('This operation was aborted')))
