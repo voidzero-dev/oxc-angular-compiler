@@ -493,6 +493,9 @@ const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 const COMPONENT_MODULE_REGEX = /@ng\/component/
 // How long after a compiled file the next one is taken to be of the same page load.
 const MODULE_CACHE_IDLE_MS = 250
+// How often a server loads the app again for changes that are not further apart than this.
+const MAX_SERVER_RELOADS = 5
+const SERVER_RELOADS_MS = 100
 
 // The `angularCompilerOptions` that are plugin options, too, and change what is compiled.
 const TSCONFIG_OPTIONS = [
@@ -579,6 +582,15 @@ interface ServedUpdate {
   content: ComponentContent | undefined
   /** When that was done, as `performance.now()`. */
   compiledAt: number
+}
+
+/** How often a server was told to load the app again, see `reloadServer`. */
+interface ServerReloads {
+  count: number
+  /** Until no other change follows. */
+  timer?: ReturnType<typeof setTimeout>
+  /** If it was not told of a change: how often the pages were told to load again before that. */
+  pageReloads?: number
 }
 
 const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
@@ -1168,6 +1180,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
   }
 
+  // How often each server was told lately, see `reloadServer`.
+  const serverReloads = new Map<DevEnvironment, ServerReloads>()
+
   // Have the module runner of a server load the app again for a change of
   // `files`. It takes no component updates, and Vite tells it nothing:
   // `handleHotUpdate` drops the module of a changed script, and no server module
@@ -1176,7 +1191,26 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // Before the page is told, if possible: one that shows an error loads again at
   // once, and a request that the runner answers while it drops its modules gets
   // parts of two copies of `@angular/core` (NG0203).
-  function reloadServer({ moduleGraph, hot }: DevEnvironment, files: string[]): void {
+  //
+  // The runner loads the app as often as it is told. So it is only told of the first files of very
+  // many that change at once (of another branch), and once more after the last one.
+  function reloadServer(server: DevEnvironment, files: string[]): void {
+    const { moduleGraph, hot } = server
+    const reloads: ServerReloads = serverReloads.get(server) ?? { count: 0 }
+    serverReloads.set(server, reloads)
+    clearTimeout(reloads.timer)
+    reloads.timer = setTimeout(() => {
+      serverReloads.delete(server)
+      if (reloads.pageReloads === undefined) return
+      hot.send({ type: 'full-reload', path: '*' })
+      // The page can have what the server rendered before that.
+      if (viteServer && reloads.pageReloads !== pageReloads) reloadPage(viteServer)
+    }, SERVER_RELOADS_MS)
+    reloads.timer.unref?.()
+    if (++reloads.count > MAX_SERVER_RELOADS) {
+      reloads.pageReloads ??= pageReloads
+      return
+    }
     const loaded = files.filter((file) => moduleGraph.getModulesByFile(file)?.size)
     // The runner loads the entry points that import `triggeredBy`, else all.
     const triggeredBy = loaded.length === 1 ? loaded[0] : undefined

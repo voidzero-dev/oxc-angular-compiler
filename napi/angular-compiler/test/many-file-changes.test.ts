@@ -10,7 +10,13 @@ import { syncBuiltinESMExports } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, join } from 'node:path'
 
-import { createServer, normalizePath, type ViteDevServer } from 'vite'
+import {
+  createServer,
+  normalizePath,
+  type FullReloadPayload,
+  type HotPayload,
+  type ViteDevServer,
+} from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -99,9 +105,17 @@ async function start(files: Record<string, string>, options: PluginOptions = {})
     load: async (files: Record<string, string>, environment = client) => {
       for (const file of Object.keys(files)) await environment.transformRequest(`/${file}`)
     },
+    toPage: vi.spyOn(client.hot, 'send'),
+    toRunner: vi.spyOn(ssr.hot, 'send'),
     ssr,
   }
 }
+
+const namesOf = ({ mock }: { mock: { calls: unknown[][] } }) =>
+  mock.calls.map(([message]) => {
+    const payload = message as HotPayload
+    return 'event' in payload ? payload.event : payload.type
+  })
 
 /** Counts how often each file is read with `readFile`, and how many are read at once. */
 function spyOnReads() {
@@ -170,6 +184,46 @@ describe('many files that change at once', () => {
     }
     expect(readersOf).toHaveBeenCalledTimes(100)
   })
+
+  // Each time, it evaluates the whole app.
+  it.each([
+    ['templates', 'html', 'text-2', false],
+    ['scripts', 'ts', component("template: ''").replace('{}', '{ value = 1 }'), true],
+  ])(
+    'let the module runner load the app a few times: %s',
+    async (_, type, content, reloadsPage) => {
+      const components = many(20, (n) => ({
+        [`a${n}.ts`]: component(`templateUrl: './a${n}.html'`),
+      }))
+      const templates = many(20, (n) => ({ [`a${n}.html`]: 'text-1' }))
+      const { edit, load, ssr, toPage, toRunner } = await start({ ...components, ...templates })
+      await load(components)
+      await load(components, ssr)
+      // Vite tells it of each template, too, but it has no module of these to load the importers of.
+      const reloads = () =>
+        toRunner.mock.calls.filter(([message]) => {
+          const { type, triggeredBy } = message as unknown as FullReloadPayload
+          return type === 'full-reload' && !triggeredBy?.endsWith('.html')
+        }).length
+      useFakeTimers()
+      toPage.mockClear()
+      await edit(many(20, (n) => ({ [`a${n}.${type}`]: content })))
+      expect(reloads()).toBe(5)
+      expect(namesOf(toPage).includes('full-reload')).toBe(reloadsPage)
+
+      // Once more, with all of them, and then the page if it may have what was rendered before that.
+      toPage.mockClear()
+      await vi.advanceTimersByTimeAsync(100)
+      expect(reloads()).toBe(6)
+      expect(namesOf(toPage)).toEqual(reloadsPage ? ['full-reload'] : [])
+
+      // As ever for an edit after that.
+      await edit({ 'a0.html': 'text-3' })
+      expect(reloads()).toBe(7)
+      await vi.advanceTimersByTimeAsync(100)
+      expect(reloads()).toBe(7)
+    },
+  )
 
   it('have the components of a server evaluated once more, not for each file', async () => {
     const components = many(40, (n) => ({ [`a${n}.ts`]: component(`templateUrl: './a${n}.html'`) }))
