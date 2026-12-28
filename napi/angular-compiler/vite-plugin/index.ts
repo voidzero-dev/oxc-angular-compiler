@@ -94,6 +94,7 @@ import { readPackageJson } from './utils/package-json.js'
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { RolldownStyles } from './utils/rolldown-styles.js'
+import { SharedRuns } from './utils/shared-runs.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
@@ -520,6 +521,9 @@ const ANGULAR_COMPONENT_PREFIX = '@ng/component'
 const COMPONENT_MODULE_REGEX = /@ng\/component/
 // How long after a compiled file the next one is taken to be of the same page load.
 const MODULE_CACHE_IDLE_MS = 250
+// How often a server loads the app again for changes that are not further apart than this.
+const MAX_SERVER_RELOADS = 5
+const SERVER_RELOADS_MS = 100
 
 // The `angularCompilerOptions` that are plugin options, too, and change what is compiled.
 const TSCONFIG_OPTIONS = [
@@ -606,6 +610,15 @@ interface ServedUpdate {
   content: ComponentContent | undefined
   /** When that was done, as `performance.now()`. */
   compiledAt: number
+}
+
+/** How often a server was told to load the app again, see `reloadServer`. */
+interface ServerReloads {
+  count: number
+  /** Until no other change follows. */
+  timer?: ReturnType<typeof setTimeout>
+  /** If it was not told of a change: how often the pages were told to load again before that. */
+  pageReloads?: number
 }
 
 const findStyle = <T extends InlineStyle>(styles: T[], { source, templateUrl }: InlineStyle) =>
@@ -1117,13 +1130,32 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   // In JIT mode, templates and styles are modules of their own. The files (normalized) that each
-  // style was compiled from, or that have the error of a module.
+  // style was compiled from, or that have the error of a module, and the reverse.
   const jitResourceFiles = new Map<string, string[]>()
+  const jitResourceReaders = new Map<string, Set<string>>()
 
-  const fileChanges = new FileChanges((file) => {
-    const styles = [...jitResourceFiles].filter(([, files]) => files.includes(normalizePath(file)))
-    return new Set([...readersOf(file), ...styles.map(([id]) => id)])
-  }, updateMissed)
+  function setJitResourceFiles(id: string, files: string[]): void {
+    for (const file of jitResourceFiles.get(id) ?? []) removeOwner(jitResourceReaders, file, id)
+    const normalizedFiles = files.map(normalizePath)
+    jitResourceFiles.set(id, normalizedFiles)
+    for (const file of normalizedFiles) addOwner(jitResourceReaders, file, id)
+  }
+
+  // The files (normalized) that `module` is compiled from: `readersOf` has it for all of them that
+  // are not just any asset.
+  function* filesOf(module: string): Iterable<string> {
+    yield* readerScriptDeps.get(module) ?? []
+    yield* jitResourceFiles.get(module) ?? []
+    for (const resource of componentResources.get(module) ?? []) {
+      yield resource
+      yield* styleDepsCache.get(resource) ?? []
+    }
+  }
+
+  const fileChanges = new FileChanges(
+    (file) => new Set([...readersOf(file), ...(jitResourceReaders.get(normalizePath(file)) ?? [])]),
+    updateMissed,
+  )
 
   // Drop the cached transform of the modules `ids`, so the next request (after
   // the reload `handleHotUpdate` or Vite sends) compiles them again. For the
@@ -1180,11 +1212,19 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     for (const { moduleGraph } of servers) {
       const seen = new Set<EnvironmentModuleNode>()
       for (const id of serverComponents) {
-        const mod = moduleGraph.getModuleById(id)
-        if (mod) moduleGraph.invalidateModule(mod, seen, undefined, false, true)
+        const mod: (EnvironmentModuleNode & { invalidationState?: unknown }) | undefined =
+          moduleGraph.idToModuleMap.get(id)
+        // Else nobody has asked for it since the last time. A change of branch can edit very many
+        // files at once.
+        if (mod && !mod.invalidationState) {
+          moduleGraph.invalidateModule(mod, seen, undefined, false, true)
+        }
       }
     }
   }
+
+  // How often each server was told lately, see `reloadServer`.
+  const serverReloads = new Map<DevEnvironment, ServerReloads>()
 
   // Have the module runner of a server load the app again for a change of
   // `files`. It takes no component updates, and Vite tells it nothing:
@@ -1194,7 +1234,26 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // Before the page is told, if possible: one that shows an error loads again at
   // once, and a request that the runner answers while it drops its modules gets
   // parts of two copies of `@angular/core` (NG0203).
-  function reloadServer({ moduleGraph, hot }: DevEnvironment, files: string[]): void {
+  //
+  // The runner loads the app as often as it is told. So it is only told of the first files of very
+  // many that change at once (of another branch), and once more after the last one.
+  function reloadServer(server: DevEnvironment, files: string[]): void {
+    const { moduleGraph, hot } = server
+    const reloads: ServerReloads = serverReloads.get(server) ?? { count: 0 }
+    serverReloads.set(server, reloads)
+    clearTimeout(reloads.timer)
+    reloads.timer = setTimeout(() => {
+      serverReloads.delete(server)
+      if (reloads.pageReloads === undefined) return
+      hot.send({ type: 'full-reload', path: '*' })
+      // The page can have what the server rendered before that.
+      if (viteServer && reloads.pageReloads !== pageReloads) reloadPage(viteServer)
+    }, SERVER_RELOADS_MS)
+    reloads.timer.unref?.()
+    if (++reloads.count > MAX_SERVER_RELOADS) {
+      reloads.pageReloads ??= pageReloads
+      return
+    }
     const loaded = files.filter((file) => moduleGraph.getModulesByFile(file)?.size)
     // The runner loads the entry points that import `triggeredBy`, else all.
     const triggeredBy = loaded.length === 1 ? loaded[0] : undefined
@@ -1377,7 +1436,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       return result
     } finally {
       mayMissFile ||= hasFailed
-      fileChanges.end(compilation, [id], hasFailed, viteServer)
+      fileChanges.end(compilation, [id], () => filesOf(id), hasFailed, viteServer)
     }
   }
 
@@ -1579,6 +1638,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         for (const file of finished.files) deps.add(file)
         css = finished.css
       } catch (e) {
+        mayMissFile = true
         const error = styleError(e, stylePath, file)
         if (error.loc) deps.add(error.loc.file)
         context.errors.push(error)
@@ -1658,6 +1718,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return (await compileComponentStyle(stylePath, content, styleContextFor(''))).css
   }
 
+  // Very many files that a stylesheet is compiled from can change at once.
+  const styleRefreshes = new SharedRuns<string | undefined>()
+  const inlineStyleRefreshes = new SharedRuns<(live: LiveComponent | undefined) => boolean>()
+
   // The same for `stylePath`, a normalized path or `inlineStylesKey`, that a
   // changed file is a dependency of. If that switched a nested `@use`/`@import`,
   // the newly loaded file must be tracked, too. Returns whether the CSS of a
@@ -1667,9 +1731,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   ): Promise<(live: LiveComponent | undefined) => boolean> {
     resourceCache.delete(stylePath)
     if (stylePath.endsWith(INLINE_STYLES)) {
-      return refreshInlineStyles(stylePath.slice(0, -INLINE_STYLES.length))
+      const file = stylePath.slice(0, -INLINE_STYLES.length)
+      return inlineStyleRefreshes.run(file, () => refreshInlineStyles(file))
     }
-    const css = await refreshStyleDeps(stylePath)
+    const css = await styleRefreshes.run(stylePath, () => refreshStyleDeps(stylePath))
     return (live) => css === undefined || live?.resources.get(stylePath) !== css
   }
 
@@ -1705,6 +1770,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       if (watchMode && viteServer) for (const dep of deps) watchFile(dep)
       return { css }
     } catch (e) {
+      mayMissFile = true
       const error = styleError(e, stylePath)
       registerFailedStyle(stylePath, error)
       return { error }
@@ -1839,16 +1905,29 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // The error of each component whose last update failed. The page keeps the
   // component as it was and shows the error, like that of the Angular CLI.
   const updateErrors = new Map<string, ErrorPayload>()
+  // The components that have an error at each place.
+  const updateErrorPlaces = new Map<string, Set<string>>()
   let showsUpdateError = false
+
+  const placeOf = ({ err }: ErrorPayload) => (err.loc ? JSON.stringify(err.loc) : err.message)
+
+  function dropUpdateError(componentId: string): void {
+    const payload = updateErrors.get(componentId)
+    if (!payload) return
+    updateErrors.delete(componentId)
+    removeOwner(updateErrorPlaces, placeOf(payload), componentId)
+  }
 
   // Show the errors of the update of a component, unless another one with an
   // error at the same place (of a shared stylesheet) did.
   function failUpdate(server: ViteDevServer, componentId: string, errors: ReportedError[]): void {
     const payload = overlayError(errors, '@oxc-angular/vite')
     const { message, frame } = payload.err
-    const place = ({ err }: ErrorPayload) => (err.loc ? JSON.stringify(err.loc) : err.message)
-    const isShown = [...updateErrors.values()].some((shown) => place(shown) === place(payload))
+    const place = placeOf(payload)
+    const isShown = updateErrorPlaces.has(place)
+    dropUpdateError(componentId)
     updateErrors.set(componentId, payload)
+    addOwner(updateErrorPlaces, place, componentId)
     if (isShown) return
     showsUpdateError = true
     const text = [`[Angular HMR] Failed to update ${componentId}: ${message}`, frame]
@@ -1860,7 +1939,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // Remove the error of an update that failed before from the page. An update
   // of Vite may have removed that of another component, which it still has.
   function clearUpdateError(server: ViteDevServer, componentId: string): void {
-    updateErrors.delete(componentId)
+    dropUpdateError(componentId)
     if (!showsUpdateError) return
     const [remaining] = updateErrors.values()
     showsUpdateError = remaining !== undefined
@@ -2168,15 +2247,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   /** What `combineErrors` needs for an error of the module `id`. */
   const errorModule = (id: string) => (watchMode ? undefined : id)
 
-  // The templates and styles of JIT mode that could not be loaded, with the files
-  // that have the error or are missing: Vite knows no module for these, and an
-  // edit would leave the page with the error.
-  const failedJitResources = new Map<string, string[]>()
+  // The templates and styles of JIT mode that could not be loaded. Vite knows no
+  // module for the files that have the error or are missing, and an edit of these
+  // would leave the page with the error.
+  const failedJitResources = new Set<string>()
 
   function failJitResource(id: string, files: string[]): void {
     if (!watchMode) return
-    failedJitResources.set(id, files.map(normalizePath))
-    jitResourceFiles.set(id, files.map(normalizePath))
+    failedJitResources.add(id)
+    setJitResourceFiles(id, files)
     for (const file of files) watchFile(file)
   }
 
@@ -2184,12 +2263,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function mayFixJitResource(file: string, isNew: boolean, server: ViteDevServer): boolean {
     if (failedJitResources.size === 0) return false
     const { moduleGraph } = server.environments.client
-    return [...failedJitResources].some(
-      ([id, files]) =>
-        // A new file may be the partial that a stylesheet could not find.
-        (isNew || files.includes(normalizePath(file))) &&
-        // The component may not use it any more.
-        moduleGraph.getModuleById(id)?.importers.size,
+    // A new file may be the partial that a stylesheet could not find.
+    const ids = isNew ? failedJitResources : (jitResourceReaders.get(normalizePath(file)) ?? [])
+    return [...ids].some(
+      // The component may not use it any more.
+      (id) => failedJitResources.has(id) && moduleGraph.getModuleById(id)?.importers.size,
     )
   }
 
@@ -2247,7 +2325,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     })
     styleDeps.push(...files)
     for (const file of styleDeps) plugin.addWatchFile(file)
-    jitResourceFiles.set(id, [ownFile, ...styleDeps].map(normalizePath))
+    setJitResourceFiles(id, [ownFile, ...styleDeps])
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }
@@ -2643,7 +2721,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     lastTimestamp = timestamp
     pendingHmrUpdates.set(componentId, timestamp)
     delete liveComponents.get(componentId)?.loaded
-    updateErrors.delete(componentId)
+    dropUpdateError(componentId)
 
     // Invalidate the component's module so the next request reads fresh
     // template/style content. Module is per-file; safe to invalidate
@@ -2706,7 +2784,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       return await updateOwnersOf(file, server)
     } finally {
       // A stylesheet can import others than before.
-      fileChanges.end(compilation, readersOf(file), false, server)
+      const styles = [normalizePath(file), ...(styleDepOwners.get(normalizePath(file)) ?? [])]
+      const files = () => styles.flatMap((style) => styleDepsCache.get(style) ?? [])
+      fileChanges.end(compilation, [...readersOf(file)], files, false, server)
     }
   }
 
@@ -2716,6 +2796,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // so wait for that before anything is compiled with it.
     const content =
       readersOf(file).size > 0 ? await readSource(file).catch(() => undefined) : undefined
+    // An update that is told after this has the file, too.
+    const readAt = lastTimestamp
     let handled = false
     let reloaded = false
     // The components to update. An event is not idempotent, and a component
@@ -2786,7 +2868,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // component and a templateUrl of another, so both owner sets are
     // dispatched (issue #450).
     if (styleComponentOwners.has(normalizedFile)) {
-      const css = await refreshStyleDeps(file)
+      const css = await styleRefreshes.run(normalizedFile, () => refreshStyleDeps(file))
       for (const owner of styleComponentOwners.get(normalizedFile) ?? []) {
         if (dispatchOwner(owner, normalizedFile, css)) {
           debugHmr('external resource HMR: %s -> %s', normalizedFile, owner)
@@ -2811,7 +2893,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       }
     }
     for (const [owner, changes] of updates) {
-      const classNames = [...componentsByFile.get(owner)!].filter((name) => changes.has(name))
+      const classNames = [...componentsByFile.get(owner)!].filter(
+        (name) => changes.has(name) && updateOf(`${owner}@${name}`) <= readAt,
+      )
       dispatchChangedComponents(server, owner, classNames, (_, name) => changes.get(name)!)
     }
     return handled
@@ -3621,7 +3705,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               fail([{ message: (e as Error).message }])
               return
             } finally {
-              fileChanges.end(compilation, [fileId], hasFailed, server)
+              fileChanges.end(compilation, [fileId], () => filesOf(fileId), hasFailed, server)
             }
 
             // The file does not have the class, for longer than `readSource` waits
@@ -3653,6 +3737,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
           const { hasAngularDecorator, mayInheritConstructor, isCompiled } = reasonsToCompile(code)
           // A class that just lost its decorator (in watch mode) keeps no Ivy metadata.
           if (!hasAngularDecorator) collectedDtsDeclarations.delete(id)
+          // The page has no component of it now, also if the next edit brings the last one back.
+          if (!hasAngularDecorator && !options?.ssr) componentFingerprintCache.delete(id)
           if (viteServer && options?.ssr) {
             if (hasAngularDecorator && /\bComponent\b/.test(code)) serverComponents.add(id)
             else serverComponents.delete(id)
@@ -4008,7 +4094,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               const className = hmrId.slice(atIdx + 1)
               classNamesInFile.add(className)
               hmrIds.set(`${id}@${className}`, hmrId)
-              updateErrors.delete(`${id}@${className}`)
+              dropUpdateError(`${id}@${className}`)
               componentOfHmrId.set(hmrId, `${id}@${className}`)
             }
             // Prune pending updates for components that USED to be in this
