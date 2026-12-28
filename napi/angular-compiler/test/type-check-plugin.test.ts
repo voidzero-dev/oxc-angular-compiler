@@ -464,6 +464,12 @@ describe('build', () => {
 })
 
 describe('build that watches', () => {
+  /**
+   * For a test of the first round. On macOS, a watcher can tell of what was written just before it
+   * began, and another round follows.
+   */
+  const FIRST_ROUND = { exclude: [/./] }
+
   /** Closes the watcher after the test, and tells how its rounds end. */
   function follow(watcher: Rolldown.RolldownWatcher, project?: TypeCheckProject) {
     onTestFinished(() => watcher.close())
@@ -505,9 +511,9 @@ describe('build that watches', () => {
     await ends()
     expect(log).toEqual([])
 
-    project.write('dist/last.txt', '')
     project.write('types/name.ts', 'export type Name = number')
     await ends('src/app.ts:11:32 - error TS2345: ', 'types/name.ts')
+    project.write('dist/last.txt', '')
     project.edit('src/app.html', 'user()', 'nobody')
     project.write('types/name.ts', 'export type Name = string')
     await ends('src/app.html:2:19 - error TS2339: ', 'types/name.ts')
@@ -526,21 +532,21 @@ describe('build that watches', () => {
     const project = createFakeProject({ crash: true })
     project.write('src/app.html', '</h1>')
     const { config } = buildConfig(project)
-    const watcher = await build({ ...config, build: { ...config.build, watch: {} } })
+    const watcher = await build({ ...config, build: { ...config.build, watch: FIRST_ROUND } })
     await follow(watcher as Rolldown.RolldownWatcher).ends('NG5002')
     // Vitest fails if nobody has waited for the crash.
     await vi.waitFor(() => expect(project.checks()).toHaveLength(1), WAIT)
     await hasProcesses(0)
   })
 
-  it('checks once for all environments in a round', async () => {
-    const project = createFakeProject(ERROR)
+  /** Watches with a client and a server, whose first rounds have an error. */
+  async function watchTwice(project: FakeProject, watch: { exclude?: RegExp[] }) {
     const { config, log } = buildConfig(project)
     const watchers: Rolldown.RolldownWatcher[] = []
     const builder = await createBuilder({
       ...config,
       builder: {},
-      build: { ...config.build, watch: {} },
+      build: { ...config.build, watch },
       environments: {
         client: { build: { outDir: 'dist/client' } },
         ssr: { build: { outDir: 'dist/server' } },
@@ -551,11 +557,20 @@ describe('build that watches', () => {
     }
     const all = watchers.map((watcher) => follow(watcher, project))
     await Promise.all(all.map(({ ends }) => ends(summary(project, '1 error'))))
+    return { log, watchers, all }
+  }
+
+  it('checks once for all environments in a round', async () => {
+    const project = createFakeProject(ERROR)
+    const { log } = await watchTwice(project, FIRST_ROUND)
     expect(project.checks()).toHaveLength(1)
     expect(log.filter((message) => message.includes(ERROR.text))).toHaveLength(1)
     expect(log.filter((message) => message.includes('See the other build.'))).toHaveLength(1)
+  })
 
-    // The other one goes on.
+  it('goes on if the build of another environment ends', async () => {
+    const project = createFakeProject(ERROR)
+    const { watchers, all } = await watchTwice(project, {})
     await watchers[0]!.close()
     project.setResult({})
     project.edit('src/app.html', 'Hello', 'Hi')
@@ -580,6 +595,23 @@ describe('build that watches', () => {
     expect(checkers.started).toHaveLength(3)
   })
 
+  /** The plugins for a build that tells which files with only types it would watch. */
+  function createSpy(project: TypeCheckProject, options?: PluginOptions) {
+    const files: string[] = []
+    const own = plugins(project, options).map((plugin) => {
+      if (plugin.name !== '@oxc-angular/vite-type-check') return plugin
+      const buildEnd = plugin.buildEnd as Extract<Plugin['buildEnd'], Function>
+      const own = { ...plugin }
+      own.buildEnd = function (error) {
+        const addWatchFile = (file: string) => files.push(file.replaceAll('\\', '/'))
+        const { environment, meta } = this
+        return buildEnd.call({ environment, meta, addWatchFile } as never, error)
+      }
+      return own
+    })
+    return { files, plugins: own }
+  }
+
   // With the types that a build writes, one would start the next one. The sources can be in the
   // output directory too.
   it.each([
@@ -596,34 +628,23 @@ describe('build that watches', () => {
     })
     project.edit('tsconfig.json', '["src"]', '["."]')
     const { config } = buildConfig(project)
-    const input = config.build.rolldownOptions.input
-    const files: string[] = []
-    const own = config.plugins[0]!.map((plugin) => {
-      if (plugin.name !== '@oxc-angular/vite-type-check') return plugin
-      const buildEnd = plugin.buildEnd as Extract<Plugin['buildEnd'], Function>
-      const own = { ...plugin }
-      own.buildEnd = function (error) {
-        const addWatchFile = (file: string) => files.push(file.replaceAll('\\', '/'))
-        const { environment, meta } = this
-        return buildEnd.call({ environment, meta, addWatchFile } as never, error)
-      }
-      return own
-    })
+    const { files, plugins } = createSpy(project)
     const watcher =
       bundler === 'Vite'
         ? await build({
             ...config,
-            plugins: own,
-            build: { ...config.build, ...output, watch: {} },
+            plugins,
+            build: { ...config.build, ...output, watch: FIRST_ROUND },
             // Another build of the app can write there at the same time.
             environments: { ssr: { build: { outDir: 'dist' } } },
           })
         : watch({
-            input,
+            input: config.build.rolldownOptions.input,
             cwd: project.root,
             external,
-            plugins: own,
+            plugins,
             output: output as OutputOptions,
+            watch: FIRST_ROUND,
           })
     await follow(watcher as Rolldown.RolldownWatcher).ends()
     const sources = files.filter((file) => /\/(?:src|dist)\//.test(file)).sort()
@@ -644,6 +665,7 @@ describe('build that watches', () => {
       onLog: (level, { message }) => void warnings.push(`${level}: ${message}`),
       plugins: plugins(project),
       output: { dir: 'dist' },
+      watch: FIRST_ROUND,
     })
     await follow(watcher).ends()
     expect(existsSync(project.path('dist/app.js'))).toBe(true)
