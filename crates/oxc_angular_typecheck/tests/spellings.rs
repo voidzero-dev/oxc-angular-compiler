@@ -427,13 +427,16 @@ fn follows_files_behind_a_link_in_another_case() {
         ("libs/shared/user.ts", USER),
     ];
     for system in SYSTEMS {
-        let mut project = Project::new(system, &files, &[("src/shared", "Libs/Shared")]);
+        let links = [("src/shared", "Libs/Shared"), ("again", "Libs/shared")];
+        let mut project = Project::new(system, &files, &links);
         expect_codes(&project.follow("nothing", &[]), &["TS2322"], &["TS2339"]);
         project.write("libs/shared/user.ts", &USER.replace("name()", "missing"));
         let found = project.follow("a file", &["libs/shared/user.ts"]);
         expect_codes(&found, &["TS2339"], &[]);
         project.write("libs/shared/user.ts", USER);
         expect_codes(&project.follow("its directory", &["libs/shared"]), &["TS2322"], &["TS2339"]);
+        project.write("libs/shared/user.ts", &USER.replace("name()", "missing"));
+        expect_codes(&project.follow("another link to it", &["again"]), &["TS2339"], &[]);
     }
 }
 
@@ -535,6 +538,31 @@ fn follows_a_file_of_a_package_that_is_renamed_in_another_case() {
         expect_codes(&project.follow("another name", &names), &["TS2339", expected], &[]);
         project.write("libs/lib/user.ts", USER);
         expect_codes(&project.follow("another text", &names), &["TS2322"], &["TS2339"]);
+    }
+}
+
+/// The program has the file by the name in a relative import here, and an import by the link asks for its
+/// real path.
+#[test]
+fn follows_a_file_of_a_package_with_two_names_that_is_renamed_in_another_case() {
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/main.ts", &main_with("../libs/lib/User")),
+        ("src/other.ts", "export { User } from 'lib';\n"),
+        ("libs/lib/package.json", r#"{ "name": "lib", "types": "user.ts" }"#),
+        ("libs/lib/user.ts", USER),
+    ];
+    for system in SYSTEMS {
+        let mut project = Project::new(system, &files, &[("node_modules/lib", "libs/lib")]);
+        expect_codes(&project.follow("nothing", &[]), &["TS1149"], &[]);
+        let names = ["libs/lib/user.ts", "libs/lib/User.ts"];
+        project.rename(names[0], names[1]);
+        let found = project.follow("another name", &names);
+        if system == System::Windows {
+            expect_codes(&found, &["TS2322"], &["TS1149"]);
+        }
+        project.rename(names[1], names[0]);
+        expect_codes(&project.follow("the first name", &names), &["TS1149"], &[]);
     }
 }
 

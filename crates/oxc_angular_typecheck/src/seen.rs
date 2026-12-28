@@ -115,18 +115,19 @@ impl Seen {
         }
     }
 
-    /// Whether a name is the real path of something, and is written in another case now. Windows corrects
-    /// the case, so an import by a link leads to a file by the name that the disk has for it.
+    /// Whether a file was the real path of something, and is written in another case now. Windows corrects
+    /// the case, so an import by a link leads to a file by the name that the disk has for it. The program
+    /// can have the file by the name of another import, so all names for it count.
     pub fn has_other_real_path(&self, name: &str, fs: &LibraryFs) -> bool {
-        if self.is_case_sensitive || fs.realpath(name) == name {
+        if self.is_case_sensitive {
             return false;
         }
-        let mut is_known = false;
+        let mut is_other = false;
         self.real_paths.range(|_, real_path| {
-            is_known = real_path == name;
-            !is_known
+            is_other = is_same_from_end(real_path, name) && fs.realpath(real_path) != *real_path;
+            !is_other
         });
-        is_known
+        is_other
     }
 
     /// Whether something is there that was not there. A new file can have been asked about by the path
@@ -181,6 +182,12 @@ impl Seen {
     pub fn forget_file(&self, path: &str) {
         self.stats.delete(&self.key(path).into_owned());
     }
+}
+
+/// Whether two paths are the same but for the case. Most of a project have the same beginning.
+fn is_same_from_end(a: &str, b: &str) -> bool {
+    let [a, b] = [a, b].map(|path| path.chars().rev().flat_map(char::to_lowercase));
+    a.eq(b)
 }
 
 /// The names that have an answer.
