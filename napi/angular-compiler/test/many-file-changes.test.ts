@@ -4,7 +4,7 @@
  * tests count the work of 20 to 100 files, which would be that number squared.
  */
 import { EventEmitter } from 'node:events'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs'
 import fsp from 'node:fs/promises'
 import { createServer as createHttpServer } from 'node:http'
 import { syncBuiltinESMExports } from 'node:module'
@@ -428,7 +428,7 @@ describe('a file that is saved twice in a moment while many others change', () =
       await changes.add(template!, false, server),
       await changes.add(script!, true, server),
     ]
-    for (const tell of told) tell()
+    for (const { setTold } of told) setTold()
     const compilation = changes.start()
     writeFileSync(template!, 'second')
     const { release } = hold(root, 's.ts')
@@ -440,5 +440,65 @@ describe('a file that is saved twice in a moment while many others change', () =
     // Until that is done. It is what decides here, before any other timer.
     await sleep(50)
     await vi.waitFor(() => expect(reported).toHaveBeenCalledWith(template), 10_000)
+  })
+
+  it('gives the last text to a script that was loaded for the first time before it was read', async () => {
+    const script = (text: string) => ({ 'text.ts': `export const TEXT = '${text}'` })
+    const { edit, root, server, write } = await start(script('text'))
+    const code = async () => (await server.environments.client.transformRequest('/text.ts'))!.code
+    const { isRead, release } = spyOnReads().hold(root, 'text.ts')
+    const edited = edit(script('first'))
+    await isRead
+    expect(await code()).toContain('"first"')
+    write(script('text'))
+    release()
+    await edited
+    await vi.waitFor(async () => expect(await code()).toContain('"text"'), 10_000)
+  })
+
+  it('gives the last text of a template that is created', async () => {
+    const { root, server, write } = await start({ 'a.ts': component("templateUrl: './a.html'") })
+    const { client } = server.environments
+    const code = async () => (await client.transformRequest('/a.ts'))!.code
+    await expect(code()).rejects.toThrow('a.html')
+    const { isRead, release } = spyOnReads().hold(root, 'a.html')
+    write({ 'a.html': 'first' })
+    server.watcher.emit('add', normalizePath(join(root, 'a.html')))
+    await isRead
+    expect(await code()).toContain('"first"')
+    write({ 'a.html': 'last' })
+    release()
+    await vi.waitFor(async () => expect(await code()).toContain('"last"'), 10_000)
+  })
+
+  // Another plugin may write the file for each report of it.
+  it('is not reported when it had the last text already when it was read', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'many-file-changes-')))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+    const file = normalizePath(join(root, 'a.ts'))
+    writeFileSync(file, 'text')
+    const changes = new FileChanges(
+      () => new Set(),
+      async () => {},
+    )
+    const server = { watcher: new EventEmitter() } as unknown as ViteDevServer
+    const reported = vi.fn()
+    server.watcher.on('change', reported)
+    spyOnReads()
+    useFakeTimers()
+
+    const added = changes.add(file, true, server)
+    const date = new Date(2020, 0, 1)
+    utimesSync(file, date, date)
+    const { isRewritten, setTold } = await added
+    expect(isRewritten).toBe(true)
+    setTold()
+    await vi.advanceTimersByTimeAsync(60)
+    // It is compared once it is read again.
+    const { results } = vi.mocked(fsp.readFile).mock
+    expect(results.length).toBeGreaterThan(1)
+    await Promise.allSettled(results.map(({ value }) => value))
+    await new Promise((resolve) => setImmediate(resolve))
+    expect(reported).not.toHaveBeenCalled()
   })
 })

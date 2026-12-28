@@ -22,8 +22,6 @@ interface FileChange {
   /** Whether `state` is the text of the file, or else what the file system says of it. */
   isText: boolean
   state: string | undefined
-  /** Whether the file was written again before `state` was read, which many others can delay. */
-  isRewritten: boolean
   /** Whether the file was still as in `state` after the watcher would have dropped a change. */
   isCompared: boolean
   /** Whether it is read for that. */
@@ -103,20 +101,28 @@ export class FileChanges {
 
   /**
    * Vite hands over that `file` was edited, created or deleted. To be called before anything is
-   * compiled with it. Returns what to call when the modules have been told of it that are known to
-   * be compiled from the file.
+   * compiled with it. `setTold` is to be called when the modules have been told of it that are known
+   * to be compiled from the file.
+   *
+   * `isRewritten`: whether the file was written again before it was read here, which many others can
+   * delay. The watcher may not report that. Something may have been compiled from the file until
+   * then, which is to be dropped before the modules are told. It is not reported: another plugin may
+   * write the file for each report of it.
    *
    * `isText`: whether to compare the text of the file. That is not read (it may be a large asset)
    * if nothing is known to be compiled from it.
    */
-  async add(file: string, isText: boolean, server: ViteDevServer): Promise<() => void> {
+  async add(
+    file: string,
+    isText: boolean,
+    server: ViteDevServer,
+  ): Promise<{ isRewritten: boolean; setTold: () => void }> {
     const change: FileChange = {
       at: Infinity,
       readers: this.#readersOf(file),
       isTold: false,
       isText,
       state: undefined,
-      isRewritten: false,
       isCompared: false,
       isComparing: false,
       hasNewReader: false,
@@ -126,11 +132,11 @@ export class FileChanges {
     const stamp = stampOf(file)
     change.state = await stateOf(file, isText)
     change.at = performance.now()
-    change.isRewritten = stamp !== undefined && stamp !== stampOf(file)
-    return () => {
+    const setTold = () => {
       change.isTold = true
       this.#settleAt(change.at + WATCHER_WAIT_MS, server)
     }
+    return { isRewritten: stamp !== undefined && stamp !== stampOf(file), setTold }
   }
 
   /** Vite hands over that a file was created. */
@@ -282,10 +288,7 @@ export class FileChanges {
     if (missed.modules.size > 0) await this.#tellMissed(missed, server)
   }
 
-  /**
-   * Reports another change of `file` that the watcher dropped after `change`. Also one from before
-   * `state` was read: something may have been compiled from the file until then.
-   */
+  /** Reports another change of `file` that the watcher dropped after `change`. */
   async #compare(file: string, change: FileChange, server: ViteDevServer): Promise<void> {
     change.isComparing = true
     const state = await stateOf(file, change.isText)
@@ -293,7 +296,7 @@ export class FileChanges {
     change.isCompared = true
     // The watcher reported another one meanwhile.
     if (this.#changes.get(file) !== change) return
-    if (state === undefined || (state === change.state && !change.isRewritten)) return
+    if (state === change.state || state === undefined) return
     if (change.state !== undefined || change.missedBy.size > 0) server.watcher.emit('change', file)
   }
 }
