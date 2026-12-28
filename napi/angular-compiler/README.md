@@ -226,9 +226,10 @@ decorator.
 
 A template, stylesheet or script of the page that is created or deleted counts
 as an edit of it. Module runners of server environments (SSR) take no component
-updates: they load the app again for each of these changes. After one,
-`vite.ssrLoadModule` evaluates the changed modules, the ones that import them
-and all components again.
+updates: they load the app again for each of these changes, but only a few times
+for very many at once (another branch). After a change, `vite.ssrLoadModule`
+evaluates the changed modules, the ones that import them and all components
+again.
 
 An update with an error (in the template, a stylesheet or a file they need)
 changes nothing on the page: it keeps the component as it is and shows Vite's
