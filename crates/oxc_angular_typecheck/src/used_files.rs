@@ -16,7 +16,7 @@ const PACKAGES: &str = "/node_modules/";
 /// workspace. These have their real path, which is where someone edits them.
 pub struct UsedFiles {
     fs: OverlayFs,
-    /// The directory of the tsconfig, which can be in a package itself.
+    /// The directory of the tsconfig, or the package that it is in.
     directory: String,
     names: Vec<String>,
     /// The names as [`Overlay::canonical`] has them.
@@ -28,9 +28,13 @@ pub struct UsedFiles {
 impl UsedFiles {
     /// `project` is the path of the tsconfig.
     pub fn new(overlay: &Arc<Overlay>, project: &str) -> Self {
+        let mut directory = tspath::get_directory_path(project);
+        if let Some(start) = directory.rfind(PACKAGES) {
+            directory.truncate(package_end(&directory, start + PACKAGES.len()));
+        }
         Self {
             fs: OverlayFs(Arc::clone(overlay)),
-            directory: tspath::get_directory_path(project),
+            directory,
             names: Vec::new(),
             known: FxHashSet::default(),
             packages: FxHashMap::default(),
@@ -41,11 +45,7 @@ impl UsedFiles {
     pub fn add(&mut self, name: &str) -> bool {
         let real_path = match self.package_start(name) {
             Some(start) => {
-                // `@scope/name` or `name`.
-                let slashes = usize::from(name[start..].starts_with('@'));
-                let end = name[start..].match_indices('/').nth(slashes);
-                let end = end.map_or(name.len(), |(end, _)| start + end);
-                let (package, rest) = name.split_at(end);
+                let (package, rest) = name.split_at(package_end(name, start));
                 if !self.packages.contains_key(package) {
                     let real_path = self.fs.realpath(package);
                     let real_path =
@@ -80,4 +80,11 @@ impl UsedFiles {
     pub fn into_names(self) -> Vec<String> {
         self.names
     }
+}
+
+/// Where the name of a package ends that starts at `start`: `@scope/name` or `name`.
+fn package_end(path: &str, start: usize) -> usize {
+    let slashes = usize::from(path[start..].starts_with('@'));
+    let end = path[start..].match_indices('/').nth(slashes);
+    end.map_or(path.len(), |(end, _)| start + end)
 }

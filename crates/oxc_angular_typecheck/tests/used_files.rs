@@ -1,8 +1,9 @@
 //! The list of the files that the reports of a program depend on.
 
-use oxc_angular_typecheck::Overlay;
 use oxc_angular_typecheck::driver::read_configuration;
+use oxc_angular_typecheck::{NgProgram, Overlay};
 
+use crate::cases;
 use crate::updates::{Watched, expect_codes, tsconfig_with_packages};
 
 const MAIN: &str = "import { Component } from '@angular/core';
@@ -156,16 +157,25 @@ export class Lib {}
 #[test]
 fn lists_the_files_of_a_project_in_a_package() {
     let some = "node_modules/some";
+    let tsconfig = tsconfig_with_packages();
     let watched = Watched::new(
         "used-files-of-a-package/node_modules/app",
         &[
-            ("tsconfig.json", &tsconfig_with_packages()),
+            ("tsconfig.json", &tsconfig),
+            ("config/tsconfig.json", &tsconfig.replace("\"src\"", "\"../src\"")),
             ("src/main.ts", "export * from 'some';\n"),
             (&format!("{some}/package.json"), r#"{ "name": "some", "types": "index.d.ts" }"#),
             (&format!("{some}/index.d.ts"), "export declare const some: string;\n"),
         ],
     );
     assert_eq!(watched.used_files(), ["src/main.ts", "tsconfig.json"]);
+
+    // The tsconfig can be beside the sources too.
+    let overlay = Overlay::on_disk();
+    let config = read_configuration(&watched.path("config"), "/", &overlay);
+    let program = NgProgram::open(config, &overlay, cases::one_checker());
+    let all = ["config/tsconfig.json", "src/main.ts"].map(|name| watched.path(name));
+    assert_eq!(program.used_files(), all);
 
     let overlay = Overlay::in_memory();
     let base = "node_modules/base/tsconfig.json";
