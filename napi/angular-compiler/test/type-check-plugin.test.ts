@@ -341,6 +341,50 @@ describe('build', () => {
     expect(project.checks()).toHaveLength(2)
   })
 
+  // As tsdown does for its formats.
+  it('checks once for builds of Rolldown at the same time', async () => {
+    const project = createFakeProject({ wait: true })
+    let started = 0
+    const counter: Plugin = {
+      name: 'counter',
+      buildStart: {
+        order: 'post',
+        sequential: true,
+        handler() {
+          started++
+        },
+      },
+    }
+    const run = async (format: 'es' | 'cjs') => {
+      const own = [plugins(project), counter]
+      const input = project.path('src/app.ts')
+      const bundle = await rolldown({ input, cwd: project.root, external, plugins: own })
+      await bundle.write({ dir: project.path(`dist/${format}`), format })
+      await bundle.close()
+    }
+    const builds = [run('es'), run('cjs')]
+    await vi.waitFor(() => expect(started).toBe(2), WAIT)
+    project.setResult({})
+    await Promise.all(builds)
+    expect(project.checks()).toHaveLength(1)
+  })
+
+  it('does not check for a worker', async () => {
+    const project = createFakeProject()
+    project.write('src/some.worker.ts', 'postMessage(1)')
+    project.write('src/main.ts', "new Worker(new URL('./some.worker.ts', import.meta.url))")
+    const { config } = buildConfig(project)
+    // With another tsconfig, or the build of the worker could have the check of the app.
+    const worker = plugins(project, { tsconfig: project.path('tsconfig.worker.json') })
+    project.write('tsconfig.worker.json', '{}')
+    await build({
+      ...config,
+      worker: { format: 'es', plugins: () => [worker] },
+      build: { ...config.build, rolldownOptions: { input: project.path('src/main.ts') } },
+    })
+    expect(project.checks()).toHaveLength(1)
+  })
+
   it('checks after plugins have generated sources', async () => {
     const project = createProject()
     project.edit('src/app.ts', 'count = 1', 'count = VALUE')
@@ -478,6 +522,17 @@ describe('build that watches', () => {
     await hasProcesses(0)
   })
 
+  it('fails a round with a compile error, whatever the check says', async () => {
+    const project = createFakeProject({ crash: true })
+    project.write('src/app.html', '</h1>')
+    const { config } = buildConfig(project)
+    const watcher = await build({ ...config, build: { ...config.build, watch: {} } })
+    await follow(watcher as Rolldown.RolldownWatcher).ends('NG5002')
+    // Vitest fails if nobody has waited for the crash.
+    await vi.waitFor(() => expect(project.checks()).toHaveLength(1), WAIT)
+    await hasProcesses(0)
+  })
+
   it('checks once for all environments in a round', async () => {
     const project = createFakeProject(ERROR)
     const { config, log } = buildConfig(project)
@@ -494,14 +549,18 @@ describe('build that watches', () => {
     for (const environment of Object.values(builder.environments)) {
       watchers.push((await builder.build(environment)) as Rolldown.RolldownWatcher)
     }
-    const all = watchers.map((watcher) => follow(watcher))
+    const all = watchers.map((watcher) => follow(watcher, project))
     await Promise.all(all.map(({ ends }) => ends(summary(project, '1 error'))))
     expect(project.checks()).toHaveLength(1)
     expect(log.filter((message) => message.includes(ERROR.text))).toHaveLength(1)
     expect(log.filter((message) => message.includes('See the other build.'))).toHaveLength(1)
 
+    // The other one goes on.
     await watchers[0]!.close()
-    expect(processes()).toHaveLength(1)
+    project.setResult({})
+    project.edit('src/app.html', 'Hello', 'Hi')
+    await all[1]!.ends('no error', 'src/app.html')
+    expect(checkers.started).toHaveLength(1)
     await watchers[1]!.close()
     await hasProcesses(0)
   })
@@ -752,6 +811,15 @@ describe('dev server', () => {
     expect(project.checks()).toHaveLength(3)
   })
 
+  it('checks while files go on changing', async () => {
+    const project = createFakeProject()
+    const { change, open } = await start(project)
+    await (await open()).shows(null)
+    const again = setInterval(() => void change('src/app.ts'), 20)
+    onTestFinished(() => clearInterval(again))
+    await vi.waitFor(() => expect(project.checks().length).toBeGreaterThan(1), WAIT)
+  })
+
   it('checks again only for files that the result depends on', async () => {
     const result = { ...ERROR, files: ['src/app.ts', 'src/app.tpl'] }
     const project = createFakeProject(result)
@@ -821,10 +889,14 @@ describe('dev server', () => {
     const files = ['lib/a.ts', 'lib/b.ts'].map(project.path)
     // In one call: each of them can take long.
     expect(add.mock.calls).toEqual([[files]])
-    await change('lib/a.ts', 'delete')
-    expect(add.mock.calls.slice(1)).toEqual([[project.path('lib/a.ts')]])
-    await change('lib/a.ts', 'create')
-    await logs(log, [])
+    await change('src/app.ts')
+    await vi.waitFor(() => expect(project.checks()).toHaveLength(2), WAIT)
+    expect(project.checks()[1]!.changes).toMatchObject([{ isIncomplete: false }])
+    // Not all that changes there is noticed, such as a new file.
+    await change('lib/a.ts')
+    await vi.waitFor(() => expect(project.checks()).toHaveLength(3), WAIT)
+    expect(project.checks()[2]!.changes).toMatchObject([{ isIncomplete: true }])
+    expect(log).toEqual([])
   })
 
   // As with `rm -rf dist && tsc`: the watcher does not see the file again.
@@ -884,13 +956,19 @@ describe('dev server', () => {
     await change('src/app.ts')
     await logs(log, [`error: [@oxc-angular/vite] ${crash}`])
     await page.shows(failed(crash))
-    // Again, and the message only once.
-    await change('src/app.ts')
+    // Again, and the message only once. Any source can be the reason.
+    await change('src/other.ts')
     await vi.waitFor(() => expect(project.checks().length).toBeGreaterThan(3), WAIT)
     project.setResult({})
-    await change('src/app.ts')
+    await change('src/other.ts')
     await page.shows(null)
-    expect(log.slice(1)).toEqual([`info: [@oxc-angular/vite] ${summary(project, 'no errors')}`])
+    project.setResult({ crash: true })
+    await change('src/app.ts')
+    await page.shows(failed(crash))
+    expect(log.slice(1)).toEqual([
+      `info: [@oxc-angular/vite] ${summary(project, 'no errors')}`,
+      log[0],
+    ])
   })
 
   it('says once that the tsconfig has no files', async () => {
@@ -903,6 +981,55 @@ describe('dev server', () => {
     await vi.waitFor(() => expect(page.received.length).toBeGreaterThan(1), WAIT)
     await page.shows(failed(message))
     expect(log).toEqual([expect.stringContaining(message)])
+  })
+
+  it('lists some of many errors', async () => {
+    const place = (file: string, line: number) => ({ file: project.path(file), line, column: 1 })
+    const error = { category: 'error', code: 'TS1', relatedInformation: [] }
+    const project = createFakeProject()
+    // A template that is neither a literal nor a file has no place of its own.
+    const first = {
+      ...error,
+      message: 'Wrong\nbecause of this',
+      location: place('src/app.ts (App template)', 1),
+      relatedInformation: [{ message: 'Here', location: place('src/app.ts', 8) }],
+    }
+    const others = Array.from({ length: 12 }, (_, i) => ({
+      ...error,
+      message: `Wrong ${i}\nbecause of this`,
+      location: place('src/app.html', i + 1),
+    }))
+    const warning = { ...error, category: 'warning', message: 'Strange' }
+    project.setResult({ ...ERROR, diagnostics: [warning, first, ...others] })
+    const page = await (await start(project)).open()
+    const list = others
+      .slice(0, 10)
+      .map(({ message, location: { file, line } }) =>
+        [`${normalize(file)}:${line}:1`, `    TS1: ${message.split('\n')[0]}`].join('\n'),
+      )
+    await page.shows({
+      plugin: '@oxc-angular/vite',
+      message: 'TS1: Wrong\nbecause of this',
+      loc: { file: normalize(project.path('src/app.ts')), line: 8, column: 1 },
+      frame: expect.stringMatching(/^8 {2}\| {2}@Component/m),
+      stack: ['12 other errors:', ...list, 'and 2 more, see the terminal'].join('\n'),
+    })
+  })
+
+  it('has nothing to say once it is closed', async () => {
+    const project = createFakeProject({ wait: true })
+    const { server, log } = await start(project)
+    await vi.waitFor(() => expect(project.checks()).toHaveLength(1), WAIT)
+    await server.close()
+    // Before the first check.
+    const closer: Plugin = {
+      name: 'closer',
+      configureServer: (server) => void (closer.api = server),
+      buildStart: { order: 'post', sequential: true, handler: () => void closer.api.close() },
+    }
+    const last = await start(project, {}, { plugins: [plugins(project), closer] })
+    await hasProcesses(0)
+    expect([...log, ...last.log]).toEqual([])
   })
 
   it('has one process, also after a restart, and none after the end', async () => {
