@@ -982,9 +982,9 @@ In a build:
 - An error fails the build before Vite empties the output directory. A warning does not.
 - The check runs beside the build, once for all environments and formats. With it,
   `vite build` of that client takes 6.3 s instead of 6.0 s on 4 cores.
-- With `vite build --watch`, an error fails the round, and the last output stays. Each
+- With `vite build --watch`, an error fails the round, and the last output stays. An
   edit of a file of the project starts a round, also if the file has only types, and
-  always for all environments.
+  always for all environments. The list below has the exceptions.
 - tsdown empties its output directory before the build starts, so an error leaves nothing
   there. With `--watch`, tsdown and Rolldown therefore print the errors and write the
   output. Without it, they fail.
@@ -1004,17 +1004,29 @@ TypeScript, as in the Angular CLI with `aot: false`.
 What to know if other plugins or tools write files:
 
 - Templates are checked as they are in the files, without `templateTransform`.
-- The check of a build starts after the `buildStart` of all plugins. It misses what a
-  plugin generates later, for example in `transform` or in the build of another
-  environment, and an import of it is an error. The dev server checks again when the file
-  is there, or with the next edit if the file is outside of Vite's root.
-- `vite build --watch` does not notice a file that was missing, or a new one that only the
-  `include` of the tsconfig names. Save a file of the project, too.
+- The check of a build starts after the `buildStart` of the other plugins, but not of
+  those that come after this one and have `order: 'post'` there. It misses what a plugin
+  generates later, for example in `transform` or in the build of another environment, and
+  an import of it is an error.
+- The dev server checks again when a missing file is there. A new file outside of Vite's
+  root, or a new template with an extension like `.txt`, needs another edit of the
+  project. If only the declarations of a library import the file, which is no error with
+  `skipLibCheck`, it has to be an edit of the library.
+- If a library of the workspace deletes its output before each build
+  (`rm -rf dist && tsc`), the dev server reports that it is missing, until shortly after
+  it is there again.
+- `vite build --watch` does not notice a file that was missing, such as the output of a
+  library that is built again like that, or a new one that only the `include` of the
+  tsconfig names. Save a file of the project, too.
 - A plugin that writes types into the sources in each round of `vite build --watch`
   starts the next round with that, without end, even if the text is the same. Let it
-  write only what changed. Files in the output directory start no round.
+  write only what changed.
+- Files in the output directory start no round. If the sources are in there too, this is
+  so for the `.d.ts` and `.js` files that only the check reads, also if you write them by
+  hand.
 - As with `oxc-ngc --watch`, changes in `node_modules` are not noticed. Those in the
-  packages of a workspace are.
+  packages of a workspace are, but for the `package.json` of a package that has another
+  one beside its declarations.
 
 ### Differences from `ngc`
 
