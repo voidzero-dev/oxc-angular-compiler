@@ -9,8 +9,8 @@ plugin. "Not compared" means that it ran in Vite, but nobody compared it with th
 - With more to say: [configurations](#configurations), [assets](#assets), [scripts](#scripts),
   [Tailwind and PostCSS](#tailwind-and-postcss), [web workers](#web-workers), [proxy](#proxy), [budgets](#budgets),
   [symptoms](#symptoms)
-- [plugins.md](plugins.md) has plugins for three rare options: `loader`, `externalDependencies`, and `styles` with
-  `inject: false`
+- [plugins.md](plugins.md) has plugins for `loader`, `externalDependencies`, `styles` with `inject: false`, and
+  `require('…')` in the code
 
 The plugins here are small and belong into the project: into `vite.config.mts`, or into a file next to it, such as
 `vite-plugins.mts`. Import that one as `./vite-plugins.mjs`, the name that TypeScript wants for a `.mts` file. Do not
@@ -24,13 +24,13 @@ add a plugin that the project does not need.
 | `browser`, old: `main` | `<script type="module" src="/src/main.ts"></script>` in `index.html` |
 | `index` | `index.html` in the root. For another page in one configuration: a plugin `{ name: 'index-html', transformIndexHtml: { order: 'pre', handler: (html) => (mode === 'staging' ? readFileSync('src/index.staging.html', 'utf8') : html) } }`; that page needs the links and the script, too |
 | `index.output` | Nothing. Rename the file after the build |
-| `polyfills` | The first imports of `src/main.ts`. They run after `scripts`, with the CLI before them |
+| `polyfills` | Step 6 of the skill. They run after `scripts`, with the CLI before them |
 | `tsConfig` | `angular({ tsconfig: 'tsconfig.app.json' })` |
 | `assets` | [Assets](#assets) |
 | `styles` | A `<link rel="stylesheet" href="/src/styles.scss" />` for each one, in their order. A build makes one file of them. The `bundleName` is gone. `inject: false`: [plugins.md](plugins.md#stylesheets-with-inject-false) |
 | `scripts` | [Scripts](#scripts) |
 | `inlineStyleLanguage: "scss"` | `angular({ inlineStylesExtension: 'scss' })` |
-| `stylePreprocessorOptions.includePaths` | `css: { preprocessorOptions: { scss: { loadPaths: ['src/styles/shared'] } } }`, for Less `less: { paths: ['src/less'] }` (not compared) |
+| `stylePreprocessorOptions.includePaths` | `css: { preprocessorOptions: { scss: { loadPaths: ['src/styles/shared'] } } }`, for Less `less: { paths: ['src/less'] }` (not compared). If a partial from there has a relative `url()`, Vite does not find that file. An alias with the name in the `@use` helps: `resolve: { alias: [{ find: /^fonts$/, replacement: resolve('src/styles/shared/_fonts.scss') }] }` |
 | `stylePreprocessorOptions.sass.silenceDeprecations` | `css: { preprocessorOptions: { scss: { silenceDeprecations: ['import'] } } }` |
 | `define` | `define`, with the same values |
 | `fileReplacements` | `angular({ fileReplacements })` with `replace` and `with`, also for `.json` files |
@@ -42,7 +42,7 @@ add a plugin that the project does not need.
 | `new Worker(new URL('./x.worker', import.meta.url))` | Add `{ type: 'module' }` as the second argument, which the CLI does not need: without it, a worker with imports does not start in dev. See also [web workers](#web-workers) |
 | `preserveSymlinks` | `resolve: { preserveSymlinks: true }` |
 | `aot: false` | `angular({ jit: true })` (not compared) |
-| `.browserslistrc` | Not read. Without the file there is nothing to do. With one: `npm i -D browserslist-to-esbuild`, `build: { target: browserslistToEsbuild() }` |
+| `.browserslistrc` | Not read. Without the file there is nothing to do, but for `light-dark()` (step 7 of the skill). With one: `npm i -D browserslist-to-esbuild`, `build: { target: browserslistToEsbuild() }` |
 | `localize`, `i18nMissingTranslation` | [i18n.md](i18n.md) |
 | `serviceWorker`, `ngswConfigPath` | [service-worker.md](service-worker.md) |
 | `server`, `ssr`, `outputMode`, `prerender` | [ssr.md](ssr.md) |
@@ -199,8 +199,9 @@ viteStaticCopy({
 ```
 
 The URLs are those of the CLI, in dev and in a build. A `url('/assets/bg.svg')` in a stylesheet works, and Vite says
-about it that it "didn't resolve at build time", which is fine. If the user agrees, moving the files to `public/` is
-simpler and needs no package. Then change `assets` in `angular.json`, too.
+about it that it "didn't resolve at build time", which is fine for a URL that starts with `/`. With a relative one the
+file is missing: see `includePaths` [above](#build). If the user agrees, moving the files to `public/` is simpler and
+needs no package. Then change `assets` in `angular.json`, too.
 
 A string in `assets` keeps its path below `sourceRoot`: with `"sourceRoot": "src/main/web"`, the files of
 `"src/main/web/content"` are in `/content`, so that is `dest: 'content', rename: { stripBase: 4 }`.

@@ -50,7 +50,8 @@ export default defineConfig(({ command }) => ({
 ```
 
 `index.html` is as in step 5, and `src/main.server.ts` needs the import of `@angular/localize/init` if the project
-uses `$localize` or `i18n` attributes (step 6). Without it the server fails with `$localize is not defined`. An app
+uses `$localize` or `i18n` attributes but has no translations (step 6). Without it the server fails with
+`$localize is not defined`. An app
 with zone.js imports it only in `src/main.ts`: the server gets `zone.js/node` by itself. `app.routes.server.ts`,
 `provideClientHydration` with its features, `ngCspNonce` and the app shell need no change. The scripts are
 `"build": "vite build"` and, as before, `"serve:ssr:blog": "node dist/blog/server/server.mjs"`.
@@ -64,8 +65,8 @@ with zone.js imports it only in `src/main.ts`: the server gets `zone.js/node` by
 | `ssr.platform: "neutral"` | `environments.ssr.build.rolldownOptions.platform: 'neutral'`, and a `server.ts` with `AngularAppEngine` and `createRequestHandler` |
 | `extractLicenses` | `environments.client.build.license: { fileName: '3rdpartylicenses.txt' }`. In the `build` at the top, the server gets a file, too |
 
-Vite does not minify the server, so it is more than twice as big as that of the CLI.
-`environments.ssr.build.minify: true` makes it about half as big.
+Vite does not minify the server, so it can be twice as big as that of the CLI. `environments.ssr.build.minify: true`
+makes it about as big. A `minify` in the `build` at the top is for the server, too.
 
 ## `src/server.ts`
 
@@ -101,6 +102,7 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
   `getPrerenderParams`.
 - `prerender.format: "file"`: a page is always `<route>/index.html`.
 - `prerendered-routes.json` is not written.
+- `vite build --watch` prerenders nothing. The server renders these pages then.
 - `security.autoCsp`: set a nonce with `ngCspNonce`.
 
 ## Check
@@ -112,7 +114,8 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
    full paths of the assets, `crossorigin`, the module scripts in the `<head>`, no `modulepreload` for lazy routes, no
    inlined CSS on pages that only the client renders, and other numbers in the IDs of `ng-state`. `vite preview` is no
    check: it shows the home page for a prerendered `/about`.
-3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first).
+3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first). Its lines
+   `Sourcemap for "…/@angular/platform-server/…" points to …` are harmless.
 4. In a browser: the page hydrates (a click works), and the console is empty.
 
 If the pages have `i18n` blocks, they hydrate only with `provideClientHydration(withI18nSupport())`, as with the CLI.

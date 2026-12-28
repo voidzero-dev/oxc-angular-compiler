@@ -155,6 +155,10 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
 Scripts and styles are now in `assets/` and have other names. If the server has cache rules for
 `main-*.js`, change them.
 
+With a theme of Angular Material, or `light-dark()` in the styles, add
+`cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite
+rewrites `light-dark()`, and a dark mode that the app switches on stays light in the build.
+
 An app with NgModules can get a third bigger, since all that an NgModule imports stays in it.
 
 ### The options of `angular.json`
@@ -173,7 +177,7 @@ An app with NgModules can get a third bigger, since all that an NgModule imports
 | `baseHref`                              | `<base href="%BASE_URL%" />` and `vite build --base=/shop/`                                                                                                         |
 | `proxyConfig`                           | `server.proxy`. Vite knows no globs, and `pathRewrite` is `rewrite`                                                                                                 |
 | `server`, `ssr`, `outputMode`           | A server environment and `angular({ outputMode })`, see [the config](skills/migrate-from-angular-cli/references/ssr.md#config)                                      |
-| `localize`                              | [One build per locale](skills/migrate-from-angular-cli/references/i18n.md), with a small plugin in the project                                                      |
+| `localize`                              | [A small plugin in the project](skills/migrate-from-angular-cli/references/i18n.md), with one build per locale or one for all                                       |
 | `serviceWorker`                         | [A script after the build](skills/migrate-from-angular-cli/references/service-worker.md)                                                                            |
 | Several projects, libraries             | [One Vite config per app](skills/migrate-from-angular-cli/references/workspaces.md). ng-packagr can stay                                                            |
 
@@ -1116,7 +1120,8 @@ export default defineConfig({
 ```
 
 The plugin then reports what `oxc-ngc` reports for its `tsconfig`, so CI needs only one
-of the two. The tsconfig has to name the files of the app. The `tsconfig.json` that
+of the two. Only `inlineSources` without `sourceMap` is no error in the plugin, as with the
+Angular CLI. The tsconfig has to name the files of the app. The `tsconfig.json` that
 `ng new` makes names none, and the plugin has an error that says so. As with `ngc`, an
 error in the TypeScript hides those of the templates, and paths start at the directory of
 the tsconfig, which the first line of a report names.

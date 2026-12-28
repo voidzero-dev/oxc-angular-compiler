@@ -60,7 +60,7 @@ of the target `build` name. Here these two are `src/index.html` and `src/main.ts
   of the project:
 
 ```bash
-grep -rnIE "dist/|\b(ng|nx) (build|serve|test|run|e2e|lint|deploy|extract-i18n)\b|ng-packagr|@angular/build|@angular-devkit/build-angular|3rdpartylicenses|stats\.json|bundle generation|\b(main|polyfills|styles|chunk)\b[^ /]*\.(js|css)\b" \
+grep -rnIE "dist/|\.angular/|\b(ng|nx) (build|serve|test|run|e2e|lint|deploy|extract-i18n)\b|ng-packagr|@angular/build|@angular-devkit/build-angular|3rdpartylicenses|stats\.json|bundle generation|\b(main|polyfills|styles|chunk)\b[^ /]*\.(js|css)\b" \
   --exclude-dir={node_modules,dist,.git,.angular} --exclude='*lock*' .
 ```
 
@@ -70,6 +70,7 @@ Read a reference if the project has what it is for, and only the parts that you 
 | The project has | Read |
 | --- | --- |
 | options that step 7 does not have: `scripts`, `assets` outside of `public`, `define`, `loader`, `proxyConfig`, `baseHref`, `budgets`, Tailwind, … | [references/angular-json.md](references/angular-json.md) |
+| `require('…')` in the code of the app | [references/plugins.md](references/plugins.md#require) |
 | Karma, Jasmine, zone.js in tests, `providersFile`, coverage, tests in a browser, Analog, end-to-end tests | [references/tests.md](references/tests.md) |
 | `@angular/ssr`, `server`, `ssr`, `outputMode`, `prerender` | [references/ssr.md](references/ssr.md) |
 | `i18n` or `localize` in `angular.json`, translation files | [references/i18n.md](references/i18n.md) |
@@ -94,7 +95,7 @@ npm i -D @oxc-angular/vite vite@^8
 
 With SCSS or Sass files add `sass@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants Sass 1,
 and `npm i -D sass` alone gives 2. With a theme of Angular Material take `sass-embedded@^1`: an edit of the global
-styles takes less than a second with it, and three with `sass`.
+styles takes less than a second with it, and three with `sass`. If one of the two is there already, keep it.
 
 If npm stops with `ERESOLVE`, the packages of the CLI do not allow Vite 8 or, later, Vitest 5. Put
 `legacy-peer-deps=true` into `.npmrc` until they are gone (step 11).
@@ -127,8 +128,8 @@ import '@angular/localize/init'
 With SSR, `@angular/localize/init` is also the first line of `src/main.server.ts`. If the project has translations,
 leave it out of both files: the plugin of [i18n.md](references/i18n.md) adds it.
 
-The CLI works with these imports, too. Leave `polyfills` in `angular.json`: `ng build` has zone.js twice then, and is
-only bigger.
+If `polyfills` is only a file of the project, change nothing here: `src/polyfills.ts` gets a script of its own in
+`index.html`, before that of `src/main.ts`. Leave `polyfills` in `angular.json`: `ng build` is only bigger then.
 
 ## 7. `vite.config.mts`
 
@@ -166,6 +167,9 @@ export default defineConfig(({ mode }) => ({
 - The checks of the `angularCompilerOptions`, such as `strictTemplates` and `extendedDiagnostics`, come from the
   tsconfig. Options that change the output, such as `preserveWhitespaces`, do not: if the tsconfig has one, the plugin
   warns and names its own option for it. Set that.
+- With a theme of Angular Material, or `light-dark()` in the styles, add
+  `cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite rewrites
+  `light-dark()`, and a dark mode that the app switches on stays light, only in the build and without a message.
 
 Go on when `npx vite build` ends without an error or a warning about options, and `npx vite` shows the page.
 
@@ -215,7 +219,8 @@ In `package.json`: `"start": "vite"`, `"build": "vite build"`, `"preview": "vite
 without the mode, it has the values of production. Then go through the places of step 2:
 
 - Scripts and styles have other names, and are in `assets/` and not next to `index.html`: a cache rule for `main-*.js`
-  has to be one for `assets/`.
+  has to be one for `assets/`. If a script moves or deletes the folder `assets` of the app, set
+  `build: { assetsDir: '' }`. A cache of `.angular/cache` in CI can go.
 - The task `start` in `.vscode/tasks.json` waits for a text of the CLI. Its `endsPattern` has to be `ready in`. The
   task `test` waits for one, too, and the entry `ng test` in `launch.json` opens the page of Karma: with Vitest, remove
   both.
@@ -227,9 +232,9 @@ without the mode, it has the values of production. Then go through the places of
       third bigger ([symptoms](#symptoms)).
 - [ ] `npx vite` in a browser: the start page, a lazy route, the same route loaded by its URL, a form or a click. The
       console is empty, and the page has no `<vite-error-overlay>` and no `<angular-type-errors>`.
-- [ ] `npx vite preview` in a browser, or with SSR the server of the build: the same, with the values of production.
+- [ ] `npx vite preview` in a browser, or with SSR the server of the build: the same, and the dark mode if there is one.
 - [ ] An edit of a template shows up without a reload.
-- [ ] Write `{{ doesNotExist }}` into a template: `npx vite build` fails with TS2339 and leaves the last output alone,
+- [ ] Write `{{ doesNotExist }}` into a template: `npx vite build` fails with TS2339 and leaves the last output,
       and `npx vite` shows the error over the page. Undo it, and check with `git diff`.
 - [ ] `npm test` has the numbers of the baseline.
 - [ ] Every other configuration in use, and the checks of each reference that you read.
@@ -259,6 +264,7 @@ For the options of `angular.json`, tests and workspaces there are more in the re
 | `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | Vite does not read `paths` and `baseUrl` by itself: `resolve: { tsconfigPaths: true }` |
 | `Tsconfig not found` | `tsconfig` is relative to the working directory: `join(import.meta.dirname, 'tsconfig.app.json')` |
 | `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
+| `[lightningcss minify] Invalid …` fails the build | The CSS has a rule that is not valid, which the CLI let through. Show the user the place. `css: { lightningcss: { errorRecovery: true } }` makes it a warning |
 | Sass warns about files in `node_modules` | It is newer than that of the CLI: `css: { preprocessorOptions: { scss: { quietDeps: true } } }` |
 | An edit in a lazy component does nothing in dev, without an error | The app calls `enableProdMode()` in dev, too. `ng serve` does the same then |
 | The scripts are a quarter bigger or more | All that an NgModule imports or exports stays, used or not, and so does `CommonModule` in a component. If the user agrees to that edit, name the classes that are used, `NgIf` and `MatList` and not `CommonModule` and `MatListModule`. Since Angular 21, `ng generate @angular/core:common-to-standalone` does it for components |
