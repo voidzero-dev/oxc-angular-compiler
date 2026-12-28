@@ -581,7 +581,9 @@ it does not look for them on its first request.
   and a route with `RenderMode.Server` fails the build. The server is still
   built, since it renders the pages; do not deploy it.
 - The client's own page is also written as `index.csr.html`, the CLI's name for
-  it, since the page of `/` takes the place of `index.html`. A static site needs
+  it, since the page of `/` takes the place of `index.html`. With
+  `outputMode: 'server'` there is no `index.html` if `/` is not prerendered, as a
+  static host in front of the server would serve it. A static site needs
   it for its client-rendered routes, as the fallback page of the host. With
   `withAppShell()` a server gives the app shell for those routes, and it is the
   `index.html` of a static site that does not prerender `/`.

@@ -20,7 +20,7 @@
 
 import { randomBytes } from 'node:crypto'
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
-import { readFile, writeFile } from 'node:fs/promises'
+import { readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join, relative, resolve } from 'node:path'
@@ -712,17 +712,14 @@ async function fallbackPage(
   const clientDir = clientOutDir(config)
   const builtPath = clientDir && join(clientDir, 'index.html')
   if (builtPath) {
-    let page: string | undefined
-    try {
-      page = await readFile(builtPath, 'utf-8')
-      // An earlier server build prerendered `/` into it, and moved the client's page.
-      if (isPrerenderedPage(page)) {
-        page = withoutNgcm(await readFile(join(clientDir, 'index.csr.html'), 'utf-8'))
-        // That is an app shell, so the client's page is gone.
-        if (isPrerenderedPage(page)) page = undefined
-      }
-    } catch {
-      // Not built yet.
+    // Undefined: not built yet.
+    let page = await readFile(builtPath, 'utf-8').catch(() => undefined)
+    // An earlier server build prerendered `/` into it or removed it, and moved the client's page.
+    if (page === undefined || isPrerenderedPage(page)) {
+      const csrPath = join(clientDir, 'index.csr.html')
+      page = await readFile(csrPath, 'utf-8').then(withoutNgcm, () => undefined)
+      // That is an app shell, so the client's page is gone.
+      if (page !== undefined && isPrerenderedPage(page)) page = undefined
     }
     if (page !== undefined) {
       return {
@@ -1345,6 +1342,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
         }
         await writePages(clientDir, pages)
+        // A static host in front of the server would serve the page that is not rendered.
+        if (outputMode === 'server' && !pages.some(({ file }) => file === 'index.html')) {
+          await rm(join(clientDir, 'index.html'), { force: true })
+        }
       },
     },
 
