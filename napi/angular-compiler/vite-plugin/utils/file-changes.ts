@@ -14,8 +14,8 @@ const WATCHER_WAIT_MS = WATCHER_THROTTLE_MS + 10
 /** How often in a row a file is reported at once. */
 const MAX_REPORTS = 3
 
-/** The longest wait before it is reported after that. */
-const MAX_REPORT_WAIT_MS = 10_000
+/** The longest wait before it is reported after that: the page then shows the last text. */
+const MAX_REPORT_WAIT_MS = 1000
 
 /** An edit, the creation or the deletion of a file that Vite handed to the plugin. */
 interface FileChange {

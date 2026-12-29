@@ -25,7 +25,7 @@ import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'no
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, posix, relative, resolve } from 'node:path'
 
 import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder, ViteDevServer } from 'vite'
 import { isRunnableDevEnvironment, normalizePath } from 'vite'
@@ -753,10 +753,13 @@ function clientOutDir(config: EnvironmentConfig): string | undefined {
 }
 
 type ClientConfig = Pick<ResolvedConfig, 'root' | 'environments'>
+type Input = Rolldown.InputOption
 
 /** The HTML files that the client is built from, by the path that Vite gives them in its outDir. */
 function htmlInputs({ root, environments }: ClientConfig): string[] {
-  const input = environments?.client?.build?.rolldownOptions?.input
+  const client = environments?.client
+  // Vite 8.3+ has an `input` of the environment, too.
+  const input = client?.build?.rolldownOptions?.input ?? (client as { input?: Input })?.input
   return (typeof input === 'string' ? [input] : Object.values(input ?? {}))
     .filter((file) => file.endsWith('.html'))
     .map((file) => {
@@ -767,17 +770,22 @@ function htmlInputs({ root, environments }: ClientConfig): string[] {
     })
 }
 
-/** The page of the app: the only HTML input of the client, else `index.html`, which Vite takes. */
+/**
+ * The page of the app: the only HTML input of the client, or the only one with the name
+ * `index.html`, else that of the root, which Vite takes.
+ */
 function clientPageFile(config: ClientConfig): string {
   const inputs = htmlInputs(config)
-  return inputs.length === 1 ? inputs[0] : 'index.html'
+  if (inputs.length === 1) return inputs[0]
+  const named = inputs.filter((file) => posix.basename(file) === 'index.html')
+  return named.length === 1 ? named[0] : 'index.html'
 }
 
 /** Says which pages the client has, when none of them is known to be the one of the app. */
 function manyPages(config: ClientConfig, built: string[]): string {
   const pages = built.length ? built : htmlInputs(config)
   return pages.length > 1 && !pages.includes('index.html')
-    ? ` The client has the pages ${pages.join(', ')}: name the one of the app index.html.`
+    ? ` The client has the pages ${pages.join(', ')}: name only the one of the app index.html.`
     : ''
 }
 

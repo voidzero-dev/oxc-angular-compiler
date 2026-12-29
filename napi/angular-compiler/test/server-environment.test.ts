@@ -139,6 +139,13 @@ describe('a server environment', () => {
       await warningsOf({ environments: { ssr: { resolve: { external: ['lib'] } } } }),
     ).toHaveLength(1)
     expect(await warningsOf({ ssr: { external: ['other', 'library'] } })).toEqual([])
+    // `vite build --app` resolves the config again for each environment.
+    const warnings: string[] = []
+    const customLogger = createLogger('silent')
+    customLogger.warn = (message) => void warnings.push(message)
+    const inline = config(write(app), {}, { customLogger, ssr: { external: ['lib'] } })
+    for (let round = 0; round < 3; round++) await resolveConfig(inline, 'build')
+    expect(warnings.filter((message) => message.includes('`external`'))).toHaveLength(1)
     // Not of the client, and not of a library, which leaves them to the app.
     expect(
       await warningsOf({ environments: { client: { resolve: { external: ['lib'] } } } }),

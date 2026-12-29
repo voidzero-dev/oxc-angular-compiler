@@ -7,8 +7,7 @@ type Defines = Record<string, unknown> | undefined
 
 /**
  * Those of `NAMES` that the config of the user defines, as the text of an expression. The hook
- * `config` returns them for its own values: Vite merges what a plugin returns over the config, and
- * an app that compiles templates at run time needs `define: { ngJitMode: 'true' }`.
+ * `config` returns them for its own values: Vite merges what a plugin returns over the config.
  *
  * `first` is what the config has at the place that they are for, which counts more.
  */

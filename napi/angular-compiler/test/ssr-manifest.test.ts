@@ -1582,6 +1582,25 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         }
       })
 
+      it('is the HTML input with the name index.html', async () => {
+        for (const watch of [false, true]) {
+          const build = app(tempRoot(), {
+            builder: true,
+            watch,
+            input: ['src/silent.html', 'src/index.html'],
+          })
+          await build.clientStart()
+          await build.clientBundle({
+            ...chunk,
+            ...htmlAsset('src/silent.html', 'silent'),
+            ...htmlAsset('src/index.html'),
+          })
+          const [code] = await build.server(ENGINE)
+          expect(watch ? await build.render(code!) : code).toContain('/assets/index-abc.js')
+          expect(build.warnings).toEqual([])
+        }
+      })
+
       it('is found in the client outDir of an earlier run, and in the source', async () => {
         const root = tempRoot()
         mkdirSync(join(root, 'dist/client/src'), { recursive: true })
@@ -1612,7 +1631,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         const root = tempRoot()
         rmSync(join(root, 'index.html'))
         const hint =
-          'The client has the pages a.html, b/c.html: name the one of the app index.html.'
+          'The client has the pages a.html, b/c.html: name only the one of the app index.html.'
         const build = app(root, { builder: true })
         await build.clientStart()
         await build.clientBundle({ ...htmlAsset('a.html'), ...htmlAsset('b/c.html') })

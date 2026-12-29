@@ -3356,8 +3356,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const [major, minor] = viteVersion.split('.').map(Number)
     const isOld = major < 8 || (major === 8 && minor < 3)
     if (command === 'build' && isOld) return false
+    const { hasPaths, hasPathToTypes } = readTsconfigState(resolve(options.tsconfig!))
+    // Vite would look for each import, for nothing.
+    if (!hasPaths) return false
     // Vite would load a declaration file as the module. esbuild, and so the CLI, passes over it.
-    return !readTsconfigState(resolve(options.tsconfig!)).hasPathToTypes
+    return !hasPathToTypes
   }
 
   /**
@@ -3392,7 +3395,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         ].flatMap((exclude) => exclude ?? [])
         const include = (name: string) => (excluded.includes(name) ? [] : [name])
         return {
-          css: { preprocessorOptions: quietDeps },
+          css: {
+            preprocessorOptions: quietDeps,
+            lightningcss: lightningCssOptions(config.css?.lightningcss),
+          },
           optimizeDeps: {
             // In JIT, every app module imports the compiler (through
             // `jitCompilerPlugin`), which the dependency scan cannot see.
@@ -3410,7 +3416,6 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             ],
             exclude: ['@angular/platform-server'],
           },
-          css: { lightningcss: lightningCssOptions(config.css?.lightningcss) },
           ...(options.tsconfig && {
             // Vite's own option (Vite 8.3+) is what its TypeScript transform
             // reads; without it, each file gets the nearest `tsconfig.json`,

@@ -125,6 +125,8 @@ export function buildOptimizerPlugin({
   let isProd = false
   // What the hook `config` added to the defines.
   let ownDefines: string[] = []
+  // The environments whose `ngServerMode` is not from the user.
+  const ownServerMode = new Set<string>()
   const hasSideEffects = createSideEffectsResolver()
 
   return {
@@ -157,6 +159,7 @@ export function buildOptimizerPlugin({
     // browser bundle `false`.
     configEnvironment(name, config) {
       if (isProd && !isServerEnvironment(name, config)) {
+        if (config.define?.ngServerMode === undefined) ownServerMode.add(name)
         return { define: { ngServerMode: 'false' } }
       }
       return undefined
@@ -166,12 +169,13 @@ export function buildOptimizerPlugin({
     configResolved(config) {
       if (!isProd || config.mode === 'production' || config.isProduction !== false) return
       isProd = false
-      const environments = Object.values(config.environments)
-      for (const define of [config, config.oxc || {}, ...environments].map((it) => it.define)) {
+      const environments = Object.entries(config.environments)
+      const places = [config, config.oxc || {}, ...environments.map(([, it]) => it)]
+      for (const { define } of places) {
         for (const name of ownDefines) delete define?.[name]
       }
-      for (const { define } of environments) {
-        if (define?.ngServerMode === 'false') delete define.ngServerMode
+      for (const [name, { define }] of environments) {
+        if (ownServerMode.has(name)) delete define?.ngServerMode
       }
     },
     transform: {

@@ -305,24 +305,39 @@ describe("Vite's `resolve.tsconfigPaths`", () => {
     expect(await built(root, options)).toContain('installed')
   })
 
-  // They read the nearest `tsconfig.json`, and not the one of the option.
-  it('is off in builds of Vite 8.2 and older', async () => {
-    const root = tempRoot({ 'tsconfig.app.json': {} })
-    const [plugin] = angular({ tsconfig: join(root, 'tsconfig.app.json') }).filter(
+  /** Whether the plugin turns it on for a `tsconfig.json` that extends one with `compilerOptions`. */
+  async function isOn(viteVersion: string, command: 'build' | 'serve', compilerOptions: object) {
+    const root = tempRoot({
+      'tsconfig.json': { extends: './tsconfig.base.json' },
+      'tsconfig.base.json': { compilerOptions },
+    })
+    const plugin = angular({ tsconfig: join(root, 'tsconfig.json') }).find(
       ({ name }) => name === '@oxc-angular/vite',
     )
-    const isOn = async (viteVersion: string, command: 'build' | 'serve') => {
-      const { resolve } = await (plugin!.config as Function).call(
-        { meta: { viteVersion } },
-        {},
-        { command, mode: 'production' },
-      )
-      return resolve?.tsconfigPaths === true
+    const { resolve } = await (plugin!.config as Function).call(
+      { meta: { viteVersion } },
+      {},
+      { command, mode: 'production' },
+    )
+    return resolve?.tsconfigPaths === true
+  }
+
+  // Vite looks for each import with it.
+  it('is off if the tsconfig has nothing for it', async () => {
+    for (const command of ['build', 'serve'] as const) {
+      expect(await isOn('8.3.0', command, { strict: true })).toBe(false)
+      expect(await isOn('8.3.0', command, { baseUrl: '.' })).toBe(true)
+      expect(await isOn('8.3.0', command, { rootDirs: ['src', 'gen'] })).toBe(true)
     }
-    expect(await isOn('8.2.6', 'build')).toBe(false)
-    expect(await isOn('8.2.6', 'serve')).toBe(true)
-    expect(await isOn('8.3.0', 'build')).toBe(true)
-    expect(await isOn('9.0.0', 'build')).toBe(true)
+  })
+
+  // They read the nearest `tsconfig.json`, and not the one of the option.
+  it('is off in builds of Vite 8.2 and older', async () => {
+    const paths = { '@lib/*': ['./lib/*'] }
+    expect(await isOn('8.2.6', 'build', { paths })).toBe(false)
+    expect(await isOn('8.2.6', 'serve', { paths })).toBe(true)
+    expect(await isOn('8.3.0', 'build', { paths })).toBe(true)
+    expect(await isOn('9.0.0', 'build', { paths })).toBe(true)
   })
 })
 

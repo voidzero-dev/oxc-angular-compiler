@@ -5,6 +5,10 @@ import type { EnvironmentOptions, Plugin } from 'vite'
 
 import { findPackageJson, readPackageJson } from './utils/package-json.js'
 
+// The configs with a warning of `external`, by what Vite resolves them from: `vite build --app` does
+// that again for each environment.
+const warnedOfExternal = new WeakSet<object>()
+
 /**
  * Sets up the environments whose modules run on a server (SSR), in dev and in builds, like the
  * Angular CLI does:
@@ -45,8 +49,8 @@ export function serverEnvironmentPlugin({ partial }: { partial: boolean }): Plug
           resolveOptions?.external !== true && { resolve: { noExternal: packages() } }),
       }
     },
-    configResolved({ environments, logger }) {
-      if (isTest || partial) return
+    configResolved({ environments, logger, inlineConfig }) {
+      if (isTest || partial || warnedOfExternal.has(inlineConfig)) return
       for (const [name, options] of Object.entries(environments)) {
         const { external } = options.resolve
         if (!isServerEnvironment(name, options) || !Array.isArray(external) || !external.length) {
@@ -57,6 +61,7 @@ export function serverEnvironmentPlugin({ partial }: { partial: boolean }): Plug
           packages().some((used) => id === used || id.startsWith(`${used}/`)),
         )
         if (!unlinked.length) continue
+        warnedOfExternal.add(inlineConfig)
         logger.warn(
           `The \`external\` packages of the environment \`${name}\` contain ${unlinked.join(', ')}. ` +
             'Node.js loads them as they are published, so the server fails with "needs to be ' +

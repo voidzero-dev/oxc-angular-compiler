@@ -122,6 +122,8 @@ export interface TsconfigState {
   transform: string
   /** Another text when an `angularCompilerOptions` value differs. */
   angular: string
+  /** Whether one of them has `paths`, `baseUrl` or `rootDirs`, or cannot be parsed. */
+  hasPaths: boolean
   /** Whether an entry of `paths` in one of them names a declaration file. */
   hasPathToTypes: boolean
 }
@@ -133,6 +135,7 @@ export function readTsconfigState(tsconfigPath: string): TsconfigState {
   const matches: unknown[] = []
   let isValid = true
   let hasReferences = false
+  let hasPaths = false
   let hasPathToTypes = false
   const visit = (file: string, isProject: boolean) => {
     if (files.has(file)) return
@@ -146,6 +149,7 @@ export function readTsconfigState(tsconfigPath: string): TsconfigState {
     const pick = (names: string[]) =>
       names.filter((name) => options[name] !== undefined).map((name) => [name, options[name]])
     resolution.push([file, config.extends, config.references, pick(RESOLVER_OPTIONS)])
+    hasPaths ||= pick(['paths', 'baseUrl', 'rootDirs']).length > 0
     if (isObject(options.paths)) {
       hasPathToTypes ||= Object.values(options.paths)
         .flat()
@@ -173,6 +177,7 @@ export function readTsconfigState(tsconfigPath: string): TsconfigState {
     resolution: JSON.stringify(resolution),
     transform: JSON.stringify(transform),
     angular: JSON.stringify(readAngularCompilerOptions(file) ?? {}),
+    hasPaths: hasPaths || !isValid,
     hasPathToTypes,
   }
 }

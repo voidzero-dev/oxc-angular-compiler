@@ -202,6 +202,15 @@ describe('src/server.ts in the dev server', () => {
       expect(page).toContain('src="/main.js"')
       expect(warnings).toEqual([])
     }
+    // The `input` of an environment, since Vite 8.3.
+    const { url, vite } = await start(root, {
+      environments: {
+        client: { input: 'src/app.html' } as object,
+        ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+      },
+    })
+    if (!('input' in vite.environments.client.config)) return
+    expect((await get(url)).text).toContain('class="app"')
   })
 
   it('renders with the changed files', async () => {

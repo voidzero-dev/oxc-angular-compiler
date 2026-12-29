@@ -125,7 +125,7 @@ Mistakes in classes come up mostly in spec and story files. No option turns the 
 | `requires Angular version … or newer`                                                       | See step 2. If you did that, update Angular, or use an older version of the library                                                                                          |
 | In the browser: `JIT compiler unavailable` or `needs to be compiled using the JIT compiler` | The app compiles templates at run time, and `platformBrowserDynamic()` no longer loads the compiler. Make `import '@angular/compiler'` the first line of `src/main.ts`       |
 
-0.1.0 also uses the other `angularCompilerOptions` of the tsconfig, where 0.0.x only warned. Some change the output, such
+0.1.0 also uses the other `angularCompilerOptions` of the tsconfig, which 0.0.x ignored. Some change the output, such
 as `preserveWhitespaces`, `legacyOptionalChaining` and `enableI18nLegacyMessageIdFormat`: it is then the one of `ng build`.
 
 For NG6007 in specs, one test module takes the place of the NgModule in each test, and of `imports: [TestModule]`:
@@ -303,7 +303,7 @@ An app with NgModules can get a third bigger, since all that an NgModule imports
 | `outputPath`                            | `build.outDir`. The CLI adds `browser` to it, Vite does not                                                                                                         |
 | `fileReplacements`                      | `angular({ fileReplacements })`. In `defineConfig(({ mode }) => ({ … }))`, `mode` is `production` in a build, `development` in the dev server, and `test` in Vitest |
 | `configurations`, `ng build -c staging` | `vite build --mode staging`                                                                                                                                         |
-| `define`                                | `define`. If the app compiles templates at run time, it needs `ngJitMode: 'true'` there                                                                             |
+| `define`                                | `define`. The plugin sets `ngDevMode`, `ngJitMode` and `ngI18nClosureMode`, unless you do                                                                           |
 | `inlineStyleLanguage`                   | `angular({ inlineStylesExtension: 'scss' })`                                                                                                                        |
 | `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`. A relative `url()` from there needs [an alias](skills/migrate-from-angular-cli/references/angular-json.md#build)          |
 | `baseHref`                              | `<base href="%BASE_URL%" />` and `vite build --base=/shop/`                                                                                                         |
@@ -852,8 +852,10 @@ The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` o
 the DOM types, such as `HTMLElement`. An app with `$localize` imports
 `@angular/localize/init` itself, in `src/server.ts` as in `src/main.ts`.
 
-The server renders into the page of the client: `index.html` in Vite's root, or the only
-HTML file in the client's `build.rolldownOptions.input`, such as `src/index.html`.
+The server renders into the page of the client, also in dev: the HTML file in the client's
+`build.rolldownOptions.input`, such as `src/index.html`, or else `index.html` in Vite's root.
+If there are more, it is the only one with the name `index.html`. A page outside of the root
+needs an absolute `base`, not `./`.
 
 ### `src/server.ts` in the dev server
 
@@ -945,8 +947,8 @@ neither has a page whose `index.html` has no `<body>` tag.
 ### Module preloads of lazy routes
 
 Like the Angular CLI, a page of the server or a prerendered one has a
-`<link rel="modulepreload">` for each file that the browser needs for the lazy
-routes it shows, since Angular 19.1 and up to ten. `loadComponent` and
+`<link rel="modulepreload">` for the file of each lazy route it shows and the files
+that this one imports, since Angular 19.1 and up to ten. `loadComponent` and
 `loadChildren` have to return `import('…')` or `import('…').then(…)` for that. The
 server gets the names of the files from the client build of the same run, such as
 `vite build --app`: after a `vite build --ssr` alone, the pages have no such links.

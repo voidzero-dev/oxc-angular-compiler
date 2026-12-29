@@ -259,6 +259,9 @@ const globalScripts = (files: string[]): Plugin => {
 // plugins: [globalScripts(['node_modules/jquery/dist/jquery.min.js', 'src/legacy/global.js'])]
 ```
 
+Vite before 8.0.8 drops functions that such a script declares in a block (`if (x) { function f() {} }`): update it, or
+emit `read()`.
+
 A script with `inject: false` is an [asset](#assets) with a fixed name:
 `{ src: 'src/legacy/widget.js', dest: '.', rename: { stripBase: true } }` is `/widget.js`.
 
@@ -275,7 +278,8 @@ Do not go to `@tailwindcss/vite` if stylesheets of components use `@apply`: the 
 `@apply` stays in the CSS, with a warning.
 
 The CLI finds a `tailwind.config.js` (Tailwind 3) without a PostCSS config, Vite does not. It needs a `.postcssrc.json`
-with `{ "plugins": { "tailwindcss": {} } }`, and no `autoprefixer`: Vite adds the prefixes.
+with `{ "plugins": { "tailwindcss": {} } }`, and no `autoprefixer`: a build adds the prefixes. The dev
+server does not, so add it if you develop in Safari.
 
 ## Web workers
 
@@ -372,7 +376,7 @@ fails, the output folder has only the public files.
 | `Cannot use import statement outside a module` in dev | A web worker without `{ type: 'module' }`, see [build](#build) |
 | `JIT compiler unavailable`, in a web worker of a build | [Web workers](#web-workers) need plugins of their own |
 | The proxy answers with `index.html`, or the backend gets the old path | Globs and `pathRewrite` do nothing in Vite, without a word: [proxy](#proxy) |
-| Sass: `Can't find stylesheet to import` for a package, or `… is not exported under the conditions ["sass", …` | Vite goes by the `exports` of the package, and the CLI also finds files that they do not name. An alias: `{ find: /^@acme\/theme\/core\//, replacement: resolve('node_modules/@acme/theme/core') + '/' }`, or for the package itself `{ find: /^@acme\/theme$/, replacement: resolve('node_modules/@acme/theme/_index.scss') }`. If scripts import that name too, take `loadPaths: ['node_modules']`, which does not find a relative `url()` in it |
+| Sass: `Can't find stylesheet to import` for a package, or `… is not exported under the conditions ["sass", …` | Vite goes by the `exports` of the package, and the CLI also finds files that they do not name. An alias: `{ find: /^@acme\/theme\/core\//, replacement: resolve('node_modules/@acme/theme/core') + '/' }`, or for the package itself `{ find: /^@acme\/theme$/, replacement: resolve('node_modules/@acme/theme/_index.scss') }`. If scripts import that name too, take `loadPaths: ['node_modules']`, which does not find a relative `url()` in it, and no file that the `exports` do not name |
 | `Module "constants" has been externalized for browser compatibility`, imported by a stylesheet | A partial of `includePaths` has the name of a module of Node.js. The CSS is right. An alias as in [build](#build) ends the warning |
 | A font or an image of a stylesheet is missing, and Vite said `didn't resolve at build time` | A relative `url()` in a partial that Vite did not load itself: the alias for `includePaths` in [build](#build) |
 | CSS rules are missing, without a message | `@use './components'` next to a file `_components.scss` and a folder `components/`: Sass takes the file, Vite the folder. Write `'./components.scss'`, or for a package an alias: `{ find: /([\\/]styles[\\/])components$/, replacement: '$1_components.scss' }`. The folders of such pairs: `find src -name '_*.scss' \| sed 's#_\([^/]*\)\.scss$#\1#' \| xargs ls -d 2>/dev/null` |

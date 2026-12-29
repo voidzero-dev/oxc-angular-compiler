@@ -6,7 +6,7 @@
 //! the list for a class, and the component has no dependencies.
 
 #[cfg(feature = "cross_file_elision")]
-use oxc_ast::ast::{BindingPattern, Declaration, Program, Statement};
+use oxc_ast::ast::{ArrayExpressionElement, BindingPattern, Declaration, Program, Statement};
 use oxc_ast::ast::{CallExpression, Expression, MemberExpression, SpreadElement, TSType};
 use oxc_ast_visit::{Visit, walk};
 #[cfg(feature = "cross_file_elision")]
@@ -46,9 +46,10 @@ pub(super) fn forwarded_lists_of<'a>(
 }
 
 /// Warnings for the lists that `program` exports under a name like that of a class: a component of
-/// another file doesn't read them (see [`is_list_name`]), and has none of their classes. A list
-/// where `has_class` finds no class that a component can import is one of something else, such as
-/// providers. The name of a default export is up to the files that import it, so it has no warning.
+/// another file doesn't read them (see [`is_list_name`]), and has none of their classes. A list in a
+/// `forwardRef` where `has_class` finds no class that a component can import is one of something
+/// else, such as providers, and what can't be read may be one class, which the runtime resolves. The
+/// name of a default export is up to the files that import it, so it has no warning.
 #[cfg(feature = "cross_file_elision")]
 pub(super) fn unread_list_warnings<'a>(
     program: &'a Program<'a>,
@@ -85,9 +86,8 @@ pub(super) fn unread_list_warnings<'a>(
         .into_iter()
         .filter_map(|(name, span, init)| {
             let init = init?;
-            let is_unread = !is_list_name(name)
-                && forwarded_lists(init, consts) > 0
-                && has_class(&Evaluator::with_forward_refs(consts).evaluate(init));
+            let is_unread =
+                !is_list_name(name) && has_forwarded_list(program, init, consts, &has_class);
             is_unread.then(|| {
                 OxcDiagnostic::warn(format!(
                     "A component that has '{name}' of another file in its 'imports' gets none of \
@@ -101,6 +101,42 @@ pub(super) fn unread_list_warnings<'a>(
             })
         })
         .collect()
+}
+
+/// Whether `init`, the value of a constant of `program`, has a list with a class for `has_class` in a
+/// `forwardRef`, by itself or in a list.
+#[cfg(feature = "cross_file_elision")]
+fn has_forwarded_list<'a>(
+    program: &'a Program<'a>,
+    init: &'a Expression<'a>,
+    consts: &StringConsts<'a>,
+    has_class: impl Fn(&Value<'a>) -> bool,
+) -> bool {
+    let evaluator = Evaluator::with_forward_refs(consts);
+    // Constants can nest lists deeper than any stack.
+    let mut rest = std::vec![init];
+    let mut seen = FxHashSet::default();
+    while let Some(expr) = rest.pop() {
+        match expr.get_inner_expression() {
+            Expression::ArrayExpression(array) => {
+                rest.extend(array.elements.iter().filter_map(|element| match element {
+                    ArrayExpressionElement::SpreadElement(spread) => Some(&spread.argument),
+                    _ => element.as_expression(),
+                }));
+            }
+            Expression::Identifier(id) if seen.insert(id.name) => {
+                rest.extend(top_level_const_init(program, id.name.as_str()));
+            }
+            Expression::CallExpression(call) => {
+                let list = forward_ref_target(call, consts).map(|it| evaluator.evaluate(it));
+                if list.is_some_and(|it| matches!(it, Value::Array(_)) && has_class(&it)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 /// A variable or function `name` of the file, or the `member` of a class.

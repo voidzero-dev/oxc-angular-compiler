@@ -294,6 +294,10 @@ fn a_list_under_the_name_of_a_class_has_a_warning() {
         ("[forwardRef(() => [Service, Plain])]", false),
         ("{provide: Plain, useExisting: forwardRef(() => Service)}", false),
         ("[forwardRef(() => unknown)]", false),
+        // It may be one class, which the runtime resolves.
+        ("[forwardRef(() => unknown), A, Own]", false),
+        ("[forwardRef(() => unknown()), A]", false),
+        ("[forwardRef(() => unknown['A']), [A]]", false),
     ] {
         let file = |name: &str| {
             format!(

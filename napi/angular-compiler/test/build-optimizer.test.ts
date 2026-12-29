@@ -403,6 +403,21 @@ describe('build optimizer: ngServerMode', () => {
     })
   })
 
+  it('keeps that of the user with the NODE_ENV of an .env file', async () => {
+    const dir = join(root, 'server-mode')
+    mkdirSync(dir)
+    writeFileSync(join(dir, '.env.development'), 'NODE_ENV=development')
+    const modes = (define?: InlineConfig['define']) => {
+      // Vite sets both.
+      vi.stubEnv('NODE_ENV', undefined)
+      vi.stubEnv('VITE_USER_NODE_ENV', undefined)
+      const environments = { client: {}, ssr: {} }
+      return ngServerModes({ root: dir, environments, define }, 'development')
+    }
+    expect(await modes({ ngServerMode: 'false' })).toEqual({ client: 'false', ssr: 'true' })
+    expect(await modes()).toEqual({ client: undefined, ssr: 'true' })
+  })
+
   it('leaves it out of the defines all environments share', async () => {
     const resolved = await resolveBuildConfig({})
     expect(resolved.define).not.toHaveProperty('ngServerMode')
