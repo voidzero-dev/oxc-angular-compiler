@@ -207,7 +207,7 @@ Pre-built binaries are available for:
 
 ### Prerequisites
 
-- Rust 1.100+
+- Rust 1.101+
 - Node.js 20.19.0+
 - pnpm
 
