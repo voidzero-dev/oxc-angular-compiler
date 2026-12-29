@@ -3,7 +3,7 @@
  * them for every system. `component-styles-build.test.ts` and `component-styles-dev.test.ts` have
  * the rest.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join, posix, win32 } from 'node:path'
 
@@ -93,13 +93,19 @@ describe('the URLs of a stylesheet with a plain CSS @import', () => {
     const root = mkdtempSync(join(tmpdir(), 'style-urls-'))
     onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
     const imported = join(root, 'theme', 'b.css')
+    const images = [join(root, 'theme', 'b.png'), join(root, 'a.png')]
     mkdirSync(join(root, 'theme'))
+    for (const image of images) writeFileSync(image, '')
     writeFileSync(imported, '.b { background: url(./b.png) }')
     const css = '.b { background: url(./b.png) }\n.a { background: url(./a.png) }'
     const source = '@import "./theme/b.css";\n.a { background: url(./a.png) }'
 
     const config = await resolveConfig({ root, configFile: false }, 'build')
-    const result = await rebaseImportedUrls(css, source, join(root, 'a.css'), [imported], config)
-    expect(relativeUrls(result).map(({ text }) => text)).toEqual(['./theme/b.png', './a.png'])
+    const entry = join(root, 'a.css')
+    const result = await rebaseImportedUrls(css, source, entry, [imported], config)
+    // Not the text: Vite has the real path of `b.css`, and the temporary directory can be a link.
+    const files = relativeUrls(result).map(({ text }) => resolveUrl(text, entry))
+    const real = (file: string) => realpathSync.native(file)
+    expect(files.map(real)).toEqual(images.map(real))
   })
 })
