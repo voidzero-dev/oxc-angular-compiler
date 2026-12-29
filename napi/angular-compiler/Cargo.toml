@@ -10,8 +10,7 @@ keywords.workspace = true
 license.workspace = true
 publish = true
 repository.workspace = true
-# tsrs 7.1.0, which `oxc_angular_typecheck` links, declares 1.100; the rest of the workspace declares 1.90.
-rust-version = "1.100"
+rust-version.workspace = true
 description.workspace = true
 readme = "README.md"
 
