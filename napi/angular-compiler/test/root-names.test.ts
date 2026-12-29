@@ -363,6 +363,7 @@ import { WORD as LIB_WORD } from '../lib/word';`,
     }
     await load()
     return {
+      server,
       load,
       /** Writes `file`, and returns what the page is told. */
       edit: async (file: string, content: string): Promise<string[]> => {
@@ -462,6 +463,18 @@ import { WORD as LIB_WORD } from '../lib/word';`,
 
       it('is told to the page once', async () => {
         await expectOneMessage(await startIn(project(files)))
+      })
+
+      // A change of branch can edit thousands.
+      it('has the watcher list its files once for all edits that come together', async () => {
+        const { server } = await startIn(project(files))
+        const getWatched = vi.spyOn(server.watcher, 'getWatched')
+        for (const directory of ['app', 'lib']) {
+          server.watcher.emit('change', join(server.config.root, '..', directory, 'child.ts'))
+        }
+        await vi.waitFor(() => expect(getWatched).toHaveBeenCalled())
+        await sleep(200)
+        expect(getWatched).toHaveBeenCalledTimes(1)
       })
 
       // It only watches a file by that name once it has loaded the module.

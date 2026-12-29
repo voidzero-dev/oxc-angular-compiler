@@ -4335,6 +4335,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
   }
 
+  // The names of all watched files by their directory, for the events that come together: to list
+  // them for each one takes seconds after a change of branch.
+  let watchedNames: Record<string, string[]> | undefined
+
   /**
    * Whether the edited script has a module, but by its other name (see `RootNames`). Vite watches the
    * file by the name of the module, so there is an event for that, too, which updates the page.
@@ -4347,8 +4351,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const otherName = rootNames?.other(normalizePath(file))
     if (!otherName || !server.moduleGraph.getModulesByFile(otherName)?.size) return false
     // But it only does so once it has loaded the module.
-    const watched = server.watcher.getWatched()[resolve(dirname(otherName))]
-    return !!watched?.includes(basename(otherName))
+    if (!watchedNames) {
+      watchedNames = server.watcher.getWatched()
+      setImmediate(() => (watchedNames = undefined))
+    }
+    return !!watchedNames[resolve(dirname(otherName))]?.includes(basename(otherName))
   }
 
   /**
