@@ -166,13 +166,16 @@ describe('FileNames', () => {
     standIn(path('work/App'), path('work/app'))
     const root = path('Work/App')
     const inRoot = [path('Work/App/Views/a.html'), path('work/app/Views/a.html')]
-    // So has it for the directories above the root, and what is in them.
-    const inWork = [path('Work/Lib/b.html'), path('work/lib/b.html')]
+    const inWork = [path('Work/Lib/b.html'), path('work/Lib/b.html')]
 
     const names = ignoresCase()
     names.follow(new EventEmitter(), root)
     for (const file of inRoot) expect(names.add(file)).toBe(path('Work/App/views/a.html'))
-    for (const file of inWork) expect(names.add(file)).toBe(path('Work/lib/b.html'))
+    // Vite gives it a file next to the root by the name of the root, or by that of a linked package.
+    expect(inWork.map((file) => names.add(file))).toEqual([
+      path('Work/lib/b.html'),
+      path('work/lib/b.html'),
+    ])
     // That of macOS only tells of names on the disk.
     names.follow(Object.assign(new EventEmitter(), { options: { useFsEvents: true } }), root)
     for (const file of inRoot) expect(names.add(file)).toBe(path('work/app/views/a.html'))

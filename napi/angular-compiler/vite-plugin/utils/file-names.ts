@@ -129,12 +129,13 @@ export class FileNames {
   #read(directory: string) {
     let known = this.#directories.get(directory)
     if (!known) {
-      // The root, or the directory above it that can be this one.
-      const root = this.#root.split('/').slice(0, directory.split('/').length).join('/')
+      const isRoot = keyOf(directory) === keyOf(this.#root)
+      // Vite gives the watcher the files next to the root by either name of that: a linked package has
+      // its real path.
+      const isAboveRoot = keyOf(this.#root).startsWith(keyOf(`${directory}/`))
       // `C:`, or nothing for `/`.
       const isTop = !directory.includes('/')
-      const isRoot = keyOf(directory) === keyOf(root)
-      const path = isRoot ? root : isTop ? directory : this.#find(directory)
+      const path = isRoot ? this.#root : isAboveRoot || isTop ? directory : this.#find(directory)
       let names: string[] = []
       try {
         names = readdirSync(`${path}/`)

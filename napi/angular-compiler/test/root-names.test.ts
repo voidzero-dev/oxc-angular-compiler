@@ -414,6 +414,23 @@ import { WORD as LIB_WORD } from '../lib/word';`,
     })
   })
 
+  // As a linked package next to the root, which is `@lib` here.
+  const paths = { '@lib/*': ['../lib/*'] }
+  const filesWithAlias = {
+    ...files,
+    'app/a.ts': files['app/a.ts'].replaceAll('../lib/', '@lib/'),
+    'app/tsconfig.json': JSON.stringify({ compilerOptions: { paths } }),
+  }
+
+  it.runIf(ignoresCase)(
+    'is told to the page once if the root is in another case, and an alias is not',
+    async () => {
+      const path = project(filesWithAlias)
+      const resolve = { preserveSymlinks: true, alias: { '@lib': join(path, 'lib') } }
+      await expectOneMessage(await start(path, swapCase(join(path, 'app')), { resolve }))
+    },
+  )
+
   describe('with a root behind a link', () => {
     /** A link to `path`, in another directory. */
     function linkTo(path: string): string {
@@ -429,12 +446,7 @@ import { WORD as LIB_WORD } from '../lib/word';`,
     })
 
     it('is told to the page once if an alias leads to the real path', async () => {
-      const paths = { '@lib/*': ['../lib/*'] }
-      const path = project({
-        ...files,
-        'app/a.ts': files['app/a.ts'].replaceAll('../lib/', '@lib/'),
-        'app/tsconfig.json': JSON.stringify({ compilerOptions: { paths } }),
-      })
+      const path = project(filesWithAlias)
       const resolve = { preserveSymlinks: true, tsconfigPaths: true }
       await expectOneMessage(await start(path, join(linkTo(path), 'app'), { resolve }))
     })
