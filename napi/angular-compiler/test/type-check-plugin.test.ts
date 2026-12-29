@@ -1110,18 +1110,21 @@ describe('dev server', () => {
   })
 
   // The checker tells of the name in the code, and the watcher of macOS of the one on the disk.
-  it.runIf(existsSync(swapCase(tmpdir())))(
-    'watches a file outside of the root that the code names in another case',
-    async () => {
-      const project = createFakeProject({ files: ['src/app.ts', 'lib/Page.html'] })
-      project.write('lib/page.html', '')
+  it.runIf(existsSync(swapCase(tmpdir()))).each([
+    ['lib/Page.html', 'lib/page.html'],
+    ['lib/Text.ts', 'lib/text.ts'],
+  ])(
+    'watches a file outside of the root that the code names in another case: %s',
+    async (inCode, onDisk) => {
+      const project = createFakeProject({ files: ['src/app.ts', inCode] })
+      project.write(onDisk, '')
       const config = { root: project.path('src'), server: { watch: {} } }
       const { open } = await start(project, {}, config)
       await (await open()).shows(null)
       for (const count of [2, 3]) {
         // Again and again, as a watcher can begin late.
         const edit = () => {
-          project.write('lib/page.html', `${count}`)
+          project.write(onDisk, `${count}`)
           expect(project.checks().length).toBeGreaterThanOrEqual(count)
         }
         await vi.waitFor(edit, { timeout: WAIT, interval: 500 })
