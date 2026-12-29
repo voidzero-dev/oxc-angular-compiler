@@ -64,6 +64,7 @@ import {
 } from './angular-native-decorators-plugin.js'
 import { hasVitestPlugin, serverEnvironmentPlugin } from './angular-server-plugin.js'
 import { createStampFile, ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
+import { styleAssetsPlugin } from './angular-style-assets-plugin.js'
 import { typeCheckPlugin } from './angular-type-check-plugin.js'
 import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
@@ -4824,6 +4825,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       }),
     cspNoncePlugin(),
+    styleAssetsPlugin(),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,

@@ -680,7 +680,7 @@ describe('component styles: url()', () => {
     })
     const chunk = output.find((file) => file.type === 'chunk')!
     const assets = output.filter((file) => file.type === 'asset').map((file) => file.fileName)
-    return { code: chunk.code, assets }
+    return { code: chunk.code, map: chunk.map, assets }
   }
 
   it('emits the files next to the stylesheet that has the url()', async () => {
@@ -1013,6 +1013,27 @@ export class A {
     for (const url of inPage('/')) expect(await urls({}, {})).toContain(url)
     const noPublicDir = await urls({}, { base: '/app/', publicDir: false })
     for (const url of inPage('/')) expect(noPublicDir).toContain(url)
+  })
+
+  // The code of these modules has an id in it that goes by the order in which files are loaded.
+  it('has no imported file in the source map', async () => {
+    const files = {
+      'main.ts': component(
+        "styles: '.a { background: url(./a.svg), url(./a.svg#b), url(/logo.png) }'",
+      ),
+      'a.svg': SVG,
+      'public/logo.png': 'png',
+    }
+    for (const options of [{}, { emitClassMetadata: true }, { jit: true }]) {
+      const { map, assets } = await buildUrls(files, options, {
+        base: '/app/',
+        build: { sourcemap: true },
+      })
+      expect(assets.filter((file) => file.endsWith('.svg'))).toHaveLength(1)
+      expect(map!.sources.filter((source) => !source.endsWith('main.ts'))).toEqual([])
+      expect(map!.sourcesContent).toHaveLength(1)
+      expect(map!.sourcesContent![0]).toBe(files['main.ts'])
+    }
   })
 
   it('warns about a file that does not exist', async () => {
