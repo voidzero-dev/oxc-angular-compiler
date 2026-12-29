@@ -189,24 +189,27 @@ function unescapeCss(text: string): string {
 const PLAIN_STYLE_REGEX = /\.(?:css|pcss|postcss|sss)$/
 const PREPROCESSED_STYLE_REGEX = /\.(?:scss|sass|less|styl|stylus)$/
 
-type CssOptions = ResolvedConfig['css']
+interface ClientOptions {
+  css: object
+  dev?: object
+}
 
 /**
- * `preprocessCSS` with other `css` options than those of `config`, not with a copy of `config`:
+ * `preprocessCSS` with other `options` than those of `config`, not with a copy of `config`:
  * Vite stops the preprocessors it started for a config when the build or server ends, but not the
  * ones for a config it does not know. A Sass compiler of `sass-embedded` is a process, which then
  * keeps Node.js running. `preprocessCSS` takes the options of the client environment, which come
  * before those of `config`, in the call itself.
  */
 function preprocessCSSWith(
-  css: CssOptions,
+  options: ClientOptions,
   source: string,
   stylesheet: string,
   config: ResolvedConfig,
 ): ReturnType<typeof preprocessCSS> {
   const { environments } = config
   const { client } = environments
-  environments.client = { ...client, css } as typeof client
+  environments.client = { ...client, ...options } as typeof client
   try {
     return preprocessCSS(source, stylesheet, config)
   } finally {
@@ -240,12 +243,12 @@ export async function rebaseImportedUrls(
     return rebaseLightningUrls(css, source, stylesheet, config)
   }
 
-  const traced = await preprocessCSSWith(
-    { ...config.css, devSourcemap: true },
-    source,
-    stylesheet,
-    config,
-  )
+  const withSourceMap = {
+    css: { ...config.css, devSourcemap: true },
+    // Vite 8.4 and later read this instead.
+    dev: { ...config.environments.client.dev, sourcemap: { js: true, css: true } },
+  }
+  const traced = await preprocessCSSWith(withSourceMap, source, stylesheet, config)
   const map = traced.map as SourceMapPayload | undefined
   const tracedUrls = relativeUrls(traced.code)
   if (
@@ -357,7 +360,7 @@ async function rebaseLightningUrls(
   }
   const lightningcss = { ...options, visitor: { ...own, ...visitor } }
   const { code } = await preprocessCSSWith(
-    { ...config.css, lightningcss } as CssOptions,
+    { css: { ...config.css, lightningcss } },
     source,
     stylesheet,
     config,
