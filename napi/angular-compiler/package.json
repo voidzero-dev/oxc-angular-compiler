@@ -10,7 +10,7 @@
   ],
   "homepage": "https://github.com/voidzero-dev/oxc-angular-compiler",
   "bugs": "https://github.com/voidzero-dev/oxc-angular-compiler/issues",
-  "license": "MIT",
+  "license": "MIT AND Apache-2.0",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/voidzero-dev/oxc-angular-compiler.git",
@@ -24,6 +24,7 @@
     "index.d.ts",
     "index.js",
     "dist/**/*",
+    "licenses/**/*",
     "skills/**/*"
   ],
   "type": "module",

@@ -1471,3 +1471,9 @@ napi/angular-compiler/
 - [oxc](https://github.com/oxc-project/oxc) - The Oxidation Compiler
 - [Angular](https://angular.dev) - Angular framework
 - [@angular/compiler](https://www.npmjs.com/package/@angular/compiler) - Official Angular compiler
+
+## License
+
+[MIT](LICENSE), apart from the code ported from TypeScript and the type checker
+[tsrs](https://crates.io/crates/tsrs_core) in the native packages: these are under the Apache License 2.0. So
+the packages declare `MIT AND Apache-2.0`. [Code of other projects](licenses/README.md) has their notices.

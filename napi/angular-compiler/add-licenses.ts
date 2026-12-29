@@ -12,11 +12,11 @@ import { join, resolve } from 'node:path'
 const root = import.meta.dirname
 const npm = resolve(process.argv[2] ?? join(root, 'npm'))
 
-const LICENSES: [from: string, to: string][] = [
-  ['../../LICENSE', 'LICENSE'],
-  ['licenses/tsrs/LICENSE', 'licenses/tsrs/LICENSE'],
-  ['licenses/tsrs/NOTICE', 'licenses/tsrs/NOTICE'],
-]
+/** Both apply: MIT to the compiler, Apache 2.0 to tsrs and what is ported from TypeScript. */
+const LICENSE = 'MIT AND Apache-2.0'
+
+/** One by one: `napi pre-publish` takes no glob or directory in the `files` of these packages. */
+const LICENSES = ['LICENSE', 'licenses/README.md', 'licenses/tsrs/LICENSE', 'licenses/tsrs/NOTICE']
 
 const packages = readdirSync(npm)
   .map((name) => join(npm, name))
@@ -25,8 +25,9 @@ if (packages.length === 0) throw new Error(`No package in ${npm}`)
 
 for (const directory of packages) {
   const file = join(directory, 'package.json')
-  const manifest = JSON.parse(readFileSync(file, 'utf8')) as { files: string[] }
-  for (const [from, to] of LICENSES) cpSync(join(root, from), join(directory, to))
-  manifest.files = [...new Set([...manifest.files, ...LICENSES.map(([, to]) => to)])]
+  const manifest = JSON.parse(readFileSync(file, 'utf8')) as { files: string[]; license: string }
+  for (const path of LICENSES) cpSync(join(root, path), join(directory, path))
+  manifest.license = LICENSE
+  manifest.files = [...new Set([...manifest.files, ...LICENSES])]
   writeFileSync(file, `${JSON.stringify(manifest, null, 2)}\n`)
 }
