@@ -441,6 +441,7 @@ describe('a build', () => {
     path: (file?: string) => string,
     options: PluginOptions,
     isWatched: boolean,
+    names = ['template', 'style', 'partial'],
   ) {
     const files: string[] = []
     const plugins = angular({ workspaceRoot: path(), zoneless: true, ...options })
@@ -458,7 +459,7 @@ describe('a build', () => {
       const hooks = [plugin.load, plugin.transform] as { handler: Function }[]
       for (const hook of hooks) if (hook?.handler) hook.handler = spyOn(hook.handler)
     }
-    const input = ['template.ts', 'style.ts', 'partial.ts'].map(path)
+    const input = names.map((name) => path(`${name}.ts`))
     const result = await build({
       ...config(path(), plugins),
       build: { write: false, watch: isWatched ? {} : null, rolldownOptions: { input } },
@@ -476,17 +477,37 @@ describe('a build', () => {
   }
 
   it.each([
-    ['AOT', false],
-    ['JIT', true],
-  ])('has Rolldown watch the names on the disk: %s', async (_, jit) => {
+    ['AOT', {}],
+    ['JIT', { jit: true }],
+    // That is for the names in the output.
+    ['with `caseSensitiveFileNames`', { caseSensitiveFileNames: true }],
+  ])('has Rolldown watch the names on the disk: %s', async (_, options) => {
     const path = createProject()
-    const files = await watchedFiles(path, { jit }, true)
+    const files = await watchedFiles(path, options, true)
     expect(files).toEqual(
       expect.arrayContaining(
         ['app.html', 'app.scss', '_partial.scss', 'tsconfig.base.json'].map((file) =>
           normalizePath(path(file)),
         ),
       ),
+    )
+  })
+
+  it.each([
+    ['AOT', false],
+    ['JIT', true],
+  ])('has Rolldown watch the names on the disk after an error: %s', async (_, jit) => {
+    const path = createProject()
+    writeFileSync(path('app.scss'), '.a { left: $none }')
+    expect(await watchedFiles(path, { jit }, true, ['style'])).toContain(
+      normalizePath(path('app.scss')),
+    )
+    // It tells of a new file in a directory.
+    mkdirSync(path('views'))
+    standIn(path('Views'), path('views'))
+    writeFileSync(path('late.ts'), component('late', "templateUrl: './Views/late.html'"))
+    expect(await watchedFiles(path, { jit }, true, ['late'])).toContain(
+      normalizePath(path('views')),
     )
   })
 
