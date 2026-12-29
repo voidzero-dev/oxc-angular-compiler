@@ -4123,18 +4123,14 @@ fn strip_typescript<'a>(
         scoping = build_scoping(&program);
     }
 
-    // The transformer drops an import that only the computed key of a type names. TypeScript, for
-    // which that is a use as a value, keeps it.
+    // The transformer drops an import that only the computed key of a type names, or only a
+    // dropped decorator. TypeScript, for which that is a use as a value, keeps it. The transformer
+    // takes back the uses inside what it removes, so the import gets one of its own.
     let type_keys =
         has_type_keys.then(|| super::type_keys::imports_in_type_keys(&program, &scoping));
-    for (local, key) in type_keys.into_iter().flatten() {
-        if key.is_value && !is_valueless(local.as_str()) {
-            *scoping.get_reference_mut(key.reference).flags_mut() =
-                oxc_syntax::reference::ReferenceFlags::Read;
-        }
-    }
-    for name in imports_in_dropped_decorators {
-        if let Some(symbol) = scoping.get_root_binding(*name)
+    let keys = type_keys.into_iter().flatten().filter(|(_, key)| key.is_value);
+    for name in keys.map(|(name, _)| name).chain(imports_in_dropped_decorators.iter().copied()) {
+        if let Some(symbol) = scoping.get_root_binding(name)
             && !is_valueless(name.as_str())
         {
             let reference =
