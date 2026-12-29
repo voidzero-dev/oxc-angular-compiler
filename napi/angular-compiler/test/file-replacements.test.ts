@@ -444,24 +444,54 @@ describe('fileReplacements', () => {
     }
   })
 
+  it('keeps the name of a replacement behind a link with `preserveSymlinks`', async () => {
+    const root = tempRoot()
+    mkdirSync(join(root, 'shared'))
+    writeFileSync(
+      join(root, 'shared/environment.ts'),
+      "import { from } from '../from'\nexport const environment = 'PROD_ENVIRONMENT' + from\n",
+    )
+    writeFileSync(join(root, 'from.ts'), "export const from = 'FROM_SHARED'\n")
+    writeFileSync(join(root, 'src/from.ts'), "export const from = 'FROM_LINK'\n")
+    writeFileSync(
+      join(root, 'src/main.ts'),
+      "import { environment } from './environment'\nconsole.log(environment)\n",
+    )
+    symlinkSync(join(root, 'shared'), join(root, 'src/linked'), 'junction')
+    const replacement = { replace: 'src/environment.ts', with: 'src/linked/environment.ts' }
+    const code = await buildApp(root, { fileReplacements: [replacement] }, [], true)
+    expect(code).toContain('FROM_LINK')
+    expect(code).not.toContain('FROM_SHARED')
+  })
+
   // On Windows, Vite can have `c:/app` for `C:/App`, or `Z:/app` for a network drive.
-  it('names the replacement as Vite names the replaced file', async () => {
+  it('names the replacement by the root, or by its real path like the replaced file', async () => {
     const root = normalizePath(tempRoot())
     const real = `${dirname(root)}/real-path`
+    const alias = `${dirname(root)}/${swapCase(basename(root))}`
     const native = vi.spyOn(realpathSync, 'native')
-    native.mockImplementation((path) => normalizePath(String(path)).replace(root, real))
+    native.mockImplementation((path) =>
+      normalizePath(String(path)).replace(root, real).replace(alias, real),
+    )
     onTestFinished(() => native.mockRestore())
+    vi.mocked(pathKey).mockImplementation((path) => foldCase(normalizePath(path)))
+    onTestFinished(() => void vi.mocked(pathKey).mockReset())
     const plugin = fileReplacementsPlugin({
       [join(root, 'src/environment.ts')]: join(root, 'src/replacements/environment.prod.ts'),
     })
+    const configResolved = plugin.configResolved as (config: object) => void
+    configResolved({ command: 'build', root })
     const { handler } = plugin.resolveId as { handler: Function }
     const resolveTo = (id: string) =>
       handler.call({ resolve: async () => ({ id }) }, './environment', undefined, {})
 
     const id = await resolveTo(`${root}/src/environment.ts`)
     expect(id).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
-    // It has the real path of each file later, once it knows that.
+    // As that of a linked library, whose files have their real paths.
     const realId = await resolveTo(`${real}/src/environment.ts`)
     expect(realId).toEqual({ id: `${real}/src/replacements/environment.prod.ts` })
+    // An alias can have been made from the working directory, which is typed in yet another case.
+    const aliasId = await resolveTo(`${alias}/src/environment.ts`)
+    expect(aliasId).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
   })
 })

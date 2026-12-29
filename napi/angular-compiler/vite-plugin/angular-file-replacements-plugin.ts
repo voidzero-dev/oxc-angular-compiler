@@ -67,7 +67,9 @@ export function fileReplacementsPlugin(
       replacement = map.get(other)!
     }
     let name = names.get(id)
-    if (name === undefined) names.set(id, (name = nameLike(id, replacement, preserveSymlinks)))
+    if (name === undefined) {
+      names.set(id, (name = nameFor(replacement, id, viteRoot ?? cwd, preserveSymlinks)))
+    }
     return name
   }
 
@@ -81,6 +83,7 @@ export function fileReplacementsPlugin(
   // no declarations plugin, its `.d.cts` comes from a separate pass without this
   // plugin), a plain Rolldown or Vite build lists a declarations plugin.
   let cwd = resolve('.')
+  let viteRoot: string | undefined
   let ownDeclarations = false
   // Vite's dev server (and Vitest) emits none, and passes only
   // `build.rolldownOptions` to `options`.
@@ -110,6 +113,7 @@ export function fileReplacementsPlugin(
     enforce: 'pre',
     configResolved(config) {
       viteServe = config.command === 'serve'
+      viteRoot = config.root
     },
     tsdownConfigResolved(config) {
       if (config.dts) addDeclarations(resolve(config.cwd ?? '.'))
@@ -191,17 +195,18 @@ async function hasPluginNamed(plugins: unknown, name: string, exact = false): Pr
 }
 
 /**
- * The name that Vite has for `file` if it has `id` for another one. It can keep the root as it was
- * typed: `c:/app` for `C:/App`, or a network drive for its real path. What a replacement with another
- * name for it imports would be a second module of a file that the app imports too.
+ * The name for `file`, the replacement of the one with `id`. Vite can keep its `root` as it was typed:
+ * `c:/app` for `C:/App`, or a network drive for its real path. What a replacement with another name
+ * for it imports would be a second module of a file that the app imports too. So it is named by the
+ * root, even if an alias has a third name for that, unless `id` is a real path, as behind a link.
  */
-function nameLike(id: string, file: string, preserveSymlinks: boolean): string {
+function nameFor(file: string, id: string, root: string, preserveSymlinks: boolean): string {
   try {
-    const directory = dirname(id)
-    // Unlike the native one, this function only follows links, and keeps the rest as it is.
-    const names = RootNames.of(preserveSymlinks ? directory : realpathSync(directory))
     const real = normalizePath(realPath(file))
-    const name = names?.byRoot(real) ?? real
+    // Unlike the native one, this function only follows links, and keeps the rest as it is.
+    const names = RootNames.of(preserveSymlinks ? root : realpathSync(root))
+    const isReal = normalizePath(realPath(id)) === id
+    const name = (!isReal && names?.byRoot(real)) || real
     // Else `file` is behind a link, which Vite keeps.
     return !preserveSymlinks || pathKey(name) === pathKey(file) ? name : file
   } catch {
