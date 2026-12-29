@@ -673,9 +673,11 @@ interface PluginOptions {
   // when it only lists `references` (as ng new's tsconfig.json). This option
   // also turns on Vite's `resolve.tsconfigPaths`, unless the config sets it, so
   // that the imports of the app are resolved through them in dev and in Vitest,
-  // too (before Vite 8.3, through the nearest tsconfig.json). Without this option:
-  // Vite's `tsconfig`, else tsconfig.json in Vite's root when it exists (Vite's
-  // own options are then left as they are)
+  // too (before Vite 8.3, through the nearest tsconfig.json). It does not if an
+  // entry of `paths` ends in `.d.ts`, since Vite would load that file as the
+  // module: leave out the extension, and TypeScript still finds the types.
+  // Without this option: Vite's `tsconfig`, else tsconfig.json in Vite's root
+  // when it exists (Vite's own options are then left as they are)
   // The dev server restarts when a value that the output depends on changes in
   // that tsconfig, a config it extends or one it references: `paths`,
   // `customConditions`, `target`, `strict`, `angularCompilerOptions`, ...

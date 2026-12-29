@@ -107,7 +107,7 @@ extension. So look at the content, not at the status, when you check an asset.
 <!-- prettier-ignore -->
 | tsconfig | Vite |
 | --- | --- |
-| `paths`, `baseUrl` | Nothing, `angular()` with `tsconfig` turns on `resolve.tsconfigPaths` |
+| `paths`, `baseUrl` | Nothing, `angular()` with `tsconfig` turns on `resolve.tsconfigPaths`. Only an entry that ends in `.d.ts` has to lose the extension |
 | `strictTemplates`, `extendedDiagnostics`, `typeCheckHostBindings` | Nothing, `typeCheck` reads them |
 | Other `angularCompilerOptions` | Nothing, `angular()` uses them. Only `compilationMode` has to be an option of `angular()`, for a library |
 

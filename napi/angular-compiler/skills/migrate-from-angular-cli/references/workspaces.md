@@ -276,7 +276,7 @@ Nx itself was not tried, only its layout with Vite. **Tell the user that before 
 <!-- prettier-ignore -->
 | Symptom | Cause and fix |
 | --- | --- |
-| `Failed to resolve import "@acme/kit"`, or Sass: `Can't find stylesheet to import` | `paths` are not read: `angular()` in that config has no `tsconfig` |
+| `Failed to resolve import "@acme/kit"`, or Sass: `Can't find stylesheet to import` | `paths` are not read: `angular()` in that config has no `tsconfig`, or an entry of `paths` ends in `.d.ts`. Write it without the extension |
 | `Failed to resolve import "@acme/kit/charts"`, only in Vitest | `mainFields`, see the function above |
 | `Tsconfig not found` | `tsconfig` has to be an absolute path |
 | tsdown: `TS2307 Cannot find module '@acme/kit'`, or `Could not read what '…' in '@Component.imports'` | `paths` in `tsconfig.lib.json` are missing, see above |

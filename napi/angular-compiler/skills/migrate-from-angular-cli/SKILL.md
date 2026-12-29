@@ -258,7 +258,7 @@ For the options of `angular.json`, tests and workspaces there are more in the re
 <!-- prettier-ignore -->
 | Symptom | Cause and fix |
 | --- | --- |
-| `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | `angular()` in that config has no `tsconfig`, with which it reads `paths` and `baseUrl` |
+| `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | `angular()` in that config has no `tsconfig`, with which it reads `paths` and `baseUrl`. Or an entry of `paths` ends in `.d.ts`, with which it does not read them: write it without the extension, TypeScript still finds the file |
 | `Tsconfig not found` | `tsconfig` is relative to the working directory: `join(import.meta.dirname, 'tsconfig.app.json')` |
 | `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
 | `[lightningcss minify] Invalid …` fails the build | The CSS has a rule that is not valid, which the CLI let through. Show the user the place. `css: { lightningcss: { errorRecovery: true } }` makes it a warning |

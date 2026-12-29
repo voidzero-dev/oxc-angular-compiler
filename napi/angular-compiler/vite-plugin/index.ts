@@ -138,7 +138,9 @@ export interface PluginOptions {
    * in Vite's root when there is one. Only this option changes Vite's own
    * `tsconfig`; the fallbacks leave it as it is. It also turns on Vite's
    * `resolve.tsconfigPaths`, unless the config sets that: without it, the dev
-   * server and Vitest do not find what the app imports through the `paths`.
+   * server and Vitest do not find what the app imports through the `paths`. Not
+   * if an entry of `paths` names a declaration file (`./types/lib.d.ts`): Vite
+   * would load that as the module.
    *
    * Its `angularCompilerOptions`, with those of the configs it `extends`, are
    * used as by `ngc` and `ng build`. The options below that have the same name
@@ -3318,6 +3320,20 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
+   * Whether to turn on Vite's `resolve.tsconfigPaths` for `options.tsconfig`: the dev server and
+   * Vitest read no `paths` without it. A build does, through Rolldown's `tsconfig`, but only for what
+   * Vite has not found, while `ng build` prefers them to an installed package.
+   */
+  function resolvesPaths(command: 'build' | 'serve', viteVersion = ''): boolean {
+    // Vite 8.2 and older read the nearest `tsconfig.json`, which can have other `paths`.
+    const [major, minor] = viteVersion.split('.').map(Number)
+    const isOld = major < 8 || (major === 8 && minor < 3)
+    if (command === 'build' && isOld) return false
+    // Vite would load a declaration file as the module. esbuild, and so the CLI, passes over it.
+    return !readTsconfigState(resolve(options.tsconfig!)).hasPathToTypes
+  }
+
+  /**
    * Main Angular plugin for file transformation.
    */
   function angularPlugin(): Plugin & VitestPluginHooks {
@@ -3370,11 +3386,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // Absolute: Vite resolves a relative path from its `root`, while
             // Rolldown and the compiler read it from the working directory.
             ...(config.tsconfig === undefined && { tsconfig: resolve(options.tsconfig) }),
-            // For its `paths` and `baseUrl`, which a build reads through Rolldown's
-            // own option below. Without this one, the dev server and Vitest do not.
-            ...(config.resolve?.tsconfigPaths === undefined && {
-              resolve: { tsconfigPaths: true },
-            }),
+            ...(config.resolve?.tsconfigPaths === undefined &&
+              resolvesPaths(command, this.meta?.viteVersion) && {
+                resolve: { tsconfigPaths: true },
+              }),
             build: {
               rolldownOptions: {
                 tsconfig: options.tsconfig,

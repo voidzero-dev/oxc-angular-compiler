@@ -16,7 +16,15 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
-import { createServer, normalizePath, resolveConfig, type InlineConfig, type Plugin } from 'vite'
+import {
+  build,
+  createServer,
+  normalizePath,
+  resolveConfig,
+  type InlineConfig,
+  type Plugin,
+  type Rolldown,
+} from 'vite'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -198,27 +206,46 @@ describe('the tsconfig the compiler reads', () => {
 })
 
 describe("Vite's `resolve.tsconfigPaths`", () => {
-  /** Where the client and the server of a dev server find `@lib/util` from `src/app.ts`. */
-  async function resolved(root: string, options: PluginOptions, resolve?: InlineConfig['resolve']) {
+  const config = (root: string, options: PluginOptions, resolve?: InlineConfig['resolve']) => ({
+    root,
+    configFile: false as const,
+    logLevel: 'silent' as const,
+    plugins: [angular({ workspaceRoot: root, zoneless: true, ...options })],
+    resolve,
+  })
+
+  /** Where the client and the server of a dev server find `id` from `src/app.ts`. */
+  async function resolved(
+    root: string,
+    id: string,
+    options: PluginOptions,
+    resolve?: InlineConfig['resolve'],
+  ) {
     const server = await createServer({
-      root,
-      configFile: false,
-      logLevel: 'silent',
-      plugins: [angular({ workspaceRoot: root, zoneless: true, ...options })],
+      ...config(root, options, resolve),
       optimizeDeps: { noDiscovery: true, include: [] },
       server: { middlewareMode: true, ws: false, watch: null },
-      resolve,
     })
     try {
       const { client, ssr } = server.environments
       const files = [client, ssr].map(async ({ pluginContainer }) => {
-        const found = await pluginContainer.resolveId('@lib/util', join(root, 'src/app.ts'))
-        return found ? relative(root, found.id).replaceAll('\\', '/') : undefined
+        const found = await pluginContainer.resolveId(id, join(root, 'src/app.ts'))
+        const file = found?.id.replace(/\?.*$/, '')
+        return file ? relative(root, file).replaceAll('\\', '/') : undefined
       })
       return await Promise.all(files)
     } finally {
       await server.close()
     }
+  }
+
+  /** What a build makes of `src/app.ts`. */
+  async function built(root: string, options: PluginOptions): Promise<string> {
+    const { output } = (await build({
+      ...config(root, options),
+      build: { write: false, rolldownOptions: { input: join(root, 'src/app.ts') } },
+    })) as Rolldown.RolldownOutput
+    return output[0].code
   }
 
   it('is on with the plugin option, unless the config says something else', async () => {
@@ -232,11 +259,70 @@ describe("Vite's `resolve.tsconfigPaths`", () => {
       'src/lib/util.ts': 'export const x = 1',
     })
     const options = { tsconfig: join(root, 'tsconfig.app.json') }
-    const file = 'src/lib/util.ts'
-    expect(await resolved(root, options)).toEqual([file, file])
-    expect(await resolved(root, options, { tsconfigPaths: false })).toEqual([undefined, undefined])
-    expect(await resolved(root, {})).toEqual([undefined, undefined])
-    expect(await resolved(root, {}, { tsconfigPaths: true })).toEqual([file, file])
+    const id = '@lib/util'
+    const found = ['src/lib/util.ts', 'src/lib/util.ts']
+    const nothing = [undefined, undefined]
+    expect(await resolved(root, id, options)).toEqual(found)
+    expect(await resolved(root, id, options, { tsconfigPaths: false })).toEqual(nothing)
+    expect(await resolved(root, id, {})).toEqual(nothing)
+    expect(await resolved(root, id, {}, { tsconfigPaths: true })).toEqual(found)
+  })
+
+  /** An app that imports the installed package `kit`, with `paths` for it. */
+  const withKit = (path: string) =>
+    tempRoot({
+      'tsconfig.json': { compilerOptions: { paths: { kit: [path] } } },
+      'tsconfig.app.json': { extends: './tsconfig.json', include: ['src'] },
+      'src/app.ts': "import { kit } from 'kit'\nconsole.log(kit)",
+      'kit/index.ts': "export const kit: string = 'from the sources'",
+      'types/kit.d.ts': 'export declare const kit: string',
+      'node_modules/kit/package.json': { name: 'kit', type: 'module', main: 'index.js' },
+      'node_modules/kit/index.js': "export const kit = 'installed'",
+    })
+
+  // As in `ng build`.
+  it('puts `paths` before an installed package, in dev and in builds', async () => {
+    const root = withKit('./kit/index.ts')
+    const options = { tsconfig: join(root, 'tsconfig.app.json') }
+    expect(await resolved(root, 'kit', options)).toEqual(['kit/index.ts', 'kit/index.ts'])
+    expect(await built(root, options)).toContain('from the sources')
+  })
+
+  // `ng build` passes over it: it only has types for the package.
+  it('is off if an entry of `paths` names a declaration file', async () => {
+    const root = withKit('./types/kit.d.ts')
+    const options = { tsconfig: join(root, 'tsconfig.app.json') }
+    const file = 'node_modules/kit/index.js'
+    expect(await resolved(root, 'kit', options)).toEqual([file, file])
+    expect(await built(root, options)).toContain('installed')
+  })
+
+  it('finds an installed package if `paths` names its types without the extension', async () => {
+    const root = withKit('./types/kit')
+    const file = 'node_modules/kit/index.js'
+    const options = { tsconfig: join(root, 'tsconfig.app.json') }
+    expect(await resolved(root, 'kit', options)).toEqual([file, file])
+    expect(await built(root, options)).toContain('installed')
+  })
+
+  // They read the nearest `tsconfig.json`, and not the one of the option.
+  it('is off in builds of Vite 8.2 and older', async () => {
+    const root = tempRoot({ 'tsconfig.app.json': {} })
+    const [plugin] = angular({ tsconfig: join(root, 'tsconfig.app.json') }).filter(
+      ({ name }) => name === '@oxc-angular/vite',
+    )
+    const isOn = async (viteVersion: string, command: 'build' | 'serve') => {
+      const { resolve } = await (plugin!.config as Function).call(
+        { meta: { viteVersion } },
+        {},
+        { command, mode: 'production' },
+      )
+      return resolve?.tsconfigPaths === true
+    }
+    expect(await isOn('8.2.6', 'build')).toBe(false)
+    expect(await isOn('8.2.6', 'serve')).toBe(true)
+    expect(await isOn('8.3.0', 'build')).toBe(true)
+    expect(await isOn('9.0.0', 'build')).toBe(true)
   })
 })
 
