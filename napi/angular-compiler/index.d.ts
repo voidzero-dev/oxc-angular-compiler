@@ -1124,7 +1124,7 @@ export interface LinkResult {
  *
  * # Returns
  *
- * The minified CSS, or `css` as it is when it cannot be parsed.
+ * The minified CSS. A rule that cannot be parsed stays as it is.
  *
  * # Errors
  *
