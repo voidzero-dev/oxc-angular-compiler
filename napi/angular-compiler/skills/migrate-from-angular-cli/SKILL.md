@@ -114,7 +114,8 @@ The paths start with `/`:
 
 For the stylesheet of a package, write the path of the file in `/node_modules/`. An entry such as
 `the-package/editor.css` can be a name in the `exports` of its `package.json`: take the file from there. If a build
-says that a file `doesn't exist at build time`, the path is wrong and the styles are missing.
+says that one of these files `doesn't exist at build time`, the path is wrong and the styles are missing. For a link
+that was there before, to a file of `assets`, the message is harmless: check that the file is in the output.
 
 ## 6. `src/main.ts`
 
@@ -249,7 +250,8 @@ Show the result first. Then ask about each of these, and run step 10 again:
 
 ## Symptoms
 
-For the options of `angular.json`, tests and workspaces there are more in the references.
+There are more in the references: for stylesheets and the options of `angular.json` in
+[angular-json.md](references/angular-json.md#symptoms), and for tests and workspaces.
 
 <!-- prettier-ignore -->
 | Symptom | Cause and fix |
@@ -257,7 +259,8 @@ For the options of `angular.json`, tests and workspaces there are more in the re
 | `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | `angular()` in that config has no `tsconfig`, with which it reads `paths` and `baseUrl`. Or an entry of `paths` ends in `.d.ts`, with which it does not read them: write it without the extension, TypeScript still finds the file |
 | `Tsconfig not found` | `tsconfig` is relative to the working directory: `join(import.meta.dirname, 'tsconfig.app.json')` |
 | `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
-| `[lightningcss minify] Invalid …` fails the build | The CSS has a rule that is not valid, which the CLI let through. Show the user the place. `css: { lightningcss: { errorRecovery: true } }` makes it a warning |
+| `[lightningcss minify] …` fails the build | The CSS has a mistake that the CLI lets through. Show the user the place, and correct it if they agree: `Unexpected token BadUrl` wants quotes, `url("#{$icon}")`, which the CLI adds in imported files. `css: { lightningcss: { errorRecovery: true } }` makes it a warning, but the rule can lose more than the mistake, also what is right and stands before it. Compare it in the output |
+| `TS2571`, `TS2345`, `TS2322` or `TS2339` with `unknown` or `{}`, but `npx ngc -p tsconfig.app.json --noEmit` has no error | TypeScript 7 infers `unknown` for a generic class in `inject()`, `viewChild()`, `contentChildren()` and the like. Name the type: `inject<Config<any>>(Config)` |
 | An edit in a lazy component does nothing in dev, without an error | The app calls `enableProdMode()` in dev, too. `ng serve` does the same then |
 | The scripts are a quarter bigger or more | All that an NgModule imports or exports stays, used or not, and so does `CommonModule` in a component. If the user agrees to that edit, name the classes that are used, `NgIf` and `MatList` and not `CommonModule` and `MatListModule`. Since Angular 21, `ng generate @angular/core:common-to-standalone` does it for components |
 

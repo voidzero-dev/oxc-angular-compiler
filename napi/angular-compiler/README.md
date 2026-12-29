@@ -96,7 +96,8 @@ section too.
    - Other codes up to `NG6…`: Fix them, since a build can fail with them now. [The table](#errors-and-warnings) has
      the most likely ones.
    - `TS…` and `NG8…`: Type errors, which fail a build only with [`typeCheck`](#type-errors-in-the-vite-plugin). If you
-     can't fix them all now, go on: a `TS…` can hide other codes, but the next step finds those too.
+     can't fix them all now, go on: a `TS…` can hide other codes, but the next step finds those too. A `TS…` with
+     `unknown` in code that `ngc` accepts can be [a difference of TypeScript 7](#differences-from-ngc).
 
 4. Build the project and run the tests. This also finds what `oxc-ngc` does not look at: errors in Sass and Less,
    and libraries that need a newer Angular.
@@ -286,6 +287,10 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
 Scripts and styles are now in `assets/` and have other names. If the server has cache rules for
 `main-*.js`, change them.
 
+If a build stops with `[lightningcss minify]`, the CSS has a mistake that the CLI lets through. Correct it if
+you can: `css: { lightningcss: { errorRecovery: true } }` makes it a warning, but the rule can lose more than the
+mistake then.
+
 An app with NgModules can get a third bigger, since all that an NgModule imports stays in it.
 
 ### The options of `angular.json`
@@ -300,7 +305,7 @@ An app with NgModules can get a third bigger, since all that an NgModule imports
 | `configurations`, `ng build -c staging` | `vite build --mode staging`                                                                                                                                         |
 | `define`                                | `define`. If the app compiles templates at run time, it needs `ngJitMode: 'true'` there                                                                             |
 | `inlineStyleLanguage`                   | `angular({ inlineStylesExtension: 'scss' })`                                                                                                                        |
-| `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`                                                                                                                            |
+| `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`. A relative `url()` from there needs [an alias](skills/migrate-from-angular-cli/references/angular-json.md#build)          |
 | `baseHref`                              | `<base href="%BASE_URL%" />` and `vite build --base=/shop/`                                                                                                         |
 | `proxyConfig`                           | `server.proxy`. Vite knows no globs, and `pathRewrite` is `rewrite`                                                                                                 |
 | `server`, `ssr`, `outputMode`           | A server environment and `angular({ outputMode })`, see [the config](skills/migrate-from-angular-cli/references/ssr.md#config)                                      |
@@ -427,13 +432,20 @@ them, as they read the whole program ([Type Checking](#type-checking)):
 - NG2005 (a class in `providers` has parameters, but no decorator of Angular) when the class
   has one whose metadata has an error, like `@Directive({ selector: unknown })`. The file of
   the class has that error;
-- NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
-  none that can be imported, or has `jit: true`). The first one tells which NgModule
-  declares the class, and any file of the program can be that one. The second one needs the
-  file of each class that a component imports, which would make a build a good deal slower;
+- NG2011 (a class in the `imports` of a component or an NgModule is not standalone) and
+  NG2012 (it is none that a component can import, or has `jit: true`). The first one tells
+  which NgModule declares the class, and any file of the program can be that one. The second
+  one needs the file of each class that a component imports, which would make a build a good
+  deal slower;
+- NG3003 (an import would close a cycle) for a component of a library whose NgModule is in
+  [another file](#library-builds-dts);
+- NG3004 (the template uses a class that its package does not export), unless
+  `compilationMode` is `partial`. There it is a warning if the types of the package also have
+  a line such as `export import Size = shapes.Size`;
 - NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
 - NG6004 (an NgModule exports a component, directive or pipe that it neither declares nor
   imports);
+- NG6007 (more than one NgModule declares the class);
 - the `RangeError` above for a list in `schemas` or `animations`, and for one inside of
   the list that a component `imports` (`imports: [LIST]`, but not `imports: LIST`).
 
@@ -1237,8 +1249,7 @@ output dir. `outFile` builds are not supported.
 
 Members are the same text the Vite build writes (the same compiler, in
 partial mode). Templates are read as they are, without the plugin's
-`templateTransform`. Like the Vite build, a component's `ngContentSelectors`
-is `never`, where ngc lists the selectors.
+`templateTransform`.
 
 ## Type Checking
 
@@ -1384,12 +1395,13 @@ Some code is an error in TypeScript 7 and not before, or the other way around, a
 [list of its changes](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md)
 says. Besides that:
 
-- **Generic classes in `inject`.** TypeScript 7 can infer `unknown` for the type arguments
-  of `inject(Config)` where TypeScript 5 and 6 infer `any`, for example if `Config<T>` has
-  a property `changed: (value: T) => void`. Then `inject(Config).value.x` is an error that
-  `ngc` does not have, and as in `ngc`, an error of TypeScript in the code of a project
-  keeps its templates from being checked. A type argument helps:
-  `inject<Config<any>>(Config)`.
+- **Generic classes in `inject`, `viewChild`, `contentChildren` and the like.** TypeScript 7
+  can infer `unknown` for the type arguments of `inject(Config)` where TypeScript 5 and 6
+  infer `any`, for example if `Config<T>` has a property `changed: (value: T) => void`.
+  Then `inject(Config).value.x` is an error that `ngc` does not have, and as in `ngc`, an
+  error of TypeScript in the code of a project keeps its templates from being checked. A
+  type argument helps: `inject<Config<any>>(Config)`,
+  `contentChildren<Toggle<any>>(Toggle)`.
 - **Texts.** Some messages of TypeScript have other words, and the members of a union or
   the properties of an object are listed in another order.
 - **Repeated and false reports.** With Angular 19.0 to 20.0, `ngc` repeats an error in the
