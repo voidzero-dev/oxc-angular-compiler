@@ -25,6 +25,8 @@ function entryName(root: string, id: string): string {
   return normalizePath(relative(root, resolve(root, id.split('?', 1)[0])))
 }
 
+const SCRIPT_REGEX = /\.[cm]?[jt]sx?(?:\?|$)/
+
 interface Node {
   type: string
   start: number
@@ -83,7 +85,8 @@ export function lazyRoutesPlugin(): Plugin {
     applyToEnvironment: ({ config }) => config.consumer === 'server',
     transform: {
       filter: {
-        id: { exclude: [/node_modules/, /^\0/] },
+        // Not the text of a Markdown file, for example, which its plugin may turn into a script later.
+        id: { include: SCRIPT_REGEX, exclude: [/node_modules/, /^\0/] },
         code: /\bload(?:Component|Children)\b/,
       },
       async handler(code, id) {
@@ -91,8 +94,15 @@ export function lazyRoutesPlugin(): Plugin {
         const root = this.environment?.config.root
         // A server environment can bundle the output of another one (Nitro).
         if (root === undefined || code.includes('ɵentryName')) return
+        let program: unknown
+        try {
+          program = this.parse(code)
+        } catch {
+          // A later plugin may make it a script. If not, the bundler says what is wrong with it.
+          return
+        }
         const added: [at: number, text: string][] = []
-        for (const { at, source } of lazyRoutes(this.parse(code))) {
+        for (const { at, source } of lazyRoutes(program)) {
           const module = await this.resolve(source, id)
           if (!module || module.external) continue
           added.push([at, `ɵentryName: ${JSON.stringify(entryName(root, module.id))}, `])

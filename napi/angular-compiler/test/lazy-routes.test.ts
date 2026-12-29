@@ -61,7 +61,10 @@ async function build(root: string, config: InlineConfig = {}) {
     logLevel: 'silent',
     builder: {},
     ...config,
-    plugins: [angular({ workspaceRoot: root, zoneless: true, inlineCriticalCss: false })],
+    plugins: [
+      angular({ workspaceRoot: root, zoneless: true, inlineCriticalCss: false }),
+      config.plugins,
+    ],
     environments: {
       client: { build: { outDir: 'dist/browser' } },
       ssr: {
@@ -143,6 +146,36 @@ describe('lazy routes', () => {
         originalSource: expect.stringMatching(/src\/routes\.ts$/),
       })
     }
+  })
+
+  it('are looked for only in scripts that can be read', async () => {
+    const markdown = "# Lazy routes\n\n`loadComponent: () => import('./a')`\n"
+    const text = "const routes = [{ loadComponent: () => import('./a') }]"
+    const root = project({
+      ...FILES,
+      'src/routes.md': markdown,
+      'src/routes.sample': text,
+      'src/macro.js': "export const macro = @@NAME@@ && { loadComponent: () => import('./a') }",
+      'src/routes.ts': `import markdown from './routes.md'\nimport text from './routes.sample'
+        import { macro } from './macro.js'
+        export const routes = [markdown, text, typeof macro].map((path) => ({ path }))`,
+    })
+    await build(root, {
+      build: { rolldownOptions: { moduleTypes: { '.sample': 'text' } } },
+      // They stand after `angular()`, so it sees the files as they are on the disk.
+      plugins: [
+        {
+          name: 'markdown',
+          transform: (code, id) =>
+            id.endsWith('.md') ? `export default ${JSON.stringify(code)}` : undefined,
+        },
+        { name: 'macro', transform: (code) => code.replace('@@NAME@@', 'true') },
+      ],
+    })
+    const { lists } = JSON.parse(readFileSync(join(root, 'dist/browser/index.html'), 'utf-8')) as {
+      lists: Lists
+    }
+    expect(lists.map(([path]) => path)).toEqual([markdown, text, 'object'])
   })
 
   it('are left as they are in the client', async () => {
