@@ -96,7 +96,7 @@ build: {
 | `ng serve -c production` | `vite build && vite preview`. `vite --mode production` only takes the files of that mode |
 | `hmr: false` | Not `server.hmr: false`, which also stops the reloads. A plugin: `{ name: 'reload-only', apply: 'serve', handleHotUpdate({ server }) { server.ws.send({ type: 'full-reload' }); return [] } }` |
 | `liveReload: false` | `server: { hmr: false }` |
-| `prebundle.exclude` | `optimizeDeps: { exclude: ['pkg'] }`, never for a package with Angular classes: the page breaks |
+| `prebundle.exclude` | `optimizeDeps: { exclude: ['pkg'] }` |
 | `poll`, `watch: false` | `server: { watch: { usePolling: true, interval: 300 } }`, `server: { watch: null }` (not compared) |
 
 In dev, Vite answers a URL that does not exist with `index.html` and 200. `ng serve` gives a 404 if the name has an
@@ -361,7 +361,6 @@ fails, the output folder has only the public files.
 | Symptom | Cause and fix |
 | --- | --- |
 | `vite build --mode development` is minified, without `window.ng` | The mode does not change `NODE_ENV`: [configurations](#configurations) |
-| `needs to be compiled using the JIT compiler` in dev | A package with Angular classes is in `optimizeDeps.exclude`: take it out |
 | `Cannot use import statement outside a module` in dev | A web worker without `{ type: 'module' }`, see [build](#build) |
 | `JIT compiler unavailable`, in a web worker of a build | [Web workers](#web-workers) need plugins of their own |
 | The proxy answers with `index.html`, or the backend gets the old path | Globs and `pathRewrite` do nothing in Vite, without a word: [proxy](#proxy) |

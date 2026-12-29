@@ -796,43 +796,18 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
   const PLATFORM_SERVER = '/app/node_modules/@angular/platform-server/fesm2022/platform-server.mjs'
   const PRIMENG = '/app/node_modules/primeng/fesm2022/primeng-table.mjs?v=abc'
 
-  const transform = (environment: unknown, id: string, exclude?: string[]) => {
-    const plugin = angularLinkerPlugin() as any
-    // The top-level (client) list, which the transform hook does not use.
-    if (exclude) plugin.configResolved?.({ optimizeDeps: { exclude } })
-    return plugin.transform.handler.call({ environment }, PIPE_CHUNK, id)
-  }
-  const env = (name: string, mode: string, exclude: string[]) => ({
-    name,
-    mode,
-    config: { optimizeDeps: { exclude } },
-  })
-
-  it('links excluded packages in builds', async () => {
-    const ssr = await transform(
-      env('ssr', 'build', ['@angular/platform-server']),
-      PLATFORM_SERVER,
-      ['@angular/platform-server'],
-    )
-    expect(ssr?.code).not.toContain('ngDeclare')
-    const client = await transform(env('client', 'build', ['primeng']), PRIMENG, ['primeng'])
-    expect(client?.code).not.toContain('ngDeclare')
-  })
-
-  it('skips excluded packages in dev (#210)', async () => {
-    expect(await transform(env('client', 'dev', ['primeng']), PRIMENG)).toBeUndefined()
-  })
-
-  it("uses the environment's own list in dev, not the top-level (client) one", async () => {
-    const result = await transform(env('ssr', 'dev', []), PLATFORM_SERVER, [
-      '@angular/platform-server',
-    ])
-    expect(result?.code).not.toContain('ngDeclare')
-  })
-
-  it('links when there is no environment (plain Rolldown)', async () => {
-    const result = await transform(undefined, PLATFORM_SERVER, ['@angular/platform-server'])
-    expect(result?.code).not.toContain('ngDeclare')
+  // Like the Angular CLI, which links the packages of `prebundle.exclude`, too.
+  it.each(['build', 'dev'])('links excluded packages (%s)', async (mode) => {
+    for (const [name, id] of [
+      ['@angular/platform-server', PLATFORM_SERVER],
+      ['primeng', PRIMENG],
+    ]) {
+      const environment = { name: 'client', mode, config: { optimizeDeps: { exclude: [name] } } }
+      const plugin = angularLinkerPlugin() as any
+      const result = await plugin.transform.handler.call({ environment }, PIPE_CHUNK, id)
+      expect(result?.code).toContain('AsyncPipe_Factory')
+      expect(result?.code).not.toContain('ngDeclare')
+    }
   })
 
   describe('in Vite', () => {
@@ -889,7 +864,7 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
       expect(code).not.toContain('ngDeclare')
     })
 
-    it('links platform-server in dev SSR and keeps excluded packages unlinked in the client', async () => {
+    it('links platform-server in dev SSR and excluded packages in the client', async () => {
       const root = tempRoot()
       const server = await createServer({
         root,
@@ -908,7 +883,8 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
         const client = await server.environments.client.transformRequest(
           join(root, 'node_modules/fakelib/fesm2022/index.mjs'),
         )
-        expect(client?.code).toContain('ngDeclare')
+        expect(client?.code).toContain('AsyncPipe_Factory')
+        expect(client?.code).not.toContain('ngDeclare')
       } finally {
         await server.close()
       }
@@ -937,21 +913,12 @@ describe('linker: linkerExclude', () => {
   // No package.json: matched by its path.
   const VENDOR = file('node_modules/@ws/vendor/fesm2022/ws-vendor.mjs', PIPE_CHUNK)
 
-  const env = (mode: string, optimizeDepsExclude: string[] = []) => ({
-    name: 'client',
-    mode,
-    config: { optimizeDeps: { exclude: optimizeDepsExclude } },
-  })
+  const env = (mode: string) => ({ name: 'client', mode, config: { optimizeDeps: {} } })
   // Whether the transform hook linked the file (it returns nothing when it skips
   // it), in `mode`, or without an environment (plain Rolldown).
-  const linked = async (
-    mode: string | undefined,
-    id: string,
-    exclude: string[],
-    optimizeDepsExclude?: string[],
-  ) => {
+  const linked = async (mode: string | undefined, id: string, exclude: string[]) => {
     const result = await (angularLinkerPlugin({ exclude }) as any).transform.handler.call(
-      { environment: mode === undefined ? undefined : env(mode, optimizeDepsExclude) },
+      { environment: mode === undefined ? undefined : env(mode) },
       PIPE_CHUNK,
       id,
     )
@@ -1054,12 +1021,6 @@ describe('linker: linkerExclude', () => {
   it('links ids that are not file paths', async () => {
     expect(await linked('dev', '\0virtual:ws-ui.mjs', ['@ws/ui'])).toBe(true)
     expect(await linked('dev', 'libs/ui/dist/fesm2022/ws-ui.mjs', ['@ws/ui'])).toBe(true)
-  })
-
-  it('leaves optimizeDeps.exclude matching by path only', async () => {
-    // Excluding a workspace library from prebundling does not leave it unlinked.
-    expect(await linked('dev', UI, [], ['@ws/ui'])).toBe(true)
-    expect(await linked('dev', VENDOR, [], ['@ws/vendor'])).toBe(false)
   })
 
   it('reads a package.json written since the last lookup once a watched file changes', async () => {
@@ -1284,10 +1245,7 @@ describe('linker: linkerExclude', () => {
 
     it('serves a prebundled dependency of a package in optimizeDeps.exclude linked', async () => {
       // Vite's advice for an excluded package's CommonJS dependency: `parent >
-      // child` in `include`. The child's path has `/node_modules/parent/` in it,
-      // so the optimizeDeps.exclude matcher takes it for `parent`, but it was
-      // linked when served before the transform hook left prebundled files to
-      // the optimizer.
+      // child` in `include`.
       const dir = packagesRoot({
         parent: "export { AsyncPipe } from 'child';\n",
         'parent/node_modules/child': PIPE_CHUNK,

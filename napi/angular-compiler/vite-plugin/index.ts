@@ -175,9 +175,8 @@ export interface PluginOptions {
    * app module the plugin transforms (TypeScript outside `node_modules`,
    * decorated or not) starts with an import of a module that imports the
    * compiler, resolved from Vite's `root`. Libraries that are not linked
-   * (`linkerExclude`, `optimizeDeps.exclude` in dev) then find it when their
-   * `ɵɵngDeclare*` calls run. Not in `compilationMode: 'partial'`, whose
-   * output must not depend on the compiler.
+   * (`linkerExclude`) then find it when their `ɵɵngDeclare*` calls run. Not in
+   * `compilationMode: 'partial'`, whose output must not depend on the compiler.
    */
   jit?: boolean
 
@@ -485,24 +484,17 @@ export interface PluginOptions {
    * Files of these packages keep their partial declarations, so the app needs
    * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
    * `platformBrowserDynamic()`, which loads it, is not replaced by
-   * `platformBrowser()` then, nor in dev with an entry in
-   * `optimizeDeps.exclude`. A package that is compiled in full mode doesn't need
-   * the JIT compiler, but its NgModules then export nothing to the components of
-   * the app, as only the linker keeps that.
+   * `platformBrowser()` then. A package that is compiled in full mode doesn't
+   * need the JIT compiler, but its NgModules then export nothing to the
+   * components of the app, as only the linker keeps that.
    *
-   * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
-   * linker also skips packages listed there, matched by their node_modules or
-   * Yarn cache path only, and builds still link them. A workspace library
-   * listed in `optimizeDeps.exclude` (to keep it out of prebundling) is
-   * still linked.
+   * A package in Vite's `optimizeDeps.exclude` is still linked.
    *
    * Default: none.
    */
   linkerExclude?: string[]
 }
 
-// What the plugin adds to `optimizeDeps.exclude`.
-const OPTIMIZER_EXCLUDE = ['@angular/platform-server']
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
 const ANGULAR_TS_REGEX = /\.[cm]?tsx?$/
 const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
@@ -3344,7 +3336,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   // What the output of a file that `reasonsToCompile` finds nothing in depends on, besides its text.
   let outputKey: string | undefined
-  function outputKeyForVitest(environment: DevEnvironment): string {
+  function outputKeyForVitest(): string {
     if (outputKey === undefined) {
       const { resolution, transform } = appTsconfigState()
       outputKey = JSON.stringify([
@@ -3356,8 +3348,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         transform,
       ])
     }
-    // The libraries that stay partial, and with one of them each `platformBrowserDynamic()`.
-    return outputKey + JSON.stringify(environment.config.optimizeDeps.exclude)
+    return outputKey
   }
 
   /**
@@ -3403,8 +3394,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               'rxjs',
               ...(loadsJitCompiler && !excludesCompiler ? ['@angular/compiler'] : []),
             ],
-            // A copy: the hooks of other plugins may add to it.
-            exclude: [...OPTIMIZER_EXCLUDE],
+            exclude: ['@angular/platform-server'],
           },
           ...(options.tsconfig && {
             // Vite's own option (Vite 8.3+) is what its TypeScript transform
@@ -4362,13 +4352,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       configureVitest({ vitest, ...context }: VitestPluginContextLike) {
         const defineCacheKeyGenerator =
           context.defineCacheKeyGenerator ?? context.experimental_defineCacheKeyGenerator
-        defineCacheKeyGenerator?.(({ environment, id, sourceCode }) => {
+        defineCacheKeyGenerator?.(({ id, sourceCode }) => {
           const isCompiled =
             ANGULAR_TS_REGEX.test(id) &&
             !NODE_MODULES_REGEX.test(id) &&
             !isDtsFile(id) &&
             reasonsToCompile(sourceCode).isCompiled
-          return !isCompiled && !JIT_STYLE_REGEX.test(id) && outputKeyForVitest(environment)
+          return !isCompiled && !JIT_STYLE_REGEX.test(id) && outputKeyForVitest()
         })
 
         const watcher = vitest.vite?.watcher
@@ -4793,7 +4783,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       pluginOptions.compilationMode !== 'partial' &&
       // These libraries need the compiler that `platformBrowserDynamic` brings.
       !options.linkerExclude?.length &&
-      bootstrapPlugin(scripts, OPTIMIZER_EXCLUDE),
+      bootstrapPlugin(scripts),
     fileEventsPlugin(),
     globPlugin(),
     dtsPlugin(),

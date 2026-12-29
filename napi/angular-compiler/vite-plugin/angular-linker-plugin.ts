@@ -34,14 +34,12 @@ import { readsSourcemap } from './utils/sourcemap.js'
  * 2. During Vite's transform pipeline for library JavaScript that is not
  *    prebundled, including workspace libraries resolved outside node_modules
  *
- * In dev, the linker skips packages in that environment's `optimizeDeps.exclude`,
- * matched by their node_modules or Yarn cache path only, so a workspace library
- * resolved to its real path is still linked. Builds link every package.
- *
  * The `exclude` option skips packages in dev and in builds, matched by the
  * innermost package of their node_modules (or Yarn cache) path, or else by the
  * name of their nearest `package.json`. Their files keep their partial
- * declarations, so the app needs the JIT compiler for them.
+ * declarations, so the app needs the JIT compiler for them. All others are
+ * linked, as in the Angular CLI: `optimizeDeps.exclude` only says what is not
+ * prebundled.
  *
  * In dev, the transform hook leaves the dependency optimizer's output alone in
  * an environment whose optimizer runs phase 1 (the client's: the plugin sets
@@ -156,49 +154,6 @@ function excludedPackages(exclude: readonly string[]): string[] {
   // Allows the wildcard to specify any subpackage like primeng/*
   // Not often used but valid.
   return exclude.map((ex) => (ex.endsWith('/*') ? ex.slice(0, -2) : ex))
-}
-
-/**
- * Returns an exclude filter for `optimizeDeps.exclude` that returns `true` if
- * the file should be completely skipped by the linker because its package is
- * listed. An entry `pkg` or `pkg/*` matches `pkg` and its subpaths.
- *
- * Supports:
- * - Classic node_modules paths (npm / pnpm / Yarn with nodeLinker: node-modules)
- * - Yarn PnP cache paths (default Yarn Berry behaviour with .zip files)
- */
-function createExcludeFilter(exclude: readonly string[]): (id: string) => boolean {
-  if (exclude.length === 0) return () => false
-
-  const packages = excludedPackages(exclude)
-
-  const matchesPath = (normalizedId: string) =>
-    packages.some((pkg) => {
-      // 1. Classic node_modules (npm, pnpm, Yarn node-modules mode)
-      if (
-        normalizedId.includes(`/node_modules/${pkg}/`) ||
-        normalizedId.endsWith(`/node_modules/${pkg}`)
-      ) {
-        return true
-      }
-
-      // 2. Yarn PnP cache paths (most common patterns)
-      // Examples:
-      //   /.yarn/cache/primeng-npm-17.0.0-abcdef1234.zip/node_modules/primeng/...
-      //   /.yarn/cache/@primeuix+themes-npm-1.x.x-xyz789.zip/...
-      if (
-        normalizedId.includes(`/.yarn/cache/${pkg}-`) ||
-        normalizedId.includes(`/.yarn/cache/${pkg.replace('@', '').replace('/', '+')}-`) ||
-        (normalizedId.includes('/.yarn/cache/') && normalizedId.includes(`/${pkg}/`))
-      ) {
-        return true
-      }
-
-      return false
-    })
-
-  // Normalize path separators to forward slashes for easier matching
-  return (id) => matchesPath(id.replace(/\\/g, '/'))
 }
 
 const NODE_MODULES_SEGMENT = '/node_modules/'
@@ -526,11 +481,7 @@ export function angularLinkerPlugin({
 
                     // Skip packages in the `exclude` option. Checked last: a
                     // name match reads package.json files, which only files to
-                    // link need. Not `optimizeDeps.exclude`: a file it matches
-                    // that is prebundled anyway (`parent > child` in
-                    // `optimizeDeps.include`, a Yarn cache name prefix) was
-                    // linked when served, and the transform hook leaves
-                    // prebundled files to this hook.
+                    // link need.
                     if (isLinkerExcluded(id)) {
                       return
                     }
@@ -589,12 +540,6 @@ export function angularLinkerPlugin({
           return
         }
 
-        // Only the dev server honours `optimizeDeps.exclude` (#210), by node_modules
-        // or Yarn cache path, with each environment's own list: the top-level one
-        // is the client's. Builds link every package, like the Angular CLI
-        // (@angular/build src/tools/javascript-transformer/javascript-transformer.ts
-        // `requiresLinking` checks no exclude list). The `exclude` option applies
-        // everywhere.
         const env = this.environment
         // A prebundled dependency (`cacheDir/deps*/…`), in an environment whose
         // optimizer ran the dependency optimizer transform above.
@@ -620,13 +565,6 @@ export function angularLinkerPlugin({
 
         // Skip packages that don't need linking
         if (SKIP_REGEX.test(id)) {
-          return
-        }
-
-        if (
-          env?.mode === 'dev' &&
-          createExcludeFilter(env.config.optimizeDeps?.exclude ?? [])(id)
-        ) {
           return
         }
 
