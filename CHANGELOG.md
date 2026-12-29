@@ -10,12 +10,14 @@
 - Failed the build on template syntax that the installed Angular does not have yet (NG5002), as `ngc` does, such as `n++` before Angular 22.3 or `[...list]` before 21.1. Update Angular, or write it in another way.
 - Failed the build on Sass errors in component styles, and on `angularCompilerOptions` that contradict each other or have unknown values (NG4002 to NG4005). Fix the stylesheet or the tsconfig.
 - Replaced `platformBrowserDynamic()` by `platformBrowser()`, as the Angular CLI does, so that the app does not contain the Angular compiler. If yours compiles templates at run time, add `import '@angular/compiler'` as the first line of `src/main.ts`.
-- Rewrote minified component styles for the browsers of `build.cssTarget`, which can lose the colours of `light-dark()`. If you use it, set `build.cssTarget` to `['chrome123', 'edge123', 'firefox120', 'safari17.5']`.
+- Used the `angularCompilerOptions` of the tsconfig, as `ngc` and `ng build` do, unless `angular()` has an option of the same name. With `strictInjectionParameters: true`, which `ng new` writes, a constructor parameter without a token now fails the build (NG2003): give it a class as its type, or add `@Inject(TOKEN)`.
+- Kept `light-dark()` in the global styles of a build, as the Angular CLI does, where Vite rewrote it for older browsers. Browsers before Chrome 123, Firefox 120 and Safari 17.5 get no colour from it: if you need them, set `css.lightningcss.exclude` to `0`. Other new syntax in minified component styles is rewritten for the browsers of `build.cssTarget`, as in global styles.
 - Prerendered the routes with `RenderMode.Prerender` in a server build, which runs the app at build time. Set `prerender: false` to render them on request instead.
 - Rendered the pages in dev with the `reqHandler` of `src/server.ts` when that is the input of a server environment. Set the input only for builds to keep client rendering.
-- Bundled Angular and the packages that depend on it into the server build. List the packages that Node.js should load itself in `ssr.external`.
+- Bundled Angular and the packages that depend on it into the server build. List the packages that Node.js should load itself in `ssr.external`, but no Angular packages or libraries, which need the linker: the plugin warns about them.
+- Inlined the critical CSS of `index.csr.html`, the page of routes with `RenderMode.Client`, and loaded its stylesheets with an inline script, as in rendered pages. If your Content Security Policy blocks inline scripts, set `ngCspNonce` or `inlineCriticalCss: false`.
 - Ran inline `styles` and the `<style>` elements of templates through Vite: PostCSS, and with `inlineStylesExtension` Sass or Less. If you use one of these, check how those components look.
-- Refused a library that needs a newer Angular than the app has. Update Angular, or use an older version of the library. An old `angularVersion` in the Vite config has the same effect: remove it.
+- Refused a library that needs a newer Angular than the app has. Update Angular, or use an older version of the library. An old `angularVersion` in the Vite config has the same effect, and a warning names it: remove it.
 - Kept code behind `ngDevMode` in library builds with `compilationMode: 'partial'`, and failed them with NG3003 when a template uses a class whose file imports the component back, and the compiler would have to add the import of that class. Compare your package with its last release before you publish it.
 - Changed `@oxc-angular/vite/api`: what can't be read from another file, such as an imported `selector`, is in `warnings`, no longer in `errors`, so check both. Unknown values of `encapsulation`, `changeDetection` and `compilationMode` throw (write `'Emulated'`, not `'emulated'`), error positions are string indexes, no longer bytes, `extractComponentMetadataSync` leaves out a `changeDetection` that is not set, and JIT output imports inline styles as `angular:jit:style:inline;…`.
 
@@ -25,6 +27,9 @@
 - Added the option `typeCheck`, off by default: type errors in the terminal and over the page in dev, and as a failed `vite build`. `@oxc-angular/vite/type-check` has the same check for other tools.
 - Added a guide for the migration from the Angular CLI, and a skill with which a coding agent does it.
 - Added the options `outputMode` (`'server'` or `'static'`, for prerendering), `strictStandalone`, `compileNonExportedClasses`, `onlyExplicitDeferDependencyImports`, `legacyOptionalChaining`, `i18nNormalizeLineEndingsInICUs` and `i18nPreserveWhitespaceForLegacyExtraction`.
+- Added module preloads for the lazy routes of rendered and prerendered pages (`@angular/ssr` 19.1 and later, client and server built in one run), as in the Angular CLI.
+- Added critical CSS for the pages of an app without a server with `inlineCriticalCss: true`, which needs the package `beasties`.
+- Added warnings for `@apply` and other at-rules of Tailwind CSS that are left in component styles, and for a list like `export const Shared = [forwardRef(() => [A, B])]`, whose classes a component of another file does not get.
 - Supported hot updates with Angular 19.0.1 to 19.2, and for a `template`, `templateUrl` or style field that is added, removed or switched.
 - Compiled component styles with Sass, Less and PostCSS in tsdown and plain Rolldown builds, and read their tsconfig.
 - Declared the license as `MIT AND Apache-2.0`, since the packages contain the type checker tsrs and code ported from TypeScript, and added the license texts to the packages, also those of all Rust crates in the native packages.
@@ -33,11 +38,18 @@
 
 - Fixed recursive standalone components that did not render, `@let` in arrow functions, `@Optional()` on properties, and output for Angular 19 to 22.2 that used instructions of a newer version.
 - Fixed relative `url()` in component styles, also in imported stylesheets: the files are emitted or inlined, and copies that you made by hand can go.
+- Fixed `paths` and `baseUrl` of the tsconfig in the dev server and in Vitest: the option `tsconfig` now turns on Vite's `resolve.tsconfigPaths`, unless your config sets it or an entry of `paths` ends in `.d.ts`.
+- Fixed packages in `optimizeDeps.exclude`, which the dev server did not link, so that the page stayed empty. To leave a package partial, use `linkerExclude`.
+- Fixed `define` for `ngJitMode`, `ngDevMode` and `ngI18nClosureMode`, which had no effect in a production build, and `NODE_ENV=development` in an `.env` file, with which Angular was still built for production.
+- Fixed SSR for a client whose page is not `index.html` in the root, such as `src/index.html`, also in dev.
+- Fixed component styles with a rule that Lightning CSS can't read, such as `::ng-deep { … }` at the top level, which left the whole stylesheet unminified.
 - Fixed `url(/logo.png)` in component styles for a file in `public` when Vite has another `base` than `/`.
 - Fixed stale pages in dev after edits of shared Sass files, tokens, re-exported constants and JSON files, and Vitest 5 runs with an old template or stylesheet.
 - Fixed paths that are spelled in another case than on the disk on Windows and macOS, where `fileReplacements` could do nothing, so that a production build contained the development environment.
+- Fixed Sass deprecation warnings about the stylesheets of packages, which the Angular CLI does not show either, and error messages in dev for components that are deleted, as when another branch is checked out.
 - Fixed `liveReload: false`, with which the page still reloaded after edits of scripts.
-- Fixed crashes on deeply nested code and on inline templates of 256 KB or more, and source maps, which lead into the template now.
+- Fixed crashes on deeply nested code and on inline templates of 256 KB or more, and source maps, which lead into the template now, and which differed between two builds of the same sources when component styles import files.
+- Fixed imports that editors offered and that failed at run time (`@oxc-angular/vite/build-optimizer` and `@oxc-angular/vite/vite-plugin`).
 - Updated Oxc to 0.165. Since this Oxc, a decorator on a parameter of an overload signature or of a class expression is an error, as in TypeScript (TS1206).
 
 ### Speed and size
