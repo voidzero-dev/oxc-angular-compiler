@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::browser::{BrowserTransformOptions, transform_for_browser};
-use oxc_angular_compiler::styles::{StyleTargets, finalize_component_style};
+use oxc_angular_compiler::styles::{StyleBrowsers, StyleTargets, finalize_component_style};
 use oxc_angular_compiler::{
     AngularVersion, CompilationMode, ComponentHmrUpdateInput, DtsInjectDeclaration, LinkOptions,
     ModuleCache, OptimizeOptions, TransformOptions, TransformResult, compile_component_hmr_update,
@@ -118,14 +118,15 @@ fn cross_file(options: TransformOptions, tsconfig: Option<PathBuf>) -> OptionsFo
 
 /// The browsers of Vite's default `build.cssTarget`, `baseline-widely-available`.
 fn style_targets() -> StyleTargets {
-    StyleTargets {
+    let browsers = StyleBrowsers {
         chrome: Some(111 << 16),
         edge: Some(111 << 16),
         firefox: Some(114 << 16),
         safari: Some(16 << 16 | 4 << 8),
         ios_saf: Some(16 << 16 | 4 << 8),
-        ..StyleTargets::default()
-    }
+        ..StyleBrowsers::default()
+    };
+    browsers.into()
 }
 
 /// The options the Vite plugin compiles a file with.

@@ -2,7 +2,7 @@
 //!
 //! The OpList is the core data structure used to hold IR operations during
 //! compilation. It supports efficient insertion, removal, and traversal,
-//! which is essential for the 67 transformation phases that mutate the IR.
+//! which is essential for the transformation phases that mutate the IR.
 //!
 //! Ported from Angular's `template/pipeline/ir/src/ops/ops.ts`.
 

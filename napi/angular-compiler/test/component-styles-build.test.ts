@@ -167,6 +167,79 @@ ${component("styleUrl: './a.css', encapsulation: ViewEncapsulation.None")}`,
   })
 })
 
+// The Angular CLI never rewrites it. What Lightning CSS writes instead for older browsers does not
+// follow a dark mode that the app switches on, and is no colour without a `color-scheme` next to it.
+describe('component styles: light-dark()', () => {
+  const css = `@media (width <= 600px) { .a { inset: 0; color: light-dark(red, blue) } }
+.b { user-select: none; .c { border: 1px solid light-dark(#aaa, #555) } }
+`
+
+  /** The styles of a component and of the app, which are the same, and the code. */
+  async function buildStyles(
+    options: PluginOptions,
+    { css: cssOptions, build = {} }: Pick<InlineConfig, 'css' | 'build'> = {},
+  ) {
+    const root = createProject({
+      'main.ts': `import './global.css';
+import { ViewEncapsulation } from '@angular/core';
+${component("styleUrl: './a.css', encapsulation: ViewEncapsulation.None")}`,
+      'a.css': css,
+      'global.css': css,
+    })
+    const inline = config(root, options)
+    const output = await buildOutput({
+      ...inline,
+      css: cssOptions,
+      build: { ...inline.build, ...build },
+    })
+    const global = output.find((file) => file.fileName.endsWith('.css')) as Rolldown.OutputAsset
+    const { code } = output.find((file) => file.type === 'chunk')!
+    return { global: String(global.source).trim(), code }
+  }
+
+  it.each<[PluginOptions, InlineConfig['css']]>([
+    [{}, undefined],
+    [{ jit: true }, undefined],
+    [{ compilationMode: 'partial' }, undefined],
+    [{}, { transformer: 'lightningcss' }],
+  ])('stays, and other syntax is lowered, with %j and css: %j', async (options, cssOptions) => {
+    const kept = await buildStyles(options, { css: cssOptions })
+    // The browsers of Vite's default `build.cssTarget`
+    const colors = '{color:light-dark(red,#00f);inset:0}'
+    expect(kept.global).toBe(
+      `@media (width<=600px){.a${colors}}.b{-webkit-user-select:none;user-select:none}.b .c{border:1px solid light-dark(#aaa,#555)}`,
+    )
+    expect(kept.code).toContain(kept.global)
+
+    const old = await buildStyles(options, { css: cssOptions, build: { cssTarget: 'safari14' } })
+    expect(old.global).toContain('@media (max-width:600px){.a{color:light-dark(red,#00f);top:0;')
+    expect(old.code).toContain(old.global)
+  })
+
+  // `Features` of Lightning CSS
+  const [NESTING, MEDIA_RANGE, LIGHT_DARK] = [1, 1 << 7, 1 << 20]
+
+  it.each<[string, { include?: number; exclude?: number }, string[], string[]]>([
+    ['safari14', { exclude: 0 }, ['--lightningcss-dark', '.b .c{'], ['light-dark(']],
+    ['safari14', { exclude: NESTING }, ['--lightningcss-dark', '& .c{'], ['light-dark(']],
+    ['esnext', { include: MEDIA_RANGE }, ['(max-width:600px)', 'light-dark(', 'inset:0'], []],
+    ['esnext', { include: LIGHT_DARK }, ['--lightningcss-dark', '(width<=600px)'], ['light-dark(']],
+  ])(
+    'follows css.lightningcss of the user, cssTarget: %s, options: %j',
+    async (cssTarget, lightningcss, found, missing) => {
+      for (const options of [{}, { jit: true }, { compilationMode: 'partial' }] as const) {
+        const { global, code } = await buildStyles(options, {
+          css: { lightningcss },
+          build: { cssTarget },
+        })
+        for (const text of found) expect(global).toContain(text)
+        for (const text of missing) expect(global).not.toContain(text)
+        expect(code).toContain(global)
+      }
+    },
+  )
+})
+
 describe('component styles: preprocessing', () => {
   const partial = { 'styles/_theme.scss': '$c: rgb(1, 2, 3);' }
 

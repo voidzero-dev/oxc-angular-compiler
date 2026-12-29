@@ -139,7 +139,7 @@ impl<'a> I18nMessageMetadata<'a> {
 /// A complete compilation job for a single component template.
 ///
 /// The compilation job holds all views (root + embedded) and coordinates
-/// the 67 transformation phases that process the IR.
+/// the transformation phases that process the IR.
 pub struct ComponentCompilationJob<'a> {
     /// The allocator for this compilation.
     pub allocator: &'a Allocator,

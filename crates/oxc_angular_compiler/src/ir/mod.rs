@@ -1,7 +1,7 @@
 //! Intermediate Representation for the Angular template compiler.
 //!
 //! The IR represents a template as a sequence of operations that can be
-//! transformed through 67 compilation phases before being converted to
+//! transformed through the compilation phases before being converted to
 //! executable JavaScript.
 //!
 //! This module contains:

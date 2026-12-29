@@ -1,11 +1,14 @@
 use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
-use lightningcss::targets::Targets;
 
 use crate::component::AngularVersion;
 use crate::parser::{depth_limit_reached, depth_limits};
 
 /// The oldest browser versions to support, as `major << 16 | minor << 8 | patch`.
-pub type StyleTargets = lightningcss::targets::Browsers;
+pub use lightningcss::targets::Browsers as StyleBrowsers;
+/// The syntax to lower always, or never, whatever the browsers support.
+pub use lightningcss::targets::Features as StyleFeatures;
+/// What minified styles are lowered for.
+pub use lightningcss::targets::Targets as StyleTargets;
 
 const COMPONENT_PLACEHOLDER: &str = "%COMP%";
 const MINIFY_PLACEHOLDER: &str = "OXCANGULARCOMPONENT";
@@ -19,8 +22,8 @@ const NS_MINIFY_PLACEHOLDER: &str = "OXCANGULARCSSNS";
 /// (`None` = latest). Like Angular's `compileComponentFromMetadata`, CSS
 /// variables are namespaced before encapsulation, in every encapsulation mode.
 ///
-/// The minifier lowers syntax `targets` do not support. Without targets it uses the latest one,
-/// also where the CSS has the older equivalent (`max-width: 1px` becomes `width<=1px`).
+/// The minifier lowers syntax `targets` do not support. Without browsers in them it uses the latest
+/// one, also where the CSS has the older equivalent (`max-width: 1px` becomes `width<=1px`).
 pub fn finalize_component_style(
     style: &str,
     encapsulate: bool,
@@ -68,8 +71,11 @@ fn nesting_depth(css: &str) -> usize {
 
 /// Minify a final component CSS string while preserving Angular's `%COMP%` placeholder.
 ///
-/// `None` when it cannot be parsed, or nests deeper than [`MAX_MINIFIED_DEPTH`] or the limit of
-/// [`depth_limits`]: the parser recurses into each level.
+/// A rule at the top level that lightningcss refuses stays as written, and the others are minified:
+/// browsers skip what they do not know, and may know what lightningcss does not.
+///
+/// `None` when it nests deeper than [`MAX_MINIFIED_DEPTH`] or the limit of [`depth_limits`]: the
+/// parser recurses into each level.
 pub fn minify_component_style(style: &str, targets: Option<StyleTargets>) -> Option<String> {
     // A placeholder already in the CSS would be restored as `%COMP%` / `%NS%`.
     if style.contains(MINIFY_PLACEHOLDER) || style.contains(NS_MINIFY_PLACEHOLDER) {
@@ -86,14 +92,12 @@ pub fn minify_component_style(style: &str, targets: Option<StyleTargets>) -> Opt
     let css = style
         .replace(COMPONENT_PLACEHOLDER, MINIFY_PLACEHOLDER)
         .replace(super::CSS_VAR_NAMESPACE_PLACEHOLDER, NS_MINIFY_PLACEHOLDER);
-    let mut stylesheet = StyleSheet::parse(&css, ParserOptions::default()).ok()?;
-    let targets = Targets::from(targets);
-    stylesheet.minify(MinifyOptions { targets, ..MinifyOptions::default() }).ok()?;
-
-    let code = stylesheet
-        .to_css(PrinterOptions { minify: true, targets, ..PrinterOptions::default() })
-        .ok()?
-        .code;
+    let targets = targets.unwrap_or_default();
+    let code = minify_css(&css, targets).unwrap_or_else(|| {
+        let mut code = String::with_capacity(css.len());
+        minify_rules(&css, 0, &rule_ends(&css), targets, &mut code);
+        code
+    });
 
     Some(
         code.replace(MINIFY_PLACEHOLDER, COMPONENT_PLACEHOLDER)
@@ -101,10 +105,127 @@ pub fn minify_component_style(style: &str, targets: Option<StyleTargets>) -> Opt
     )
 }
 
+/// `css` minified. `None` when lightningcss refuses it.
+fn minify_css(css: &str, targets: StyleTargets) -> Option<String> {
+    let mut stylesheet = StyleSheet::parse(css, ParserOptions::default()).ok()?;
+    stylesheet.minify(MinifyOptions { targets, ..MinifyOptions::default() }).ok()?;
+    let options = PrinterOptions { minify: true, targets, ..PrinterOptions::default() };
+    Some(stylesheet.to_css(options).ok()?.code)
+}
+
+/// Adds the rules of `css` from `start` to `code`, which end at `ends` and which lightningcss
+/// refuses together. Halved until the refused ones are alone: mostly it is one of many.
+fn minify_rules(css: &str, start: usize, ends: &[usize], targets: StyleTargets, code: &mut String) {
+    let &[.., end] = ends else { return };
+    if ends.len() == 1 {
+        return code.push_str(css[start..end].trim());
+    }
+    let (first, second) = ends.split_at(ends.len() / 2);
+    for (start, ends) in [(start, first), (first[first.len() - 1], second)] {
+        match minify_css(&css[start..ends[ends.len() - 1]], targets) {
+            Some(minified) => code.push_str(&minified),
+            None => minify_rules(css, start, ends, targets, code),
+        }
+    }
+}
+
+/// Where the rules at the top level of `css` end, as browsers read them. The last end is that of
+/// `css`.
+fn rule_ends(css: &str) -> Vec<usize> {
+    let bytes = css.as_bytes();
+    let mut ends = Vec::new();
+    // The brackets that close the open ones. Others are text there.
+    let mut closing = Vec::new();
+    // The first byte of the rule. Only one that starts with `@` can end with a `;`.
+    let mut first = None;
+    let mut at = 0;
+    while let Some(&byte) = bytes.get(at) {
+        let start = at;
+        at = token_end(css, at);
+        if byte.is_ascii_whitespace() || bytes[start..at].starts_with(b"/*") {
+            continue;
+        }
+        let first_byte = *first.get_or_insert(byte);
+        let mut is_end = false;
+        match byte {
+            b'{' => closing.push(b'}'),
+            b'(' => closing.push(b')'),
+            b'[' => closing.push(b']'),
+            b';' => is_end = closing.is_empty() && first_byte == b'@',
+            _ if closing.last() == Some(&byte) => {
+                closing.pop();
+                is_end = byte == b'}' && closing.is_empty();
+            }
+            _ => {}
+        }
+        if is_end {
+            ends.push(at);
+            first = None;
+        }
+    }
+    if ends.last() != Some(&css.len()) {
+        ends.push(css.len());
+    }
+    ends
+}
+
+/// The end of the token of `css` that starts at `at`. Only those that can have brackets, quotes or
+/// a `;` in them are read as a whole.
+fn token_end(css: &str, at: usize) -> usize {
+    let bytes = css.as_bytes();
+    let is_name = |byte: u8| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | 0x80..);
+    match bytes[at] {
+        b'\\' => (at + 2).min(bytes.len()),
+        b'/' if bytes.get(at + 1) == Some(&b'*') => {
+            css[at + 2..].find("*/").map_or(bytes.len(), |end| at + 2 + end + 2)
+        }
+        quote @ (b'"' | b'\'') => {
+            // A line end breaks a string off, and is not part of it.
+            let end = find_unescaped(bytes, at + 1, |byte| {
+                byte == quote || matches!(byte, b'\n' | b'\r' | 0x0c)
+            });
+            if bytes.get(end) == Some(&quote) { end + 1 } else { end }
+        }
+        byte if is_name(byte) || matches!(byte, b'@' | b'#') => {
+            let end = find_unescaped(bytes, at + 1, |byte| !is_name(byte));
+            if !bytes[at..end].eq_ignore_ascii_case(b"url") || bytes.get(end) != Some(&b'(') {
+                return end;
+            }
+            match bytes[end + 1..].trim_ascii_start().first() {
+                // A function
+                Some(b'"' | b'\'') => end,
+                _ => (find_unescaped(bytes, end + 1, |byte| byte == b')') + 1).min(bytes.len()),
+            }
+        }
+        _ => at + 1,
+    }
+}
+
+/// Where the first byte from `at` is that `is_wanted` and has no backslash before it, or the end.
+fn find_unescaped(bytes: &[u8], mut at: usize, is_wanted: impl Fn(u8) -> bool) -> usize {
+    while let Some(&byte) = bytes.get(at) {
+        at += match byte {
+            // One line end
+            b'\\' if bytes[at + 1..].starts_with(b"\r\n") => 3,
+            b'\\' => 2,
+            _ if is_wanted(byte) => return at,
+            _ => 1,
+        };
+    }
+    bytes.len()
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{StyleTargets, finalize_component_style, minify_component_style};
+    use super::{
+        StyleBrowsers, StyleFeatures, StyleTargets, finalize_component_style,
+        minify_component_style, rule_ends,
+    };
     use crate::parser::{DepthLimits, with_depth_limits};
+
+    fn safari(major: u32) -> Option<StyleTargets> {
+        Some(StyleBrowsers { safari: Some(major << 16), ..StyleBrowsers::default() }.into())
+    }
 
     #[test]
     fn minifies_css_with_component_placeholders() {
@@ -172,13 +293,93 @@ mod tests {
             )
         };
         assert_eq!(
-            minify(Some(StyleTargets { safari: Some(15 << 16), ..StyleTargets::default() })),
+            minify(safari(15)),
             "@media (max-width:600px){.a[_ngcontent-%COMP%]{color:#00000080;inset:0}}.b[_ngcontent-%COMP%]{height:100vh;height:100dvh}.c[_ngcontent-%COMP%] .d[_ngcontent-%COMP%]{color:red}"
         );
         assert_eq!(
-            minify(Some(StyleTargets { safari: Some(26 << 16), ..StyleTargets::default() })),
+            minify(safari(26)),
             "@media (width<=600px){.a[_ngcontent-%COMP%]{color:#00000080;inset:0}}.b[_ngcontent-%COMP%]{height:100dvh}.c[_ngcontent-%COMP%]{& .d[_ngcontent-%COMP%]{color:red}}"
         );
+    }
+
+    /// `css.lightningcss.include` and `exclude` of Vite.
+    #[test]
+    fn lowers_the_features_that_are_named_and_not_the_excluded_ones() {
+        let css = ".a { color: light-dark(red, #0000ff80); inset: 0 } @media (width <= 1px) { .b { top: 0 } }";
+        let minify = |targets: Option<StyleTargets>, include, exclude| {
+            let targets = StyleTargets { include, exclude, ..targets.unwrap_or_default() };
+            minify_component_style(css, Some(targets)).unwrap()
+        };
+        let (none, light_dark) = (StyleFeatures::empty(), StyleFeatures::LightDark);
+        assert_eq!(
+            minify(safari(14), none, none),
+            ".a{color:var(--lightningcss-light,red)var(--lightningcss-dark,#0000ff80);top:0;bottom:0;left:0;right:0}@media (max-width:1px){.b{top:0}}"
+        );
+        assert_eq!(
+            minify(safari(14), none, light_dark),
+            ".a{color:light-dark(red,#0000ff80);top:0;bottom:0;left:0;right:0}@media (max-width:1px){.b{top:0}}"
+        );
+        assert_eq!(
+            minify(None, StyleFeatures::MediaRangeSyntax, none),
+            ".a{color:light-dark(red,#0000ff80);inset:0}@media (max-width:1px){.b{top:0}}"
+        );
+    }
+
+    /// What lightningcss refuses may be new syntax, which some browsers know.
+    #[test]
+    fn a_refused_rule_stays_as_written_and_the_others_are_minified() {
+        let minify =
+            |css: &str| finalize_component_style(css, true, "c", "h", true, safari(14), None);
+        let a = ".a[c]{color:red;top:0;bottom:0;left:0;right:0}";
+        for (refused, written) in [
+            // Without a selector after the encapsulation
+            ("::ng-deep {\n  color: blue;\n}", "{\n  color: blue;\n}"),
+            (".b { color: var(#123456, blue); }", ".b[c] { color: var(#123456, blue); }"),
+            (
+                ".b { inset: 0; color: var(#1, \"}\"); }",
+                ".b[c] { inset: 0; color: var(#1, \"}\"); }",
+            ),
+            ("@media print { .b { color: var(#1) } }", "@media print { .b[c] { color: var(#1) } }"),
+        ] {
+            let (rule, last) = (".a { inset: 0; color: red; }", ".z { color: #ff0000; }\n");
+            assert_eq!(minify(&format!("{rule}\n{refused}")), format!("{a}{written}"));
+            assert_eq!(
+                minify(&format!("{rule}\n{refused}\n{last}")),
+                format!("{a}{written}.z[c]{{color:red}}")
+            );
+            assert_eq!(minify(refused), written);
+            // Each alone, also when there are many.
+            let all = format!("{refused}\n{}{refused}\n", format!("{rule}\n").repeat(5));
+            let minified = minify(&all);
+            assert!(minified.starts_with(written) && minified.ends_with(written), "{minified}");
+            assert!(
+                minified.contains(a) && !minified.contains("inset: 0; color: red"),
+                "{minified}"
+            );
+        }
+    }
+
+    #[test]
+    fn rules_end_where_browsers_end_them() {
+        for rules in [
+            &["a{}", " b { c { } }", "\n"][..],
+            &["@import 'a;b';", "@layer a, b;", "@media x { a{} }", "a{}"],
+            // Only a rule with an `@` can end with a `;`, and a `}` more is text.
+            &["a;b{}", "} c{}", "/* ; } */ @x;", "@y"],
+            &["a[b='}']{c:'\\'}'}", "a{b:\"}\\\r\n}\"}", "a{b:'\n}", "' c{}"],
+            &["a:not({;}){}", "a[{]}]{}", "a{b:(})}", "a{b:]}", "c{}"],
+            &["a{b:url(}/*'{)}", "a{b:URL( \"}\" )}", "a{b:url(\\)})}", "a{b:curl(/*)*/)}", "c{}"],
+            &["\\{a{}", "a{b:\\}}", ".é\\é{}", ".\\é{}", "a{/*}*/}", "a{/*}"],
+        ] {
+            let css = rules.concat();
+            let mut start = 0;
+            let mut found = Vec::new();
+            for end in rule_ends(&css) {
+                found.push(&css[start..end]);
+                start = end;
+            }
+            assert_eq!(found, rules);
+        }
     }
 
     #[test]

@@ -12,7 +12,7 @@ repository = "https://github.com/voidzero-dev/oxc-angular-compiler"
 description = "Angular compiler built with Oxc"
 
 edition = "2024"
-rust-version = "1.90.0"
+rust-version = "1.100.0"
 
 # <https://doc.rust-lang.org/rustc/lints/listing/allowed-by-default.html>
 [workspace.lints.rust]

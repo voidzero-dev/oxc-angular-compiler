@@ -68,7 +68,7 @@ import { typeCheckPlugin } from './angular-type-check-plugin.js'
 import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
-import { ROLLDOWN_CSS_TARGET, styleTargets } from './utils/css-target.js'
+import { lightningCssOptions, styleTargets } from './utils/css-target.js'
 import {
   combineErrors,
   overlayError,
@@ -1604,14 +1604,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const base = (resolvedConfig ?? config).base ?? '/'
     const isLibrary = pluginOptions.compilationMode === 'partial'
     const importsUrls = !watchMode || imports
-    const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     return {
       errors,
       config,
-      minify:
-        isLibrary && minifyComponentStyles && !pluginOptions.jit
-          ? (css) => minifyComponentStyle(css, componentStyleTargets)
-          : undefined,
+      minify: isLibrary && !pluginOptions.jit ? minifierFor(plugin) : undefined,
       assets: new StyleAssets(
         {
           async resolve(url, importer) {
@@ -2084,9 +2080,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function minifyOptionsFor(context?: {
     environment?: { config?: { build?: ResolvedConfig['build'] } }
     outputOptions?: Rolldown.OutputOptions
-  }): Pick<TransformOptions, 'minifyComponentStyles' | 'componentStyleTargets'> {
-    const build =
-      context?.environment?.config?.build ?? (resolvedConfig ?? rolldownStyles.config)?.build
+  }): Pick<
+    TransformOptions,
+    | 'minifyComponentStyles'
+    | 'componentStyleTargets'
+    | 'componentStyleInclude'
+    | 'componentStyleExclude'
+  > {
+    const config = resolvedConfig ?? rolldownStyles.config
+    const build = context?.environment?.config?.build ?? config?.build
     // ng-packagr minifies the styles of a library, but not its code, which is what the option of
     // Rolldown is about.
     const isLibrary = rolldownBuild && pluginOptions.compilationMode === 'partial'
@@ -2100,12 +2102,26 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       context?.outputOptions ? context.outputOptions.minify : outputMinify,
       build,
     )
+    if (!minifyComponentStyles) return { minifyComponentStyles }
+    // As Vite minifies its own CSS.
+    const { include, exclude } = config?.css?.lightningcss ?? {}
     return {
       minifyComponentStyles,
-      componentStyleTargets: minifyComponentStyles
-        ? styleTargets(rolldownBuild ? ROLLDOWN_CSS_TARGET : build?.cssTarget)
-        : undefined,
+      componentStyleTargets: styleTargets(build?.cssTarget),
+      componentStyleInclude: include,
+      componentStyleExclude: exclude,
     }
+  }
+
+  /** Minifies a style that the compiler doesn't write into a component, if it is to be minified. */
+  function minifierFor(
+    context: Parameters<typeof minifyOptionsFor>[0],
+  ): ((css: string) => string) | undefined {
+    const options = minifyOptionsFor(context)
+    if (!options.minifyComponentStyles) return undefined
+    const { componentStyleTargets, componentStyleInclude, componentStyleExclude } = options
+    return (css) =>
+      minifyComponentStyle(css, componentStyleTargets, componentStyleInclude, componentStyleExclude)
   }
 
   /**
@@ -2372,12 +2388,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
-    const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     const { css, files } = await finishStyle(compiled, stylePath, {
       ...context,
-      minify: minifyComponentStyles
-        ? (code) => minifyComponentStyle(code, componentStyleTargets)
-        : undefined,
+      minify: minifierFor(plugin),
     })
     styleDeps.push(...files)
     for (const file of styleDeps) plugin.addWatchFile(file)
@@ -3243,6 +3256,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // The compiler also takes one imported from `@angular/core` under another
     // name (`@Cmp(...)`, `@ng.Component(...)`); such a file still names
     // `@angular/core` and the decorator.
+    const namesCore = code.includes('@angular/core')
     const hasAngularDecorator =
       code.includes('@Component') ||
       code.includes('@Directive') ||
@@ -3250,8 +3264,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       code.includes('@Injectable') ||
       code.includes('@Pipe') ||
       code.includes('@Service') ||
-      (code.includes('@angular/core') &&
-        /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
+      (namesCore && /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
     // ngtsc names the signals of every file it emits (its implicit signal
     // debugName transform), so a file without a decorator is still
     // compiled when it calls a signal API from `@angular/core` (or
@@ -3260,15 +3273,22 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const mayNameSignals =
       !hasAngularDecorator &&
       !pluginOptions.jit &&
-      (code.includes('@angular/core') || code.includes('@angular/common')) &&
+      (namesCore || code.includes('@angular/common')) &&
       SIGNAL_API_NAME_REGEX.test(code)
     // It also reports a class that uses Angular features without a
     // decorator (NG2007).
     const mayMissDecorator =
       !hasAngularDecorator &&
       !pluginOptions.jit &&
-      (LIFECYCLE_HOOK_REGEX.test(code) ||
-        (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
+      (LIFECYCLE_HOOK_REGEX.test(code) || (namesCore && MEMBER_DECORATOR_REGEX.test(code)))
+    // It warns about a list of classes that the components of an app can't
+    // read (`export const Shared = [forwardRef(() => [A, B])]`).
+    const mayForwardClasses =
+      !hasAngularDecorator &&
+      !pluginOptions.jit &&
+      pluginOptions.compilationMode !== 'partial' &&
+      namesCore &&
+      code.includes('forwardRef')
     // It leaves out the export of an interface or type of another file
     // that is not written with `type`. Vite transforms each file on its
     // own and keeps it: "MISSING_EXPORT", or an error in the browser. In
@@ -3293,6 +3313,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       hasAngularDecorator ||
       mayNameSignals ||
       mayMissDecorator ||
+      mayForwardClasses ||
       mayExportTypes ||
       mayInheritConstructor
     return { hasAngularDecorator, mayInheritConstructor, isCompiled }
@@ -3352,6 +3373,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // A copy: the hooks of other plugins may add to it.
             exclude: [...OPTIMIZER_EXCLUDE],
           },
+          css: { lightningcss: lightningCssOptions(config.css?.lightningcss) },
           ...(options.tsconfig && {
             // Vite's own option (Vite 8.3+) is what its TypeScript transform
             // reads; without it, each file gets the nearest `tsconfig.json`,

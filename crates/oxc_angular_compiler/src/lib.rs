@@ -10,7 +10,7 @@
 //! 1. **Parsing**: Template string → HTML AST via `HtmlParser`
 //! 2. **Template Transform**: HTML AST → R3 AST via `htmlAstToRender3Ast`
 //! 3. **Ingestion**: R3 AST → IR Operations
-//! 4. **Transformation**: 67 ordered phases mutating IR
+//! 4. **Transformation**: ordered phases mutating IR
 //! 5. **Emission**: IR → Output AST
 //! 6. **Code Generation**: Output AST → JavaScript
 //!

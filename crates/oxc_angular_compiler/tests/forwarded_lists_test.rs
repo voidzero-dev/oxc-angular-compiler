@@ -43,6 +43,7 @@ fn compile(imports: &str) -> [TransformResult; 2] {
 import * as ng from '@angular/core';
 import {{X, Y, PLAIN, FORWARDED, AGAIN, lazyClass, twice, ns, anyList, Static, Late}} from './lists';
 import {{Shared, Fwd, Lists, Holder, GetList, Inner, Class, NoImports}} from './lists';
+import {{FORWARDED as Renamed}} from './lists';
 import {{SharedImports, SharedComponents, SharedDirectives, SharedPipes, SharedModules, SharedDeclarations,
   Class as OfBarrel}} from './barrel';
 import * as lists from './lists';
@@ -182,6 +183,8 @@ fn a_list_in_a_forward_ref_is_resolved_before_the_runtime_reads_it() {
         ("[SharedModules]", "", 1, "X,Y"),
         ("[SharedDeclarations]", "", 1, "X,Y"),
         ("[Own]", "", 1, "X,Y"),
+        // Or that do so in the file that has the list.
+        ("[Renamed]", "", 1, "X,Y"),
     ] {
         let written: String = imports.chars().filter(|c| !c.is_whitespace()).collect();
         let full = if full.is_empty() { &written } else { full };
@@ -208,6 +211,7 @@ fn a_class_in_a_forward_ref_stays_as_written() {
         ("[Class, NoImports, lists.Class, OfBarrel]", "Class"),
         ("[lists?.X, lists?.PLAIN]", "X,Y"),
         // A difference that the README names: the file of a name like that of a class is not read.
+        // The file of the list has a warning.
         ("[Shared]", "X,Y"),
     ] {
         let written: String = imports.chars().filter(|c| !c.is_whitespace()).collect();
@@ -235,5 +239,90 @@ fn the_file_of_a_class_is_no_dependency() {
             .collect();
         found.sort_unstable();
         assert_eq!(found, files, "{imports}");
+    }
+}
+
+/// The names in the warnings for the file `lists.ts`, compiled next to `classes.ts`.
+fn warned(lists: &str, compilation_mode: CompilationMode) -> Vec<String> {
+    let dir = TempDir::new().unwrap();
+    let write = |name: &str, code: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, code).unwrap();
+        path
+    };
+    write(
+        "classes.ts",
+        "import {Directive, Injectable, NgModule} from '@angular/core';
+@Directive({selector: '[a]'}) export class A {}
+@NgModule({}) export class M {}
+@Injectable() export class Service {}
+export class Plain {}
+export const LIST = [A];
+",
+    );
+    let path = write("lists.ts", lists);
+    let options = TransformOptions {
+        compilation_mode,
+        resolve_imported_values: true,
+        ..TransformOptions::default()
+    };
+    let path = path.to_str().unwrap();
+    let result = transform_angular_file(&Allocator::default(), path, lists, Some(&options), None);
+    assert!(!result.has_errors(), "{lists}: {:?}", result.diagnostics);
+    let label = |diagnostic: &oxc_diagnostics::OxcDiagnostic| {
+        assert!(diagnostic.message.contains("a 'forwardRef' around it"), "{diagnostic:?}");
+        diagnostic.labels[0].span().source_text(lists).to_string()
+    };
+    result.diagnostics.iter().map(label).collect()
+}
+
+/// A component doesn't read `Shared`, so the file that has it tells of it.
+#[test]
+fn a_list_under_the_name_of_a_class_has_a_warning() {
+    let core = "import {Directive, forwardRef} from '@angular/core';";
+    let classes = "import {A, M, Service, Plain, LIST} from './classes';";
+    for (list, is_warned) in [
+        ("[forwardRef(() => [A, M])]", true),
+        ("[forwardRef(() => [M])]", true),
+        ("forwardRef(() => [Own])", true),
+        ("[Own, [forwardRef(() => LIST)]]", true),
+        ("[forwardRef(() => LATE)]", true),
+        // The runtime resolves these.
+        ("[forwardRef(() => A), forwardRef(() => Own)]", false),
+        ("[A, LIST]", false),
+        // `providers`
+        ("[forwardRef(() => [Service, Plain])]", false),
+        ("{provide: Plain, useExisting: forwardRef(() => Service)}", false),
+        ("[forwardRef(() => unknown)]", false),
+    ] {
+        let file = |name: &str| {
+            format!(
+                "{core}\n{classes}\nexport const {name} = {list};\n\
+                 @Directive({{selector: '[own]'}}) export class Own {{}}\nconst LATE = [Own];\n"
+            )
+        };
+        let expected: &[&str] = if is_warned { &["Shared"] } else { &[] };
+        assert_eq!(warned(&file("Shared"), CompilationMode::Full), expected, "{list}");
+        // Components read these.
+        for name in ["SHARED", "sharedClasses", "SharedImports"] {
+            assert!(warned(&file(name), CompilationMode::Full).is_empty(), "{name} = {list}");
+        }
+        assert!(warned(&file("Shared"), CompilationMode::Partial).is_empty(), "{list}");
+    }
+    // Also in a file without a decorator, and not for what other files can't have.
+    let list = "Shared = [forwardRef(() => [A])], Other = [A];\n";
+    let exported = format!("{core}\n{classes}\nexport const {list}");
+    assert_eq!(warned(&exported, CompilationMode::Full), ["Shared"]);
+    let own = format!("{core}\n{classes}\nconst {list}");
+    assert!(warned(&own, CompilationMode::Full).is_empty());
+    // `export { }` has the name that counts.
+    for (exports, expected) in [
+        ("export {Own, Other, Shared};", &["Shared"] as &[&str]),
+        ("export {SHARED as Panel};", &["Panel"]),
+        ("export {Shared as SHARED, SHARED as SharedImports};", &[]),
+        ("export {Other as Shared};", &[]),
+    ] {
+        let file = format!("{own}const SHARED = Shared;\nclass Own {{}}\n{exports}\n");
+        assert_eq!(warned(&file, CompilationMode::Full), expected, "{exports}");
     }
 }

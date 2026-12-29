@@ -167,10 +167,6 @@ export default defineConfig(({ mode }) => ({
 - The checks of the `angularCompilerOptions`, such as `strictTemplates` and `extendedDiagnostics`, come from the
   tsconfig. Options that change the output, such as `preserveWhitespaces`, do not: if the tsconfig has one, the plugin
   warns and names its own option for it. Set that.
-- With a theme of Angular Material, or `light-dark()` in the styles, add
-  `cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite rewrites
-  `light-dark()`, and a dark mode that the app switches on stays light, only in the build and without a message. If no
-  stylesheet sets `color-scheme`, both colours are lost.
 
 Go on when `npx vite build` ends without an error or a warning about options, and `npx vite` shows the page.
 

@@ -528,8 +528,8 @@ i { background: url(./e.png) }
     expect(await css(app)).toEqual(['a[_ngcontent-%COMP%]{color:red}'])
   }, 60_000)
 
-  // As ng-packagr 22.3 does, for all browsers. With the ones of Vite's default `build.cssTarget`,
-  // both colours are lost in an app that sets the `color-scheme`.
+  // As ng-packagr 22.3 does, for all browsers. Without `light-dark()`, both colours are lost in an
+  // app that sets the `color-scheme`.
   it('keeps light-dark(), and adds the prefixes that browsers need', async () => {
     const root = createProject({
       ...library(
