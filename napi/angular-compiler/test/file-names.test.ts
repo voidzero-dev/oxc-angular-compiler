@@ -14,7 +14,7 @@ import {
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { dirname, join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import {
   build,
@@ -28,6 +28,7 @@ import {
 import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
 import { FileNames } from '../vite-plugin/utils/file-names.js'
 
 vi.setConfig({ testTimeout: 60_000 })
@@ -242,12 +243,11 @@ const config = (root: string, plugins: Plugin[]): InlineConfig => ({
 })
 
 describe('the dev server', () => {
-  /** Starts a server. The events of its watcher come from the tests. */
-  async function start(options: PluginOptions = {}) {
-    const path = createProject()
-    const plugins = angular({ workspaceRoot: path(), zoneless: true, ...options })
+  /** Starts a server for `root`, by default the project. The events of its watcher come from the tests. */
+  async function start(options: PluginOptions = {}, path = createProject(), root = path()) {
+    const plugins = angular({ workspaceRoot: root, zoneless: true, ...options })
     const server = await createServer({
-      ...config(path(), plugins),
+      ...config(root, plugins),
       optimizeDeps: { noDiscovery: true },
       server: {
         middlewareMode: true,
@@ -300,6 +300,23 @@ describe('the dev server', () => {
       edit(file, text)
       await vi.waitFor(() => expect(told().sort()).toEqual(ids), 10_000)
       for (const id of ids) expect(await load(`/${id.replace('@A', '')}`)).toContain(expected)
+    }
+  })
+
+  it('updates the components of a file if the root is in another case, too', async () => {
+    const path = createProject()
+    const root = join(dirname(path()), swapCase(basename(path())))
+    standIn(root, path())
+    onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+    const { edit, load, told } = await start({}, path, root)
+    for (const [file, text, ids] of [
+      ['app.html', 'text-2', ['other.ts@A', 'template.ts@A']],
+      ['app.scss', '.a { left: 2px }', ['style.ts@A']],
+    ] as const) {
+      for (const id of ids) await load(`/${id.replace('@A', '')}`)
+      // The event has the name on the disk, as for a file next to the root.
+      edit(file, text)
+      await vi.waitFor(() => expect(told().sort()).toEqual(ids), 10_000)
     }
   })
 

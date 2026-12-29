@@ -4334,16 +4334,16 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
-   * Whether the edited file has a module, but by its other name (see `RootNames`). Vite watches the
+   * Whether the edited script has a module, but by its other name (see `RootNames`). Vite watches the
    * file by the name of the module, so there is an event for that, too, which updates the page.
+   *
+   * `updatePage` has to see the events of all other files: it gives a template a module by each name,
+   * as Vite reloads the page for an `.html` file without one.
    */
   function isModuleByOtherName({ file, modules, server }: HmrContext): boolean {
+    if (modules.length > 0 || !SCRIPT_REGEX.test(file)) return false
     const otherName = rootNames?.other(normalizePath(file))
-    return (
-      otherName !== undefined &&
-      modules.length === 0 &&
-      !!server.moduleGraph.getModulesByFile(otherName)?.size
-    )
+    return otherName !== undefined && !!server.moduleGraph.getModulesByFile(otherName)?.size
   }
 
   /**
