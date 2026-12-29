@@ -987,7 +987,8 @@ There, the plugin has no Vite config to read:
   and no `css` options. Files of relative `url()`s are inlined.
 - `minifyComponentStyles: 'auto'` minifies the styles of a library, as
   ng-packagr does. In `'full'` mode it follows Rolldown's `output.minify`. The
-  browsers are those of Vite's default `build.cssTarget`.
+  browsers are the first ones with `light-dark()`, which stays as it is: Chrome
+  and Edge 123, Firefox 120 and Safari 17.5.
 
 What an application needs from Vite is missing: `ngDevMode`, `ngJitMode`,
 `ngI18nClosureMode` and `ngServerMode` are not defined, the build optimizer does

@@ -528,6 +528,21 @@ i { background: url(./e.png) }
     expect(await css(app)).toEqual(['a[_ngcontent-%COMP%]{color:red}'])
   }, 60_000)
 
+  // As ng-packagr 22.3 does, for all browsers. With the ones of Vite's default `build.cssTarget`,
+  // both colours are lost in an app that sets the `color-scheme`.
+  it('keeps light-dark(), and adds the prefixes that browsers need', async () => {
+    const root = createProject({
+      ...library(
+        "template: '', styleUrl: './a.css', styles: ['b { color: light-dark(red, blue) }']",
+      ),
+      'src/a.css': 'a { user-select: none; border: 1px solid light-dark(#aaa, #555) }',
+    })
+    expect(stylesOf((await buildLibrary(root))['index.js']!)).toEqual([
+      'a{-webkit-user-select:none;user-select:none;border:1px solid light-dark(#aaa,#555)}',
+      'b{color:light-dark(red,#00f)}',
+    ])
+  }, 60_000)
+
   it('fails for an error in a style, and stops Sass', async () => {
     const root = createProject({
       ...library("template: '', styleUrls: ['./a.scss', './b.scss']"),

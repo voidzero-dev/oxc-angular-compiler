@@ -28,6 +28,14 @@ const BROWSERS: Record<string, keyof StyleTargets> = {
 }
 
 /**
+ * The `cssTarget` of builds outside Vite (plain Rolldown, tsdown), which have no option for it: the
+ * first browsers with `light-dark()`. For Vite's default, which has older ones, Lightning CSS
+ * replaces it by variables that only have a value below a `color-scheme` of the same stylesheet. A
+ * library mostly leaves that to the app, whose components would lose both colours.
+ */
+export const ROLLDOWN_CSS_TARGET = ['chrome123', 'edge123', 'firefox120', 'safari17.5']
+
+/**
  * `build.cssTarget` as Lightning CSS targets, the way Vite converts it for the CSS it minifies
  * itself (its `convertTargets` is not exported). An entry that names no browser is left out: Vite
  * reports the unknown ones.

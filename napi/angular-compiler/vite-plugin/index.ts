@@ -68,7 +68,7 @@ import { typeCheckPlugin } from './angular-type-check-plugin.js'
 import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
-import { styleTargets } from './utils/css-target.js'
+import { ROLLDOWN_CSS_TARGET, styleTargets } from './utils/css-target.js'
 import {
   combineErrors,
   overlayError,
@@ -2084,7 +2084,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     )
     return {
       minifyComponentStyles,
-      componentStyleTargets: minifyComponentStyles ? styleTargets(build?.cssTarget) : undefined,
+      componentStyleTargets: minifyComponentStyles
+        ? styleTargets(rolldownBuild ? ROLLDOWN_CSS_TARGET : build?.cssTarget)
+        : undefined,
     }
   }
 
