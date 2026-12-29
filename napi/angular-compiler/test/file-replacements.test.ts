@@ -1,15 +1,31 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import { build, createLogger, createServer, normalizePath, type Plugin, type Rolldown } from 'vite'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   fileReplacementsPlugin,
   type FileReplacementsPlugin,
 } from '../vite-plugin/angular-file-replacements-plugin.js'
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { foldCase, pathKey, swapCase } from '../vite-plugin/utils/case-sensitive.js'
+
+vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../vite-plugin/utils/case-sensitive.js')>()
+  return { ...original, pathKey: vi.fn(original.pathKey) }
+})
+
+const ignoresCase = existsSync(swapCase(tmpdir()))
 
 const roots: string[] = []
 // Newest first: a symlink goes before its target, which `rmSync` cannot remove once dangling.
@@ -391,6 +407,133 @@ describe('fileReplacements', () => {
       await expect(
         hook.handler.call(context, './environment.ts?raw', undefined, {}),
       ).resolves.toEqual({ id: `${ids}/src/replacements/environment.prod.ts?raw` })
+    },
+  )
+
+  // Without the replacement, a production build has the environment for development.
+  it('replaces a file that Vite has in another case', async () => {
+    const root = tempRoot()
+    const other = join(dirname(root), swapCase(basename(root)))
+    if (!existsSync(other)) {
+      // The link leads there like the other name, on a disk that ignores case.
+      symlinkSync(root, other, 'junction')
+      roots.push(other)
+      vi.mocked(pathKey).mockImplementation((path) => foldCase(normalizePath(path)))
+      onTestFinished(() => void vi.mocked(pathKey).mockReset())
+    }
+    const code = await buildApp(other, { workspaceRoot: root, fileReplacements }, [], true)
+    expect(code).toContain('PROD_ENVIRONMENT')
+    expect(code).not.toContain('DEV_ENVIRONMENT')
+  })
+
+  // As if only Node is on a disk that ignores case, and not the project.
+  it.skipIf(ignoresCase)('keeps a file with the same name in another case', async () => {
+    const root = tempRoot()
+    writeFileSync(join(root, 'src/Environment.ts'), "export const other = 'OTHER_ENVIRONMENT'\n")
+    writeFileSync(
+      join(root, 'src/main.ts'),
+      "import { environment } from './environment'\nimport { other } from './Environment'\n" +
+        'console.log(environment, other)\n',
+    )
+    vi.mocked(pathKey).mockImplementation((path) => foldCase(normalizePath(path)))
+    onTestFinished(() => void vi.mocked(pathKey).mockReset())
+    for (const preserveSymlinks of [false, true]) {
+      const code = await buildApp(root, { fileReplacements }, [], preserveSymlinks)
+      expect(code).toContain('PROD_ENVIRONMENT')
+      expect(code).toContain('OTHER_ENVIRONMENT')
+    }
+  })
+
+  it('keeps the name of a replacement behind a link with `preserveSymlinks`', async () => {
+    const root = tempRoot()
+    mkdirSync(join(root, 'shared'))
+    writeFileSync(
+      join(root, 'shared/environment.ts'),
+      "import { from } from '../from'\nexport const environment = 'PROD_ENVIRONMENT' + from\n",
+    )
+    writeFileSync(join(root, 'from.ts'), "export const from = 'FROM_SHARED'\n")
+    writeFileSync(join(root, 'src/from.ts'), "export const from = 'FROM_LINK'\n")
+    writeFileSync(
+      join(root, 'src/main.ts'),
+      "import { environment } from './environment'\nconsole.log(environment)\n",
+    )
+    symlinkSync(join(root, 'shared'), join(root, 'src/linked'), 'junction')
+    const replacement = { replace: 'src/environment.ts', with: 'src/linked/environment.ts' }
+    const code = await buildApp(root, { fileReplacements: [replacement] }, [], true)
+    expect(code).toContain('FROM_LINK')
+    expect(code).not.toContain('FROM_SHARED')
+  })
+
+  /** What an import of the file with an id leads to in a build of `root`. */
+  function resolverOf(root: string, replacements: Record<string, string>) {
+    const plugin = fileReplacementsPlugin(replacements)
+    const configResolved = plugin.configResolved as (config: object) => void
+    configResolved({ command: 'build', root })
+    const { handler } = plugin.resolveId as { handler: Function }
+    return (id: string): Promise<{ id: string }> =>
+      handler.call({ resolve: async () => ({ id }) }, './environment', undefined, {})
+  }
+
+  // On Windows, Vite can have `c:/app` for `C:/App`, or `Z:/app` for a network drive.
+  it('names the replacement by the root, or by its real path like the replaced file', async () => {
+    const root = normalizePath(tempRoot())
+    const real = `${dirname(root)}/real-path`
+    const alias = `${dirname(root)}/${swapCase(basename(root))}`
+    const native = vi.spyOn(realpathSync, 'native')
+    native.mockImplementation((path) =>
+      normalizePath(String(path)).replace(root, real).replace(alias, real),
+    )
+    onTestFinished(() => native.mockRestore())
+    vi.mocked(pathKey).mockImplementation((path) => foldCase(normalizePath(path)))
+    onTestFinished(() => void vi.mocked(pathKey).mockReset())
+    const resolveTo = resolverOf(root, {
+      [join(root, 'src/environment.ts')]: join(root, 'src/replacements/environment.prod.ts'),
+    })
+
+    const id = await resolveTo(`${root}/src/environment.ts`)
+    expect(id).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
+    // As that of a linked library, whose files have their real paths.
+    const realId = await resolveTo(`${real}/src/environment.ts`)
+    expect(realId).toEqual({ id: `${real}/src/replacements/environment.prod.ts` })
+    // An alias can have been made from the working directory, which is typed in yet another case.
+    const aliasId = await resolveTo(`${alias}/src/environment.ts`)
+    expect(aliasId).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
+  })
+
+  // Vite only follows the link. The target of that can be spelled like the root, or like the real path.
+  it.each(['typed', 'real'])(
+    'names a replacement in a linked package as the link does: %s',
+    async (target) => {
+      const directory = normalizePath(tempRoot())
+      for (const name of ['typed', 'real']) {
+        for (const project of ['app', 'lib']) {
+          mkdirSync(join(directory, name, project, 'src'), { recursive: true })
+          const file = join(directory, name, project, 'package.json')
+          writeFileSync(file, JSON.stringify({ name: `@org/${project}` }))
+        }
+      }
+      // As npm does for all packages of a workspace.
+      const packages = join(directory, 'typed/node_modules/@org')
+      mkdirSync(packages, { recursive: true })
+      for (const project of ['app', 'lib']) {
+        symlinkSync(join(directory, target, project), join(packages, project), 'junction')
+      }
+      const { native } = realpathSync
+      const spy = vi.spyOn(realpathSync, 'native')
+      spy.mockImplementation((path) =>
+        normalizePath(native(String(path))).replace(`${directory}/typed`, `${directory}/real`),
+      )
+      onTestFinished(() => spy.mockRestore())
+
+      const root = `${directory}/typed/app`
+      const resolveTo = resolverOf(root, {
+        [join(root, 'src/a.ts')]: join(directory, 'typed/lib/src/a.prod.ts'),
+        [join(root, 'src/b.ts')]: join(root, 'src/b.prod.ts'),
+      })
+      expect(await resolveTo(`${root}/src/a.ts`)).toEqual({
+        id: `${directory}/${target}/lib/src/a.prod.ts`,
+      })
+      expect(await resolveTo(`${root}/src/b.ts`)).toEqual({ id: `${root}/src/b.prod.ts` })
     },
   )
 })

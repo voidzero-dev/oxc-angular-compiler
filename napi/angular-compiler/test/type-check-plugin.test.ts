@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join, normalize, relative } from 'node:path'
 
 import { rolldown, watch, type OutputOptions } from 'rolldown'
@@ -19,6 +20,7 @@ import {
 import { beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { isFileSystemCaseSensitive, swapCase } from '../vite-plugin/utils/case-sensitive.js'
 import type { TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
 import { createProject as createFiles, type TypeCheckProject } from './type-check-project.js'
 
@@ -52,6 +54,11 @@ vi.mock('../vite-plugin/utils/type-check-process.js', async (importOriginal) => 
       }
     },
   }
+})
+
+vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../vite-plugin/utils/case-sensitive.js')>()
+  return { ...original, isFileSystemCaseSensitive: vi.fn(original.isFileSystemCaseSensitive) }
 })
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -1086,6 +1093,73 @@ describe('dev server', () => {
     await change('lib/a.ts')
     await logs(log, [expect.anything(), expect.stringContaining('no errors')])
   })
+
+  /** Starts a server for `src`. The function has the files that its watcher is told of. */
+  async function startWatching(project: TypeCheckProject, useFsEvents: boolean) {
+    const isCaseSensitive = vi.mocked(isFileSystemCaseSensitive).mockReturnValue(false)
+    onTestFinished(() => void isCaseSensitive.mockReset())
+    const add = vi.fn()
+    const spy = {
+      name: 'watcher',
+      configureServer({ watcher }: ViteDevServer) {
+        watcher.options = { ...watcher.options, useFsEvents }
+        vi.spyOn(watcher, 'add').mockImplementation((files) => (add(files), watcher))
+      },
+    }
+    const { change, open } = await start(
+      project,
+      {},
+      { root: project.path('src'), plugins: [plugins(project), spy] },
+    )
+    await (await open()).shows(null)
+    const files = () => add.mock.calls.flat(2).map((file: string) => file.replaceAll('\\', '/'))
+    return { change, files }
+  }
+
+  it('has macOS watch a file outside of the root by its name on the disk', async () => {
+    const inCode = ['lib/Text.ts', 'lib/Page.html', 'lib/New.html']
+    const project = createFakeProject({ files: ['src/app.ts', ...inCode] })
+    project.write('lib/text.ts', '')
+    project.write('lib/page.html', '')
+    const { change, files } = await startWatching(project, true)
+    const onDisk = ['lib/text.ts', 'lib/page.html', 'lib/New.html']
+    expect(files()).toEqual(onDisk.map(project.path))
+    // The watcher forgets a file that is deleted, and is told of it again.
+    project.write('lib/new.html', '')
+    await change('lib/New.html', 'delete')
+    await vi.waitFor(() => expect(files().slice(3)).toEqual([project.path('lib/new.html')]), WAIT)
+  })
+
+  // Vite has a script by the name in the code, and would reload the page for the other one.
+  it('has other systems watch a file outside of the root by its name in the code', async () => {
+    const project = createFakeProject({ files: ['src/app.ts', 'lib/Text.ts'] })
+    project.write('lib/text.ts', '')
+    const { files } = await startWatching(project, false)
+    expect(files()).toEqual([project.path('lib/Text.ts')])
+  })
+
+  // The checker tells of the name in the code, and the watcher of macOS of the one on the disk.
+  it.runIf(existsSync(swapCase(tmpdir()))).each([
+    ['lib/Page.html', 'lib/page.html'],
+    ['lib/Text.ts', 'lib/text.ts'],
+  ])(
+    'watches a file outside of the root that the code names in another case: %s',
+    async (inCode, onDisk) => {
+      const project = createFakeProject({ files: ['src/app.ts', inCode] })
+      project.write(onDisk, '')
+      const config = { root: project.path('src'), server: { watch: {} } }
+      const { open } = await start(project, {}, config)
+      await (await open()).shows(null)
+      for (const count of [2, 3]) {
+        // Again and again, as a watcher can begin late.
+        const edit = () => {
+          project.write(onDisk, `${count}`)
+          expect(project.checks().length).toBeGreaterThanOrEqual(count)
+        }
+        await vi.waitFor(edit, { timeout: WAIT, interval: 500 })
+      }
+    },
+  )
 
   // A watcher follows a file there, and not whatever is at its path.
   describe.runIf(process.platform === 'linux')('on Linux', () => {

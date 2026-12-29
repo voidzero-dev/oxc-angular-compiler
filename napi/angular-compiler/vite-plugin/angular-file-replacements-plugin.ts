@@ -1,8 +1,12 @@
 import { realpathSync } from 'node:fs'
-import { basename, dirname, join, resolve } from 'node:path'
+import { basename, dirname, join, relative, resolve } from 'node:path'
 
 import type { Plugin } from 'vite'
 import { normalizePath } from 'vite'
+
+import { pathKey } from './utils/case-sensitive.js'
+import { findPackageJson, readPackageJson } from './utils/package-json.js'
+import { RootNames } from './utils/root-names.js'
 
 /**
  * Applies `fileReplacements` to every module, as the Angular CLI does: a module
@@ -32,6 +36,8 @@ export function fileReplacementsPlugin(
   // matches, and the replacement gets the id Vite gives it when it is imported
   // directly (one module, not two). Built on first use, once files exist.
   const byPath = new Map<boolean, Map<string, string>>()
+  // The keys of that, by `pathKey`.
+  const ids = new Map<string, string>()
   const replacementsFor = (preserveSymlinks: boolean) => {
     let map = byPath.get(preserveSymlinks)
     if (!map) {
@@ -44,9 +50,28 @@ export function fileReplacementsPlugin(
         // that returns that spelling without asking Vite's resolver.
         map.set(normalizePath(from), id)
       }
+      for (const id of map.keys()) ids.set(pathKey(id), id)
       byPath.set(preserveSymlinks, map)
     }
     return map
+  }
+
+  // By the id of the replaced file, once for all that import it.
+  const names = new Map<string, string>()
+  const replacementFor = (id: string, preserveSymlinks: boolean) => {
+    const map = replacementsFor(preserveSymlinks)
+    let replacement = map.get(id)
+    if (!replacement) {
+      const other = ids.get(pathKey(id))
+      // Another file, if only the disk of Node ignores case, and not that of the project.
+      if (!other || realPath(other) !== realPath(id)) return undefined
+      replacement = map.get(other)!
+    }
+    let name = names.get(id)
+    if (name === undefined) {
+      names.set(id, (name = nameFor(replacement, id, viteRoot ?? cwd, preserveSymlinks)))
+    }
+    return name
   }
 
   // A plain Rolldown / tsdown build has no Vite environment: its own
@@ -59,6 +84,7 @@ export function fileReplacementsPlugin(
   // no declarations plugin, its `.d.cts` comes from a separate pass without this
   // plugin), a plain Rolldown or Vite build lists a declarations plugin.
   let cwd = resolve('.')
+  let viteRoot: string | undefined
   let ownDeclarations = false
   // Vite's dev server (and Vitest) emits none, and passes only
   // `build.rolldownOptions` to `options`.
@@ -88,6 +114,7 @@ export function fileReplacementsPlugin(
     enforce: 'pre',
     configResolved(config) {
       viteServe = config.command === 'serve'
+      viteRoot = config.root
     },
     tsdownConfigResolved(config) {
       if (config.dts) addDeclarations(resolve(config.cwd ?? '.'))
@@ -108,7 +135,7 @@ export function fileReplacementsPlugin(
         const path = query === -1 ? resolved.id : resolved.id.slice(0, query)
         const preserveSymlinks =
           this.environment?.config.resolve.preserveSymlinks ?? bundlerPreservesSymlinks
-        const replacement = replacementsFor(preserveSymlinks).get(normalizePath(path))
+        const replacement = replacementFor(normalizePath(path), preserveSymlinks)
         if (!replacement) return resolved
         if (emitsDeclarations()) {
           const key = `${cwd}\0fileReplacements`
@@ -166,6 +193,47 @@ async function hasPluginNamed(plugins: unknown, name: string, exact = false): Pr
   }
   const own = (plugin as { name?: unknown } | null | undefined)?.name
   return typeof own === 'string' && (exact ? own === name : own.startsWith(name))
+}
+
+/**
+ * The name for `file`, the replacement of the one with `id`. Vite can keep its `root` as it was typed:
+ * `c:/app` for `C:/App`, or a network drive for its real path. What a replacement with another name
+ * for it imports would be a second module of a file that the app imports too. So it is named by the
+ * root, even if an alias has a third name for that, unless `id` is a real path, as behind a link. But
+ * the app imports a linked package by its link, whatever `id` is.
+ */
+function nameFor(file: string, id: string, root: string, preserveSymlinks: boolean): string {
+  try {
+    const real = normalizePath(realPath(file))
+    let name = real
+    // Unlike the native one, this function only follows links, and keeps the rest as it is.
+    const names = RootNames.of(preserveSymlinks ? root : realpathSync(root))
+    if (names && normalizePath(realPath(id)) !== id) {
+      name = (!preserveSymlinks && nameByLink(real, root)) || names.byRoot(real)
+    }
+    // Else `file` is behind a link, which Vite keeps.
+    return !preserveSymlinks || pathKey(name) === pathKey(file) ? name : file
+  } catch {
+    return file
+  }
+}
+
+/**
+ * The name that Vite has for `file`, a real path, if that is in a package to which a `node_modules`
+ * of the app at `root` has a link, and is imported from there.
+ */
+function nameByLink(file: string, root: string): string | undefined {
+  const realRoot = realPath(root)
+  // Not from the package of the app itself, or from one around it.
+  for (let dir = dirname(file); relative(dir, realRoot).startsWith('..'); dir = dirname(dir)) {
+    const own = join(dir, 'package.json')
+    const name = readPackageJson(own)?.name
+    const linked = typeof name === 'string' ? findPackageJson(name, root) : undefined
+    if (linked && realPath(linked) === realPath(own)) {
+      return normalizePath(join(dirname(realpathSync(linked)), relative(dir, file)))
+    }
+  }
+  return undefined
 }
 
 /** The real path of `path`, or of its directory when the file does not exist (yet). */

@@ -44,9 +44,14 @@ export function pathKey(path: string): string {
   // The type checker looks for its executable too.
   isCaseSensitive ??= !existsSync(swapCase(process.execPath))
   if (isCaseSensitive && !isWindows) return path
-  // Each character for itself, or the last `Σ` of a word becomes another letter than the others.
-  const key = path.replace(/[A-Z]|[^\0-\x7f\u0130]/gu, (character) => character.toLowerCase())
+  const key = foldCase(path)
   return isWindows ? key.replaceAll('\\', '/') : key
+}
+
+/** The same for each case of the letters in `path`. */
+export function foldCase(path: string): string {
+  // Each character for itself, or the last `Σ` of a word becomes another letter than the others.
+  return path.replace(/[A-Z]|[^\0-\x7f\u0130]/gu, (character) => character.toLowerCase())
 }
 
 /** `typescript/lib/typescript.js` in the `node_modules` of `root` or above. */

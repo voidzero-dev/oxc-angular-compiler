@@ -12,7 +12,7 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:
 import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { createDebug } from 'obug'
@@ -67,7 +67,7 @@ import { createStampFile, ssrManifestPlugin } from './angular-ssr-manifest-plugi
 import { typeCheckPlugin } from './angular-type-check-plugin.js'
 import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
-import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
+import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
 import { styleTargets } from './utils/css-target.js'
 import {
   combineErrors,
@@ -89,11 +89,13 @@ import {
   type DtsClassDeclaration,
 } from './utils/dts.js'
 import { FileChanges, type MissedEvents } from './utils/file-changes.js'
+import { FileNames } from './utils/file-names.js'
 import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compiler-import.js'
 import { readPackageJson } from './utils/package-json.js'
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { RolldownStyles } from './utils/rolldown-styles.js'
+import { RootNames } from './utils/root-names.js'
 import { SharedRuns } from './utils/shared-runs.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
@@ -800,6 +802,7 @@ function resolveMinifyComponentStyles(
 // here so the plugin does not depend on Vitest's types.
 interface VitestWatcherLike {
   on(event: string, listener: (file: string) => void): unknown
+  emit?(event: string, file: string): unknown
   add?(file: string): unknown
 }
 
@@ -807,6 +810,7 @@ interface VitestPluginContextLike {
   vitest: {
     vite?: {
       watcher?: VitestWatcherLike
+      config?: { root: string }
     }
   }
   defineCacheKeyGenerator?: DefineCacheKeyGenerator
@@ -938,11 +942,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       ? fileReplacementsPlugin(fileReplacements, shared)
       : undefined
 
-  // The `caseSensitiveFileNames` option, else checked once on first use.
-  let caseSensitiveFileNames = options.caseSensitiveFileNames
+  // Checked once on first use.
+  let isDiskCaseSensitive: boolean | undefined
+  const checkDisk = () => (isDiskCaseSensitive ??= isFileSystemCaseSensitive(workspaceRoot))
   function useCaseSensitiveFileNames(): boolean {
-    caseSensitiveFileNames ??= isFileSystemCaseSensitive(workspaceRoot)
-    return caseSensitiveFileNames
+    return options.caseSensitiveFileNames ?? checkDisk()
   }
 
   // The `angularVersion` option, else the `@angular/core` version installed
@@ -957,6 +961,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
+  // If the root of that is not spelled like its real path.
+  let rootNames: RootNames | undefined
   // A build outside Vite (plain Rolldown, tsdown), which calls no hook of Vite.
   let rolldownBuild: RolldownBuild | undefined
   const { styleConfigs } = shared
@@ -976,6 +982,12 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   let inlineBuild: InlineBuildMinifyOptions | undefined
   let outputMinify: unknown
 
+  // Not for a build that nothing watches. The `caseSensitiveFileNames` option may
+  // be set for the output alone.
+  const fileNames = new FileNames(
+    () => (watchMode || !!resolvedConfig?.build?.watch || !!rolldownBuild?.watch) && !checkDisk(),
+  )
+
   // Watch a resource or preprocessor dependency, which may lie outside the
   // root. In a Vitest `test.projects` entry the project's watcher does
   // nothing, so add it to Vitest's root watcher too.
@@ -988,8 +1000,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function watchFile(file: string, normalizedFile = normalizePath(file)): void {
     if (watchedFiles.has(normalizedFile)) return
     watchedFiles.add(normalizedFile)
-    viteServer?.watcher?.add?.(file)
-    vitestRootWatcher?.add?.(file)
+    const name = fileNames.add(file)
+    viteServer?.watcher?.add?.(name)
+    vitestRootWatcher?.add?.(name)
+  }
+
+  // The same for a script file that the compiler read, by its name below the root: the watcher of the
+  // root may have it already, and would report each edit of it twice.
+  function watchScript(file: string, normalizedFile: string): void {
+    if (!rootNames) return watchFile(file, normalizedFile)
+    const name = rootNames.byRoot(normalizedFile)
+    if (watchedFiles.has(name)) return
+    watchFile(fileNames.ofScript(name === normalizedFile ? file : name), name)
   }
 
   // For each component .ts file, the set of component class names declared
@@ -1091,12 +1113,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return normalized
   }
 
-  // Replace what `reader` was last recorded to read with `deps` (normalized).
+  // Replace what `reader` was last recorded to read with `deps` (normalized). A file with two names
+  // (see `RootNames`) is recorded by both: Vite and the watcher can have either.
   function recordScriptDeps(reader: string, deps: Iterable<string>): void {
     const fresh = new Set<string>()
     for (const normalizedDep of deps) {
+      const otherName = rootNames?.other(normalizedDep)
       if (
         normalizedDep === reader ||
+        otherName === reader ||
         !SCRIPT_REGEX.test(normalizedDep) ||
         directTemplateUrls.has(normalizedDep) ||
         directStyleUrls.has(normalizedDep)
@@ -1104,6 +1129,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         continue
       }
       fresh.add(normalizedDep)
+      if (otherName !== undefined) fresh.add(otherName)
     }
     for (const oldDep of readerScriptDeps.get(reader) ?? []) {
       if (fresh.has(oldDep)) continue
@@ -1422,7 +1448,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   ): void {
     const isWatched = context.meta?.watchMode !== false || resolvedConfig?.build?.watch
     if (context.environment && !isWatched) return
-    for (const file of files) context.addWatchFile(file)
+    for (const file of files) context.addWatchFile(fileNames.add(file))
   }
 
   /** Compiles the module `id` with `compile`, whose error is one that the page shows. */
@@ -1478,18 +1504,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // anything can preprocess one (see `compiledStyles`).
     startStyleCycle()
 
-    const normalizedFile = normalizePath(file)
-    watchedFiles.delete(normalizedFile)
-    // The file's cached contents are stale, whatever its role now. A
-    // template edited while its component fails to compile is not
-    // registered as the component's at that moment (the failed transform
-    // found no templateUrl), so `handleHotUpdate`'s branches would leave its
-    // old contents cached for the component's next transform.
-    resourceCache.delete(normalizedFile)
-    // A preprocessor dependency (a Sass partial) has no entry of its own:
-    // its contents are cached in each style compiled from it.
-    for (const style of styleDepOwners.get(normalizedFile) ?? []) {
-      resourceCache.delete(style)
+    fileNames.forgetDirectories()
+    for (const name of [normalizePath(file), ...fileNames.othersOf(file)]) {
+      watchedFiles.delete(name)
+      // The file's cached contents are stale, whatever its role now. A
+      // template edited while its component fails to compile is not
+      // registered as the component's at that moment (the failed transform
+      // found no templateUrl), so `handleHotUpdate`'s branches would leave its
+      // old contents cached for the component's next transform.
+      resourceCache.delete(name)
+      // A preprocessor dependency (a Sass partial) has no entry of its own:
+      // its contents are cached in each style compiled from it.
+      for (const style of styleDepOwners.get(name) ?? []) resourceCache.delete(style)
     }
   }
 
@@ -1797,7 +1823,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       if (existsSync(file)) continue
       let dir = dirname(file)
       while (!existsSync(dir) && dir !== dirname(dir)) dir = dirname(dir)
-      plugin.addWatchFile(dir)
+      plugin.addWatchFile(fileNames.add(dir))
     }
   }
 
@@ -2252,8 +2278,18 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // would leave the page with the error.
   const failedJitResources = new Set<string>()
 
-  function failJitResource(id: string, files: string[]): void {
-    if (!watchMode) return
+  // The modules of JIT mode have their files watched by the names in the code.
+  function watchOnDisk(plugin: Rolldown.PluginContext, files: string[]): void {
+    for (const file of files) {
+      const name = fileNames.add(file)
+      if (name === file) continue
+      if (watchMode) watchFile(file)
+      else plugin.addWatchFile(name)
+    }
+  }
+
+  function failJitResource(plugin: Rolldown.PluginContext, id: string, files: string[]): void {
+    if (!watchMode) return watchOnDisk(plugin, files)
     failedJitResources.add(id)
     setJitResourceFiles(id, files)
     for (const file of files) watchFile(file)
@@ -2273,8 +2309,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   function checkJitTemplate(plugin: Rolldown.PluginContext, id: string, path: string): void {
     failedJitResources.delete(id)
-    if (existsSync(path)) return
-    failJitResource(id, [path])
+    if (existsSync(path)) return watchOnDisk(plugin, [path])
+    failJitResource(plugin, id, [path])
     watchForMissing([path], plugin)
     plugin.error(`Failed to read template: ${path}`)
   }
@@ -2296,7 +2332,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (source === undefined) {
       plugin.addWatchFile(stylePath)
       source = await readSource(stylePath).catch(() => {
-        failJitResource(id, [stylePath])
+        failJitResource(plugin, id, [stylePath])
         watchForMissing([stylePath], plugin)
         plugin.error(`Failed to read style: ${stylePath}`)
       })
@@ -2312,7 +2348,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       } catch (e) {
         const error = styleError(e, stylePath, inline?.file)
         if (error.loc) plugin.addWatchFile(error.loc.file)
-        failJitResource(id, [ownFile, ...(error.loc ? [error.loc.file] : [])])
+        failJitResource(plugin, id, [ownFile, ...(error.loc ? [error.loc.file] : [])])
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
@@ -2326,6 +2362,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     styleDeps.push(...files)
     for (const file of styleDeps) plugin.addWatchFile(file)
     setJitResourceFiles(id, [ownFile, ...styleDeps])
+    watchOnDisk(plugin, [ownFile, ...styleDeps])
     const code = `export default ${JSON.stringify(css)};`
     return context.assets?.apply(code) ?? code
   }
@@ -2366,6 +2403,21 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     if (typeof config?.tsconfig === 'string') return resolve(root, config.tsconfig)
     const rootTsconfig = join(root, 'tsconfig.json')
     return statSync(rootTsconfig, { throwIfNoEntry: false })?.isFile() ? rootTsconfig : undefined
+  }
+
+  /**
+   * Vite names a module by its own `tsconfig` if the `paths` of that lead to it, and by the root if a
+   * relative import does. `config` made the `tsconfig` from the working directory, which can be typed
+   * in another case than the root has: such a file would be two modules.
+   */
+  function nameTsconfigByRoot(config: { tsconfig?: string }): void {
+    const { tsconfig } = config
+    if (!tsconfig || !options.tsconfig || tsconfig !== normalizePath(resolve(options.tsconfig)))
+      return
+    const real = normalizePath(realPathOrSelf(tsconfig))
+    const name = rootNames?.byRoot(real) ?? real
+    // Else one of them is behind a link, and `paths` can lead to other files from there.
+    if (name.toLowerCase() === tsconfig.toLowerCase()) config.tsconfig = name
   }
 
   // `appTsconfigPath` for the config it was last found with: once per
@@ -2540,8 +2592,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function appTsconfigState(): TsconfigState & { has(file: string): boolean } {
     const root = resolvedConfig?.root ?? workspaceRoot
     const state = readTsconfigState(appTsconfigPath(resolvedConfig) ?? join(root, 'tsconfig.json'))
-    const files = new Set(state.files.map((file) => normalizePath(file)))
-    return { ...state, has: (file) => files.has(normalizePath(file)) }
+    // The watcher tells of the name on the disk, and an `extends` can have it in another case.
+    const files = new Set(state.files.map(pathKey))
+    return { ...state, has: (file) => files.has(pathKey(file)) }
   }
 
   /**
@@ -2559,7 +2612,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
     const read = () => {
       const state = appTsconfigState()
-      for (const file of state.files) {
+      for (const name of state.files) {
+        const file = fileNames.onDisk(name)
         // Vite watches the root.
         if (!normalizePath(file).startsWith(`${config.root}/`) && existsSync(file)) {
           watcher.add(file)
@@ -2640,11 +2694,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       | undefined,
   ): void {
     if (!context?.meta?.watchMode) return
-    if (rolldownBuild) {
-      // Each build of Rolldown reads it again, but Rolldown does not watch the ones that it extends.
-      for (const file of appTsconfigState().files) if (existsSync(file)) context.addWatchFile(file)
-      return
+    const watch = ({ files }: TsconfigState) => {
+      for (const file of files) if (existsSync(file)) context.addWatchFile(fileNames.onDisk(file))
     }
+    // Each build of Rolldown reads it again, but Rolldown does not watch the ones that it extends.
+    if (rolldownBuild) return watch(appTsconfigState())
     if (resolvedConfig?.command !== 'build') return
     if (!watchedTsconfig) {
       watchedTsconfig = { state: appTsconfigState(), environments: new Set() }
@@ -2659,7 +2713,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
     const { state, stamp, environments } = watchedTsconfig
     environments.add(context.environment)
-    for (const file of state.files) if (existsSync(file)) context.addWatchFile(file)
+    watch(state)
     if (stamp !== undefined) context.addWatchFile(stamp)
     if (hasNewAngularOptions) {
       checkTsconfigOptions(resolvedConfig, appTsconfigPath(resolvedConfig))
@@ -3007,7 +3061,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       // import — `./tpl.html?raw` and friends — keeps propagating to its
       // importers, which would otherwise hold a stale value: Vite would
       // stop at a module with no `import.meta.hot.accept` handler.
-      if (handled && TEMPLATE_REGEX.test(normalizedFile)) {
+      //
+      // The same for a template that the code names in another case: Vite is
+      // told of it by both names.
+      const isTemplate = handled || fileNames.othersOf(normalizedFile).length > 0
+      if (isTemplate && TEMPLATE_REGEX.test(normalizedFile)) {
         if (!ctx.modules.some((mod) => isModuleForFile(mod, normalizedFile))) {
           const mod = await addTemplateModule(ctx.server.moduleGraph, normalizedFile)
           if (mod) ctx.modules.push(mod)
@@ -3292,6 +3350,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       },
       configResolved(config) {
         resolvedConfig = config
+        rootNames = RootNames.of(config.root ?? workspaceRoot)
+        nameTsconfigByRoot(config)
         isFirstBuild = true
         const cssPlugin = cssPluginOf(config)
         if (cssPlugin && !styleConfigs.has(cssPlugin)) styleConfigs.set(cssPlugin, config)
@@ -3364,6 +3424,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       configureServer(server) {
         viteServer = server
         watchedFiles.clear()
+        fileNames.follow(server.watcher, server.config.root)
         restartOnTsconfigChange(server)
         fileChanges.watch(server)
 
@@ -3783,7 +3844,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               addWatchFiles(this, readDeps)
             } else if (viteServer) {
               recordScriptDeps(id, readDeps.map(normalizeDep))
-              for (const dep of readDeps) watchFile(dep, normalizeDep(dep))
+              for (const dep of readDeps) watchScript(dep, normalizeDep(dep))
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
             const error = combineErrors(
@@ -3986,7 +4047,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               // A script file the compiler read is no resource: it has no
               // update of its own (see `scriptDepReaders`).
               if (!isStyle && !isTemplate && SCRIPT_REGEX.test(normalizedDep)) {
-                watchFile(dep, normalizedDep)
+                watchScript(dep, normalizedDep)
                 continue
               }
               // Track reverse mapping for HMR: resource → component
@@ -4241,6 +4302,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         if (!watcher || vitest.vite === viteServer) return
         vitestRootWatcher = watcher
         watchedFiles.clear()
+        fileNames.follow(watcher, vitest.vite?.config?.root ?? workspaceRoot)
         for (const event of ['change', 'add', 'unlink']) {
           watcher.on(event, (file: string) => {
             invalidateCachedFile(file, event === 'change')
@@ -4249,6 +4311,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         }
       },
       async handleHotUpdate(ctx) {
+        if (isModuleByOtherName(ctx)) return ctx.modules
         // Before any branch, and with `liveReload` off too: whatever reload
         // follows must compile the files that read this one again.
         const { readers, servers } = dropCompiled(ctx.file, ctx.server)
@@ -4270,6 +4333,29 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         return modules
       },
     }
+  }
+
+  // The names of all watched files by their directory, for the events that come together: to list
+  // them for each one takes seconds after a change of branch.
+  let watchedNames: Record<string, string[]> | undefined
+
+  /**
+   * Whether the edited script has a module, but by its other name (see `RootNames`). Vite watches the
+   * file by the name of the module, so there is an event for that, too, which updates the page.
+   *
+   * `updatePage` has to see the events of all other files: it gives a template a module by each name,
+   * as Vite reloads the page for an `.html` file without one.
+   */
+  function isModuleByOtherName({ file, modules, server }: HmrContext): boolean {
+    if (modules.length > 0 || !SCRIPT_REGEX.test(file)) return false
+    const otherName = rootNames?.other(normalizePath(file))
+    if (!otherName || !server.moduleGraph.getModulesByFile(otherName)?.size) return false
+    // But it only does so once it has loaded the module.
+    if (!watchedNames) {
+      watchedNames = server.watcher.getWatched()
+      setImmediate(() => (watchedNames = undefined))
+    }
+    return !!watchedNames[resolve(dirname(otherName))]?.includes(basename(otherName))
   }
 
   /**
