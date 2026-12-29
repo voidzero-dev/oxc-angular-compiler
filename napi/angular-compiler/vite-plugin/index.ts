@@ -297,7 +297,10 @@ export interface PluginOptions {
    */
   angularVersion?: AngularVersion
 
-  /** Optional callback to transform template content before compilation. Applied during both initial build and HMR. */
+  /**
+   * Optional callback to transform template content before compilation. Applied during both initial
+   * build and HMR, and by `typeCheck`.
+   */
   templateTransform?: (content: string, filePath: string) => string
 
   /**
@@ -4804,6 +4807,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         angularVersion: pluginOptions.angularVersion,
         fileReplacements: replacementsPlugin?.compilerReplacements(),
         jit: pluginOptions.jit,
+        templateTransform: options.templateTransform,
       })),
   ].filter(Boolean) as Plugin[]
 }

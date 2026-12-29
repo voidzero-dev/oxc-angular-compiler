@@ -11,8 +11,14 @@ import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
 import { codeFrame } from './utils/diagnostic.js'
 import { directoryKey, fileKeys, fileStamp } from './utils/file-keys.js'
 import { FileNames } from './utils/file-names.js'
+import type { TemplateTransform } from './utils/transformed-type-check.js'
 import type { TypeCheckProcess } from './utils/type-check-process.js'
 import { CHECKED, SEARCH_INTERVAL, WatchedProject } from './utils/watched-project.js'
+
+/** What to check, and the option of the plugin that no other process can call. */
+export interface PluginTypeCheckOptions extends TypeCheckOptions {
+  templateTransform?: TemplateTransform
+}
 
 /** A page asks for the type errors with this event, and the server tells them with it. */
 const EVENT = 'angular:type-errors'
@@ -86,7 +92,7 @@ const printed = new WeakSet<TypeCheckResult>()
 const watched = new Map<string, WatchedProject>()
 
 /** Reports type errors: in dev in the terminal and an overlay, and by failing a build. */
-export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
+export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugin {
   // The build, if it has no environment (plain Rolldown).
   const self = {}
   const outputs = new Set<string>()
@@ -225,17 +231,36 @@ function hasOverlay({ config }: ViteDevServer): boolean {
   return ws !== false && hmr !== false && (typeof hmr !== 'object' || hmr.overlay !== false)
 }
 
-async function open(options: TypeCheckOptions, output: TypeCheckOutput): Promise<TypeCheckProcess> {
-  // Only loaded with the option.
+async function open(
+  { templateTransform, ...options }: PluginTypeCheckOptions,
+  output: TypeCheckOutput,
+): Promise<TypeCheckProcess> {
+  // Only loaded with the option. In JIT mode, no templates are checked.
+  if (templateTransform && !options.jit) {
+    const { TransformedTypeCheck } = await import('./utils/transformed-type-check.js')
+    return new TransformedTypeCheck(options, output, templateTransform)
+  }
   const { TypeCheckProcess } = await import('./utils/type-check-process.js')
   return new TypeCheckProcess(options, output)
+}
+
+const transforms = new WeakMap<TemplateTransform, number>()
+let transformCount = 0
+
+/** The same for options that have the same result. Of functions, nobody knows that. */
+function keyOf(options: PluginTypeCheckOptions): string {
+  const { templateTransform } = options
+  if (templateTransform && !transforms.has(templateTransform)) {
+    transforms.set(templateTransform, transformCount++)
+  }
+  return JSON.stringify([options, templateTransform && transforms.get(templateTransform)])
 }
 
 const BUILD_OUTPUT: TypeCheckOutput = { diagnostics: false, text: 'plain' }
 
 /** One check for all environments of a builder, and for all builds that run at the same time. */
-function checkOnce(options: TypeCheckOptions, build: object): Promise<TypeCheckResult> {
-  const key = JSON.stringify(options)
+function checkOnce(options: PluginTypeCheckOptions, build: object): Promise<TypeCheckResult> {
+  const key = keyOf(options)
   const builder = builderOf.get(build) ?? build
   let run = runs.get(builder)
   if (!run || run.ended.has(build)) {
@@ -286,11 +311,11 @@ async function inTurn<T>(run: () => Promise<T>): Promise<T> {
 }
 
 function watchProject(
-  options: TypeCheckOptions,
+  options: PluginTypeCheckOptions,
   isPolling: boolean,
   warn: (message: string) => void,
 ): WatchedProject {
-  const key = JSON.stringify(options)
+  const key = keyOf(options)
   let project = watched.get(key)
   if (!project) {
     const describe = (outcome: TypeCheckResult | Error) =>
@@ -307,7 +332,7 @@ function watchProject(
   return project
 }
 
-function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
+function checkInDev(server: ViteDevServer, options: PluginTypeCheckOptions) {
   const { config, watcher, environments } = server
   const { logger } = config
   const { hot } = environments.client
@@ -486,7 +511,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     } else {
       text = outcome.text && `\n\n${outcome.text}`
       message = summarize(outcome, options) + text
-      shown = overlayOf(outcome)
+      shown = overlayOf(outcome, (file) => checker?.textOf(file))
       hadErrors = outcome.errorCount > 0
     }
     // With most edits Vite clears the terminal, so the errors are printed again, but not for each
@@ -563,8 +588,11 @@ function problemOf(
  */
 const linkOf = (file: string) => (/^[a-z]:/i.test(file) ? normalize(file) : file)
 
-/** The first error, and the places of the others. */
-function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | undefined {
+/** The first error, and the places of the others. `textOf` tells what a file is checked as. */
+function overlayOf(
+  { diagnostics }: TypeCheckResult,
+  textOf: (file: string) => string | undefined,
+): ErrorPayload['err'] | undefined {
   const [first, ...others] = diagnostics.filter((it) => it.category === 'error')
   if (!first) return undefined
   const placeOf = ({ location, relatedInformation }: typeof first) =>
@@ -586,7 +614,7 @@ function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | unde
     plugin: PLUGIN,
     message: `${first.code}: ${first.message}`,
     loc: place && { file: linkOf(place.file), line: place.line, column: place.column },
-    frame: codeFrame(place && { ...place, column: place.column - 1 }),
+    frame: codeFrame(place && { ...place, column: place.column - 1 }, place && textOf(place.file)),
     stack: list.length > 0 ? `${plural(others.length, 'other error')}:\n${list.join('\n')}` : '',
   }
 }

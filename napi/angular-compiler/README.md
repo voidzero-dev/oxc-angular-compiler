@@ -736,7 +736,7 @@ interface PluginOptions {
   // false: render `RenderMode.Prerender` routes on request (default: true)
   prerender?: boolean
 
-  // Template hook, applied during both the initial build and HMR
+  // Template hook, applied during both the initial build and HMR, and by `typeCheck`
   templateTransform?: (content: string, filePath: string) => string
 
   // Project-wide default (`angularCompilerOptions.preserveWhitespaces`);
@@ -1301,7 +1301,8 @@ TypeScript, as in the Angular CLI with `aot: false`.
 
 What to know if other plugins or tools write files:
 
-- Templates are checked as they are in the files, without `templateTransform`.
+- Templates are checked as `templateTransform` returns them, and the place of an error is
+  that in this text. `oxc-ngc` does not know this option and checks what is in the files.
 - The check of a build starts after the `buildStart` of the other plugins, but not of
   those that come after this one and have `order: 'post'` there. It misses what a plugin
   generates later, for example in `transform` or in the build of another environment, and

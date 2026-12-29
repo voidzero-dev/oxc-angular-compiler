@@ -234,6 +234,32 @@ describe('build', () => {
   })
 
   // The browser compiles the templates then, and `ngc` does not check them either.
+  it('checks the templates as `templateTransform` returns them', async () => {
+    const project = createProject()
+    project.edit('src/app.html', 'user()', 'NAME')
+    const templateTransform = vi.fn((text: string, _file: string) => text.replace('NAME', 'user()'))
+    const { config, log } = buildConfig(project, { templateTransform })
+    await build(config)
+    expect(log).toEqual([])
+    // As for the output.
+    const files = templateTransform.mock.calls.map(([, file]) => file)
+    expect(files).toEqual([1, 2].map(() => normalize(project.path('src/app.html'))))
+
+    project.edit('src/app.html', 'NAME', 'NAME + nobody')
+    await expect(build(config)).rejects.toThrow('src/app.html:2:28 - error TS2339: ')
+  })
+
+  it('checks for each `templateTransform`', async () => {
+    const project = createProject()
+    const builds = ['user()', 'nobody'].map((name) => {
+      const templateTransform = (text: string) => text.replace('user()', name)
+      return build(buildConfig(project, { templateTransform }).config)
+    })
+    await expect(builds[1]).rejects.toThrow('src/app.html:2:19 - error TS2339: ')
+    await builds[0]
+    expect(checkers.started).toHaveLength(2)
+  })
+
   it('checks only the code with `jit`', async () => {
     const project = createProject()
     project.edit('src/app.html', 'user()', 'nobody')
@@ -767,6 +793,19 @@ describe('build that watches', () => {
     expect(rounds).toBeLessThanOrEqual(edits + 4)
   })
 
+  it('checks a template that is edited as `templateTransform` returns it', async () => {
+    const project = createProject()
+    const templateTransform = (text: string) => text.replace('NAME', 'user()')
+    const { config } = buildConfig(project, { templateTransform })
+    const watcher = await build({ ...config, build: { ...config.build, watch: {} } })
+    const { ends } = follow(watcher as Rolldown.RolldownWatcher, project)
+    await ends()
+    project.edit('src/app.html', 'user()', 'NAME + nobody')
+    await ends('src/app.html:2:28 - error TS2339: ', 'src/app.html')
+    project.edit('src/app.html', 'NAME + nobody', 'NAME')
+    await ends('no error', 'src/app.html')
+  })
+
   it('fails a round with a compile error, whatever the check says', async () => {
     const project = createFakeProject({ crash: true })
     project.write('src/app.html', '</h1>')
@@ -1022,6 +1061,29 @@ describe('dev server', () => {
     await logs(log, [`info: [@oxc-angular/vite] ${summary(project, 'no errors')}`])
     await page.shows(null)
     expect(checkers.started).toHaveLength(1)
+  })
+
+  it('checks the templates as `templateTransform` returns them', async () => {
+    const project = createProject()
+    project.edit('src/app.html', 'user()', 'NAME')
+    const templateTransform = (text: string) => `<!-- new -->\n${text.replace('NAME', 'user()')}`
+    const { log, open, change } = await start(project, { templateTransform })
+    const page = await open()
+    await page.shows(null)
+    expect(log).toEqual([])
+    project.edit('src/app.html', 'NAME', 'NAME + nobody')
+    await change('src/app.html')
+    // The place is that in the text that is checked.
+    await page.shows(
+      expect.objectContaining({
+        loc: { file: normalize(project.path('src/app.html')), line: 3, column: 28 },
+        frame: expect.stringContaining('user() + nobody'),
+      }),
+    )
+    // Also if it returns what is in the file.
+    project.write('src/app.html', '<app-user [name]="user()" />')
+    await change('src/app.html')
+    await page.shows(null)
   })
 
   /** What the page is told if this is why there was no check. */
