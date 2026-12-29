@@ -1235,7 +1235,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         // Else nobody has asked for it since the last time. A change of branch can edit very many
         // files at once.
         if (mod && !mod.invalidationState) {
-          moduleGraph.invalidateModule(mod, seen, undefined, false, true)
+          // Since Vite 8.4, its types leave out that it can be soft.
+          const invalidate = moduleGraph.invalidateModule as (
+            ...args: [...Parameters<typeof moduleGraph.invalidateModule>, isSoft?: boolean]
+          ) => void
+          invalidate.call(moduleGraph, mod, seen, undefined, false, true)
         }
       }
     }
