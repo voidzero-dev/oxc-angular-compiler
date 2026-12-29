@@ -54,8 +54,8 @@ https://mozilla.org/MPL/2.0/, and their source code is at:
 - https://crates.io/crates/lightningcss
 - https://crates.io/crates/parcel_selectors
 
-## Versions, and other Rust crates
+## Other Rust crates, and versions
 
 The `@oxc-angular/binding-*` packages also contain crates under the MIT, Apache 2.0, BSD, ISC, Unicode,
-Zlib and Boost licenses. `Cargo.lock` in the
-[repository](https://github.com/voidzero-dev/oxc-angular-compiler) has the names and versions of all crates.
+Zlib and Boost licenses. Their file `licenses/rust-crates.txt` has the versions and the license texts of
+all crates but tsrs.

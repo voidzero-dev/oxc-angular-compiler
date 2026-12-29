@@ -8,7 +8,8 @@ import { expect, it, onTestFinished } from 'vitest'
 
 const packageDir = join(import.meta.dirname, '..')
 
-it('adds the licenses to all packages with the binding', () => {
+// Cargo may have to download the crates of the other platform first.
+it('adds the licenses to all packages with the binding', { timeout: 120_000 }, () => {
   const npm = mkdtempSync(join(tmpdir(), 'npm-'))
   onTestFinished(() => rmSync(npm, { recursive: true, force: true, maxRetries: 5 }))
   for (const platform of ['linux-x64-gnu', 'win32-arm64-msvc']) {
@@ -31,12 +32,28 @@ it('adds the licenses to all packages with the binding', () => {
         'licenses/README.md',
         'licenses/tsrs/LICENSE',
         'licenses/tsrs/NOTICE',
+        'licenses/rust-crates.txt',
       ],
       license: 'MIT AND Apache-2.0',
     })
     for (const file of manifest.files.slice(1)) {
       expect(existsSync(join(npm, platform, file))).toBe(true)
     }
+
+    const texts = readFileSync(join(npm, platform, 'licenses/rust-crates.txt'), 'utf8')
+      .split(`\n${'-'.repeat(80)}\n\n`)
+      .map((text) => /^(.+)\n\n([^]+)$/.exec(text)!)
+    const licenseOf = (name: string) =>
+      texts.filter(([, crates]) => crates!.includes(name)).map(([, , text]) => text)
+    // Of a crate without a license file, and of the C code in a crate.
+    expect(licenseOf('oxc_parser ')).toEqual([expect.stringMatching(/^Copyright[^]+Permission is/)])
+    expect(licenseOf('libmimalloc-sys2 ').join()).toContain('Microsoft Corporation')
+    expect(licenseOf('Rust standard library')).toHaveLength(1)
+    // The Apache license, not the GPL.
+    expect(licenseOf('self_cell ')).toEqual([expect.stringContaining('Apache License')])
+    expect(licenseOf('windows-sys ').length > 0).toBe(platform.startsWith('win32'))
+    // Not of what only runs in a build, and of tsrs in its own files.
+    for (const crate of ['tsrs_core ', 'syn ', 'napi-build ']) expect(licenseOf(crate)).toEqual([])
   }
 })
 

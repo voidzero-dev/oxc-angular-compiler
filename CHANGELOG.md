@@ -27,12 +27,13 @@
 - Added the options `outputMode` (`'server'` or `'static'`, for prerendering), `strictStandalone`, `compileNonExportedClasses`, `onlyExplicitDeferDependencyImports`, `legacyOptionalChaining`, `i18nNormalizeLineEndingsInICUs` and `i18nPreserveWhitespaceForLegacyExtraction`.
 - Supported hot updates with Angular 19.0.1 to 19.2, and for a `template`, `templateUrl` or style field that is added, removed or switched.
 - Compiled component styles with Sass, Less and PostCSS in tsdown and plain Rolldown builds, and read their tsconfig.
-- Declared the license as `MIT AND Apache-2.0`, since the packages contain the type checker tsrs and code ported from TypeScript, and added the license texts to the packages.
+- Declared the license as `MIT AND Apache-2.0`, since the packages contain the type checker tsrs and code ported from TypeScript, and added the license texts to the packages, also those of all Rust crates in the native packages.
 
 ### Fixes
 
 - Fixed recursive standalone components that did not render, `@let` in arrow functions, `@Optional()` on properties, and output for Angular 19 to 22.2 that used instructions of a newer version.
 - Fixed relative `url()` in component styles, also in imported stylesheets: the files are emitted or inlined, and copies that you made by hand can go.
+- Fixed `url(/logo.png)` in component styles for a file in `public` when Vite has another `base` than `/`.
 - Fixed stale pages in dev after edits of shared Sass files, tokens, re-exported constants and JSON files, and Vitest 5 runs with an old template or stylesheet.
 - Fixed paths that are spelled in another case than on the disk on Windows and macOS, where `fileReplacements` could do nothing, so that a production build contained the development environment.
 - Fixed `liveReload: false`, with which the page still reloaded after edits of scripts.
