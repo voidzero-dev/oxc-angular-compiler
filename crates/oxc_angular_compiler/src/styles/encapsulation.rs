@@ -26,7 +26,11 @@
 //! - `::ng-deep` → removed (deprecated but still supported)
 //! - Media queries, keyframes, etc. → preserved
 
-use std::{fmt::Write as _, ops::Range};
+use std::{fmt::Write as _, ops::Range, sync::LazyLock};
+
+use memchr::memmem;
+
+use super::replace::replace_all;
 
 use crate::component::{AngularVersion, Prerelease};
 use crate::parser::{depth_limit_reached, depth_limits};
@@ -53,8 +57,14 @@ fn comment_placeholder(index: usize) -> String {
 /// and the comment index it carries.
 fn find_comment_placeholder(s: &str, from: usize) -> Option<(Range<usize>, usize)> {
     let mut at = from;
-    while let Some(rel) = s[at..].find(COMMENT_PLACEHOLDER_PREFIX) {
+    // Most selectors have no `%`, and finding one byte is cheaper than
+    // building a searcher for the whole prefix.
+    while let Some(rel) = s[at..].find('%') {
         let start = at + rel;
+        if !s[start..].starts_with(COMMENT_PLACEHOLDER_PREFIX) {
+            at = start + 1;
+            continue;
+        }
         let digits_at = start + COMMENT_PLACEHOLDER_PREFIX.len();
         let after = &s[digits_at..];
         let digits = after.bytes().take_while(u8::is_ascii_digit).count();
@@ -88,6 +98,11 @@ fn strip_comment_placeholders(s: &str) -> (String, String) {
 const POLYFILL_HOST: &str = "-shadowcsshost";
 const POLYFILL_HOST_NO_COMBINATOR: &str = "-shadowcsshost-no-combinator";
 const POLYFILL_HOST_CONTEXT: &str = "-shadowcsscontext";
+
+/// Looks for [`POLYFILL_HOST_NO_COMBINATOR`] in each rule, with the searcher
+/// built only once.
+static POLYFILL_HOST_NO_COMBINATOR_FINDER: LazyLock<memmem::Finder<'static>> =
+    LazyLock::new(|| memmem::Finder::new(POLYFILL_HOST_NO_COMBINATOR));
 
 // =============================================================================
 // SafeSelector - Escapes problematic CSS patterns before processing
@@ -1533,7 +1548,7 @@ fn combine_host_context_selectors(
 fn convert_shadow_dom_selectors(css: &str) -> String {
     // These shadow DOM selectors are converted to spaces
     // Note: ::ng-deep and >>> are handled in scope_selector_list, not here
-    css.replace("::shadow", " ").replace("::content", " ")
+    replace_all(&replace_all(css, "::shadow", " "), "::content", " ")
 }
 
 // =============================================================================
@@ -2588,11 +2603,13 @@ fn can_split_on_other_whitespace(part: &str) -> bool {
 
 /// Whether `s` contains a `SafeSelector` escape placeholder (`/__esc-ph-(\d+)__/`).
 fn has_escape_placeholder(s: &str) -> bool {
-    s.match_indices("__esc-ph-").any(|(at, m)| {
-        let rest = &s[at + m.len()..];
-        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
-        digits > 0 && rest[digits..].starts_with("__")
-    })
+    // Few selectors have a `_`, and each hex escape check comes here.
+    s.contains('_')
+        && s.match_indices("__esc-ph-").any(|(at, m)| {
+            let rest = &s[at + m.len()..];
+            let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+            digits > 0 && rest[digits..].starts_with("__")
+        })
 }
 
 /// Find `:where(` or `:is(` (ignoring case) at or after byte `from`.
@@ -2825,6 +2842,10 @@ fn escape_in_strings_from(selector: &str, braces: bool, quote: Option<u8>) -> St
 /// Port of `unescapeInStrings`, undoing [`escape_in_strings_from`] (pass the same
 /// `braces`).
 fn unescape_in_strings(selector: &str, braces: bool) -> String {
+    // Every placeholder starts with `%`; without one there is nothing to undo.
+    if !selector.contains('%') {
+        return selector.to_string();
+    }
     let unescaped = selector
         .replace(COMMA_IN_PLACEHOLDER, ",")
         .replace(SEMI_IN_PLACEHOLDER, ";")
@@ -3105,7 +3126,7 @@ fn strip_rule_scoping(rule: &str, mask: &[bool]) -> String {
     stripped.push_str(&rule[copied..]);
     stripped_mask.extend_from_slice(&mask[copied..]);
 
-    if let Some(at) = stripped.find(POLYFILL_HOST_NO_COMBINATOR) {
+    if let Some(at) = POLYFILL_HOST_NO_COMBINATOR_FINDER.find(stripped.as_bytes()) {
         let compound_start = at + POLYFILL_HOST_NO_COMBINATOR.len();
         let compound_end = stripped[compound_start..]
             .char_indices()

@@ -7,6 +7,7 @@
 mod encapsulation;
 mod minify;
 mod namespace;
+mod replace;
 
 pub use encapsulation::{
     MAX_NESTED_RULE_DEPTH, encapsulate_style, encapsulate_style_for_version, shim_css_text,
