@@ -57,7 +57,7 @@ export function fileReplacementsPlugin(
   }
 
   // By the id of the replaced file, once for all that import it.
-  const names = new Map<string, string>()
+  const names = new Map<string, Replacement>()
   const replacementFor = (id: string, preserveSymlinks: boolean) => {
     const map = replacementsFor(preserveSymlinks)
     let replacement = map.get(id)
@@ -149,7 +149,13 @@ export function fileReplacementsPlugin(
           }
           return resolved
         }
-        return { ...resolved, id: replacement + (query === -1 ? '' : resolved.id.slice(query)) }
+        if (replacement.link) {
+          const byLink = await this.resolve(replacement.link, importer, { skipSelf: true })
+          if (byLink && !byLink.external) replacement.name = byLink.id
+          replacement.link = undefined
+        }
+        const { name } = replacement
+        return { ...resolved, id: name + (query === -1 ? '' : resolved.id.slice(query)) }
       },
     },
   }
@@ -195,6 +201,12 @@ async function hasPluginNamed(plugins: unknown, name: string, exact = false): Pr
   return typeof own === 'string' && (exact ? own === name : own.startsWith(name))
 }
 
+/** The name of a replacement. `link` is a path to it through a link: it has the name of that. */
+interface Replacement {
+  name: string
+  link?: string
+}
+
 /**
  * The name for `file`, the replacement of the one with `id`. Vite can keep its `root` as it was typed:
  * `c:/app` for `C:/App`, or a network drive for its real path. What a replacement with another name
@@ -202,27 +214,30 @@ async function hasPluginNamed(plugins: unknown, name: string, exact = false): Pr
  * root, even if an alias has a third name for that, unless `id` is a real path, as behind a link. But
  * the app imports a linked package by its link, whatever `id` is.
  */
-function nameFor(file: string, id: string, root: string, preserveSymlinks: boolean): string {
+function nameFor(file: string, id: string, root: string, preserveSymlinks: boolean): Replacement {
   try {
     const real = normalizePath(realPath(file))
     let name = real
+    let link: string | undefined
     // Unlike the native one, this function only follows links, and keeps the rest as it is.
     const names = RootNames.of(preserveSymlinks ? root : realpathSync(root))
     if (names && normalizePath(realPath(id)) !== id) {
-      name = (!preserveSymlinks && nameByLink(real, root)) || names.byRoot(real)
+      if (!preserveSymlinks) link = pathByLink(real, root)
+      if (!link) name = names.byRoot(real)
     }
     // Else `file` is behind a link, which Vite keeps.
-    return !preserveSymlinks || pathKey(name) === pathKey(file) ? name : file
+    return !preserveSymlinks || pathKey(name) === pathKey(file) ? { name, link } : { name: file }
   } catch {
-    return file
+    return { name: file }
   }
 }
 
 /**
- * The name that Vite has for `file`, a real path, if that is in a package to which a `node_modules`
- * of the app at `root` has a link, and is imported from there.
+ * The path of `file`, a real path, through the link that a `node_modules` of the app at `root` has to
+ * its package. What Vite makes of it is not always the real path: since 8.4, it keeps the `c:` of the
+ * root.
  */
-function nameByLink(file: string, root: string): string | undefined {
+function pathByLink(file: string, root: string): string | undefined {
   const realRoot = realPath(root)
   // Not from the package of the app itself, or from one around it.
   for (let dir = dirname(file); relative(dir, realRoot).startsWith('..'); dir = dirname(dir)) {
@@ -230,7 +245,7 @@ function nameByLink(file: string, root: string): string | undefined {
     const name = readPackageJson(own)?.name
     const linked = typeof name === 'string' ? findPackageJson(name, root) : undefined
     if (linked && realPath(linked) === realPath(own)) {
-      return normalizePath(join(dirname(realpathSync(linked)), relative(dir, file)))
+      return normalizePath(join(dirname(linked), relative(dir, file)))
     }
   }
   return undefined

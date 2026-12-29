@@ -464,14 +464,25 @@ describe('fileReplacements', () => {
     expect(code).not.toContain('FROM_SHARED')
   })
 
-  /** What an import of the file with an id leads to in a build of `root`. */
-  function resolverOf(root: string, replacements: Record<string, string>) {
+  /**
+   * What an import of the file with an id leads to in a build of `root`. Vite has the name `nameOf` for
+   * the file with a path.
+   */
+  function resolverOf(
+    root: string,
+    replacements: Record<string, string>,
+    nameOf = (path: string) => normalizePath(realpathSync(path)),
+  ) {
     const plugin = fileReplacementsPlugin(replacements)
     const configResolved = plugin.configResolved as (config: object) => void
     configResolved({ command: 'build', root })
     const { handler } = plugin.resolveId as { handler: Function }
-    return (id: string): Promise<{ id: string }> =>
-      handler.call({ resolve: async () => ({ id }) }, './environment', undefined, {})
+    return (id: string): Promise<{ id: string }> => {
+      const resolve = async (source: string) => ({
+        id: source === './environment' ? id : nameOf(source),
+      })
+      return handler.call({ resolve }, './environment', undefined, {})
+    }
   }
 
   // On Windows, Vite can have `c:/app` for `C:/App`, or `Z:/app` for a network drive.
@@ -500,7 +511,8 @@ describe('fileReplacements', () => {
     expect(aliasId).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
   })
 
-  // Vite only follows the link. The target of that can be spelled like the root, or like the real path.
+  // The target of the link can be spelled like the root, or like the real path. Since Vite 8.4, the name
+  // is the real path with the drive letter of the root, on Windows.
   it.each(['typed', 'real'])(
     'names a replacement in a linked package as the link does: %s',
     async (target) => {
@@ -511,6 +523,7 @@ describe('fileReplacements', () => {
           const file = join(directory, name, project, 'package.json')
           writeFileSync(file, JSON.stringify({ name: `@org/${project}` }))
         }
+        writeFileSync(join(directory, name, 'lib/src/a.prod.ts'), '')
       }
       // As npm does for all packages of a workspace.
       const packages = join(directory, 'typed/node_modules/@org')
@@ -526,14 +539,23 @@ describe('fileReplacements', () => {
       onTestFinished(() => spy.mockRestore())
 
       const root = `${directory}/typed/app`
-      const resolveTo = resolverOf(root, {
+      const replacements = {
         [join(root, 'src/a.ts')]: join(directory, 'typed/lib/src/a.prod.ts'),
         [join(root, 'src/b.ts')]: join(root, 'src/b.prod.ts'),
-      })
+      }
+      const resolveTo = resolverOf(root, replacements)
       expect(await resolveTo(`${root}/src/a.ts`)).toEqual({
         id: `${directory}/${target}/lib/src/a.prod.ts`,
       })
       expect(await resolveTo(`${root}/src/b.ts`)).toEqual({ id: `${root}/src/b.prod.ts` })
+
+      const paths: string[] = []
+      const nameOf = (path: string) => `c:/name-${paths.push(path)}`
+      const resolveToOther = resolverOf(root, replacements, nameOf)
+      for (let round = 0; round < 2; round++) {
+        expect(await resolveToOther(`${root}/src/a.ts`)).toEqual({ id: 'c:/name-1' })
+      }
+      expect(paths).toEqual([`${directory}/typed/node_modules/@org/lib/src/a.prod.ts`])
     },
   )
 })
