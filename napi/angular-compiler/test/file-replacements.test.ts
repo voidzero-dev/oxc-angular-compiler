@@ -464,6 +464,16 @@ describe('fileReplacements', () => {
     expect(code).not.toContain('FROM_SHARED')
   })
 
+  /** What an import of the file with an id leads to in a build of `root`. */
+  function resolverOf(root: string, replacements: Record<string, string>) {
+    const plugin = fileReplacementsPlugin(replacements)
+    const configResolved = plugin.configResolved as (config: object) => void
+    configResolved({ command: 'build', root })
+    const { handler } = plugin.resolveId as { handler: Function }
+    return (id: string): Promise<{ id: string }> =>
+      handler.call({ resolve: async () => ({ id }) }, './environment', undefined, {})
+  }
+
   // On Windows, Vite can have `c:/app` for `C:/App`, or `Z:/app` for a network drive.
   it('names the replacement by the root, or by its real path like the replaced file', async () => {
     const root = normalizePath(tempRoot())
@@ -476,14 +486,9 @@ describe('fileReplacements', () => {
     onTestFinished(() => native.mockRestore())
     vi.mocked(pathKey).mockImplementation((path) => foldCase(normalizePath(path)))
     onTestFinished(() => void vi.mocked(pathKey).mockReset())
-    const plugin = fileReplacementsPlugin({
+    const resolveTo = resolverOf(root, {
       [join(root, 'src/environment.ts')]: join(root, 'src/replacements/environment.prod.ts'),
     })
-    const configResolved = plugin.configResolved as (config: object) => void
-    configResolved({ command: 'build', root })
-    const { handler } = plugin.resolveId as { handler: Function }
-    const resolveTo = (id: string) =>
-      handler.call({ resolve: async () => ({ id }) }, './environment', undefined, {})
 
     const id = await resolveTo(`${root}/src/environment.ts`)
     expect(id).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
@@ -494,4 +499,41 @@ describe('fileReplacements', () => {
     const aliasId = await resolveTo(`${alias}/src/environment.ts`)
     expect(aliasId).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
   })
+
+  // Vite only follows the link. The target of that can be spelled like the root, or like the real path.
+  it.each(['typed', 'real'])(
+    'names a replacement in a linked package as the link does: %s',
+    async (target) => {
+      const directory = normalizePath(tempRoot())
+      for (const name of ['typed', 'real']) {
+        for (const project of ['app', 'lib']) {
+          mkdirSync(join(directory, name, project, 'src'), { recursive: true })
+          const file = join(directory, name, project, 'package.json')
+          writeFileSync(file, JSON.stringify({ name: `@org/${project}` }))
+        }
+      }
+      // As npm does for all packages of a workspace.
+      const packages = join(directory, 'typed/node_modules/@org')
+      mkdirSync(packages, { recursive: true })
+      for (const project of ['app', 'lib']) {
+        symlinkSync(join(directory, target, project), join(packages, project), 'junction')
+      }
+      const { native } = realpathSync
+      const spy = vi.spyOn(realpathSync, 'native')
+      spy.mockImplementation((path) =>
+        normalizePath(native(String(path))).replace(`${directory}/typed`, `${directory}/real`),
+      )
+      onTestFinished(() => spy.mockRestore())
+
+      const root = `${directory}/typed/app`
+      const resolveTo = resolverOf(root, {
+        [join(root, 'src/a.ts')]: join(directory, 'typed/lib/src/a.prod.ts'),
+        [join(root, 'src/b.ts')]: join(root, 'src/b.prod.ts'),
+      })
+      expect(await resolveTo(`${root}/src/a.ts`)).toEqual({
+        id: `${directory}/${target}/lib/src/a.prod.ts`,
+      })
+      expect(await resolveTo(`${root}/src/b.ts`)).toEqual({ id: `${root}/src/b.prod.ts` })
+    },
+  )
 })

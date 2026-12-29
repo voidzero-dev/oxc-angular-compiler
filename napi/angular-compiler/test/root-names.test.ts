@@ -152,6 +152,30 @@ export const isSame = inReplacement === Store;
       })
     })
   })
+
+  // The link leads to the real path, in whatever case the root is typed.
+  describe.each([
+    ['with the names on the disk', same, true],
+    ['with the root in another case', swapCase, ignoresCase],
+  ])('in a linked package, %s', (_, rootOf, isPath) => {
+    it.runIf(isPath)('is one module', async () => {
+      const path = project({
+        'app/main.ts': files['main.ts'].replace('./lib/', '@org/lib/'),
+        'app/env.ts': files['env.ts'],
+        'lib/package.json': '{ "name": "@org/lib", "type": "module" }',
+        'lib/env.prod.ts': "export { Store } from './store';",
+        'lib/store.ts': files['lib/store.ts'],
+      })
+      mkdirSync(join(path, 'app/node_modules/@org'), { recursive: true })
+      symlinkSync(join(path, 'lib'), join(path, 'app/node_modules/@org/lib'), 'junction')
+      const root = rootOf(join(path, 'app'))
+      const options = {
+        workspaceRoot: root,
+        fileReplacements: [{ replace: 'env.ts', with: '../lib/env.prod.ts' }],
+      }
+      expect(await modulesOf({ root }, options)).toEqual(one)
+    })
+  })
 })
 
 describe('the tsconfig that Vite gets', () => {
