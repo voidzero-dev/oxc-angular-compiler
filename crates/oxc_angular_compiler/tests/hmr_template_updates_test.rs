@@ -71,3 +71,21 @@ fn no_template_updates_without_hmr() {
     assert!(result.template_updates.is_empty());
     assert!(result.code.contains("A_Template"), "{}", result.code);
 }
+
+#[test]
+fn without_template_code_the_updates_keep_their_keys() {
+    let allocator = Allocator::default();
+    let source = source();
+    let options = TransformOptions { hmr: true, ..TransformOptions::default() };
+    let with = transform_angular_file(&allocator, "test.ts", &source, Some(&options), None);
+    let options = TransformOptions { hmr_template_code: false, ..options };
+    let without = transform_angular_file(&allocator, "test.ts", &source, Some(&options), None);
+    assert!(without.diagnostics.is_empty(), "{:?}", without.diagnostics);
+
+    assert_eq!(
+        without.template_updates.keys().collect::<Vec<_>>(),
+        with.template_updates.keys().collect::<Vec<_>>()
+    );
+    assert!(without.template_updates.values().all(String::is_empty));
+    assert_eq!(without.code, with.code);
+}

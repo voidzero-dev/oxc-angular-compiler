@@ -134,6 +134,7 @@ fn plugin_options(root: &std::path::Path, serve: bool) -> TransformOptions {
     TransformOptions {
         sourcemap: true,
         hmr: serve,
+        hmr_template_code: false,
         minify_component_styles: !serve,
         component_style_targets: (!serve).then(style_targets),
         // The plugin asks for the inline styles, to preprocess them.

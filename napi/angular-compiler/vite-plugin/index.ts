@@ -2160,6 +2160,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       // every run, and in jsdom/happy-dom the initializer's `@ng/component`
       // import has no middleware to answer it, so it fails the run.
       hmr: pluginOptions.liveReload && watchMode && !isSSR && resolvedConfig?.server?.hmr !== false,
+      // The plugin reads only the keys of `templateUpdates`. Update modules
+      // are compiled on request.
+      hmrTemplateCode: false,
       angularVersion: pluginOptions.angularVersion,
       ...minifyOptionsFor(context),
       emitClassMetadata: pluginOptions.emitClassMetadata,
