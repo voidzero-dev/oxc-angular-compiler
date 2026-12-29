@@ -153,7 +153,7 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
             const { watch } = this.environment?.config.build ?? {}
             const isPolling = watch?.watcher?.usePolling === true
             const warn = (message: string) => this.warn(message)
-            project = watchProject(getOptions(), isPolling, warn)
+            project = watchProject(getOptions(), build, isPolling, warn)
           }
           const directories = [...outputs].map((directory) => resolve(cwd, directory))
           const entries = Object.values(input).map((entry) => resolve(cwd, entry))
@@ -273,23 +273,30 @@ async function open(
   return new TypeCheckProcess(options, output)
 }
 
-const transforms = new WeakMap<TemplateTransform, number>()
+/** The functions of a builder by their text, or a function of a build without one. */
+const transforms = new WeakMap<object, Map<string, number>>()
 let transformCount = 0
 
-/** The same for options that have the same result. Of functions, nobody knows that. */
-function keyOf(options: PluginTypeCheckOptions): string {
+/**
+ * The same for options that have the same result. Of functions, nobody knows that. But a builder
+ * loads the config file again for each environment, and all have the same function then.
+ */
+function keyOf(options: PluginTypeCheckOptions, build: object): string {
   const { templateTransform } = options
-  if (templateTransform && !transforms.has(templateTransform)) {
-    transforms.set(templateTransform, transformCount++)
-  }
-  return JSON.stringify([options, templateTransform && transforms.get(templateTransform)])
+  if (!templateTransform) return JSON.stringify(options)
+  const owner = builderOf.get(build) ?? templateTransform
+  const known = transforms.get(owner) ?? new Map<string, number>()
+  transforms.set(owner, known)
+  const text = String(templateTransform)
+  if (!known.has(text)) known.set(text, transformCount++)
+  return JSON.stringify([options, known.get(text)])
 }
 
 const BUILD_OUTPUT: TypeCheckOutput = { diagnostics: false, text: 'plain' }
 
 /** One check for all environments of a builder, and for all builds that run at the same time. */
 function checkOnce(options: PluginTypeCheckOptions, build: object): Promise<TypeCheckResult> {
-  const key = keyOf(options)
+  const key = keyOf(options, build)
   const builder = builderOf.get(build) ?? build
   let run = runs.get(builder)
   if (!run || run.ended.has(build)) {
@@ -341,10 +348,11 @@ async function inTurn<T>(run: () => Promise<T>): Promise<T> {
 
 function watchProject(
   options: PluginTypeCheckOptions,
+  build: object,
   isPolling: boolean,
   warn: (message: string) => void,
 ): WatchedProject {
-  const key = keyOf(options)
+  const key = keyOf(options, build)
   let project = watched.get(key)
   if (!project) {
     const describe = (outcome: TypeCheckResult | Error) =>

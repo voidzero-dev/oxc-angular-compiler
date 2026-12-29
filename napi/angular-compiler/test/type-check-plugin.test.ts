@@ -298,6 +298,20 @@ describe('build', () => {
     expect(project.checks()).toHaveLength(1)
   })
 
+  // Vite loads the config file again for each environment, so each has another function.
+  it('checks once for all environments with `templateTransform`', async () => {
+    const project = createProject({ 'vite.config.mjs': 'export default () => loadConfig()' })
+    vi.stubGlobal('loadConfig', () => {
+      const { config } = buildConfig(project, { templateTransform: (text) => text })
+      return withServer(project, { ...config, configFile: undefined }, false)
+    })
+    onTestFinished(() => void vi.unstubAllGlobals())
+    const builder = await createBuilder({ configFile: project.path('vite.config.mjs') })
+    await builder.buildApp()
+    expect(existsSync(project.path('dist/server'))).toBe(true)
+    expect(checkers.started).toHaveLength(1)
+  })
+
   // Who waits for all of them at once, as tsdown does for its formats, shows one of the errors.
   it('has the errors in each build that fails', async () => {
     const project = createFakeProject(ERROR)
