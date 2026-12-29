@@ -11,9 +11,13 @@ use oxc_ast::ast::{CallExpression, Expression, MemberExpression, SpreadElement, 
 use oxc_ast_visit::{Visit, walk};
 #[cfg(feature = "cross_file_elision")]
 use oxc_diagnostics::OxcDiagnostic;
+#[cfg(feature = "cross_file_elision")]
+use oxc_span::GetSpan;
 use rustc_hash::FxHashSet;
 
 use crate::directive::{Evaluator, RefKind, StringConsts, Value, forward_ref_target, member_path};
+#[cfg(feature = "cross_file_elision")]
+use crate::ng_module::module_with_providers::top_level_const_init;
 
 /// More of them around each other are a circle: `const LIST = [forwardRef(() => LIST)]`.
 const LIMIT: u8 = 16;
@@ -44,7 +48,7 @@ pub(super) fn forwarded_lists_of<'a>(
 /// Warnings for the lists that `program` exports under a name like that of a class: a component of
 /// another file doesn't read them (see [`is_list_name`]), and has none of their classes. A list
 /// where `has_class` finds no class that a component can import is one of something else, such as
-/// providers.
+/// providers. The name of a default export is up to the files that import it, so it has no warning.
 #[cfg(feature = "cross_file_elision")]
 pub(super) fn unread_list_warnings<'a>(
     program: &'a Program<'a>,
@@ -54,19 +58,33 @@ pub(super) fn unread_list_warnings<'a>(
     if !consts.scope().imports_from_core("forwardRef") {
         return std::vec::Vec::new();
     }
-    let exported = program.body.iter().filter_map(|statement| match statement {
-        Statement::ExportDeclaration(export) => match &export.declaration {
-            Declaration::VariableDeclaration(variables) => Some(&variables.declarations),
-            _ => None,
-        },
-        _ => None,
-    });
+    let mut exported = std::vec::Vec::new();
+    for statement in &program.body {
+        match statement {
+            Statement::ExportDeclaration(export) => {
+                let Declaration::VariableDeclaration(variables) = &export.declaration else {
+                    continue;
+                };
+                for variable in &variables.declarations {
+                    if let BindingPattern::BindingIdentifier(id) = &variable.id {
+                        exported.push((id.name.as_str(), id.span, variable.init.as_ref()));
+                    }
+                }
+            }
+            Statement::ExportNamedDeclaration(export) => {
+                for specifier in &export.specifiers {
+                    let init = top_level_const_init(program, specifier.local.name().as_str());
+                    let name = &specifier.exported;
+                    exported.push((name.name().as_str(), name.span(), init));
+                }
+            }
+            _ => {}
+        }
+    }
     exported
-        .flatten()
-        .filter_map(|variable| {
-            let BindingPattern::BindingIdentifier(id) = &variable.id else { return None };
-            let init = variable.init.as_ref()?;
-            let name = id.name.as_str();
+        .into_iter()
+        .filter_map(|(name, span, init)| {
+            let init = init?;
             let is_unread = !is_list_name(name)
                 && forwarded_lists(init, consts) > 0
                 && has_class(&Evaluator::with_forward_refs(consts).evaluate(init));
@@ -79,7 +97,7 @@ pub(super) fn unread_list_warnings<'a>(
                     "Write the 'forwardRef' around each class, or give the list a name like \
                      '{name}Imports'."
                 ))
-                .with_label(id.span)
+                .with_label(span)
             })
         })
         .collect()
@@ -139,9 +157,12 @@ impl<'c, 'a> Lists<'c, 'a> {
         let import = consts.scope().import(name);
         // `ns.A` is an export of the module, any other member is one of a value.
         let exported = usize::from(import.is_some_and(|import| import.imported.is_none()));
+        // `import {SHARED as Shared}`. What `default` is, only the file tells.
+        let imported = import.and_then(|import| import.imported).filter(|name| *name != "default");
         let is_list = is_list
             || members.len() > exported
             || is_list_name(name)
+            || imported.is_some_and(is_list_name)
             || members.last().is_some_and(|member| is_list_name(member));
         if import.is_none() {
             let member = members.first().copied();
@@ -230,8 +251,9 @@ impl<'a> Visit<'a> for Lists<'_, 'a> {
 
 /// Whether `name` is written like that of a constant (`IMPORTS`, `sharedImports`), or says itself
 /// that it is more than one class (`SharedImports`). Most components import nothing but classes of
-/// other files, which are not read for this. [`unread_list_warnings`] finds the lists that this
-/// misses.
+/// other files, which are not read for this. [`unread_list_warnings`] finds most lists that this
+/// misses, but not a default export, the list of a package, one that another file exports again
+/// under such a name, or one that has its `forwardRef` from another file.
 fn is_list_name(name: &str) -> bool {
     // `_MatInternalFormField`, `ɵNgNoValidate`
     let name = name.trim_start_matches(['_', 'ɵ']);

@@ -43,6 +43,7 @@ fn compile(imports: &str) -> [TransformResult; 2] {
 import * as ng from '@angular/core';
 import {{X, Y, PLAIN, FORWARDED, AGAIN, lazyClass, twice, ns, anyList, Static, Late}} from './lists';
 import {{Shared, Fwd, Lists, Holder, GetList, Inner, Class, NoImports}} from './lists';
+import {{FORWARDED as Renamed}} from './lists';
 import {{SharedImports, SharedComponents, SharedDirectives, SharedPipes, SharedModules, SharedDeclarations,
   Class as OfBarrel}} from './barrel';
 import * as lists from './lists';
@@ -182,6 +183,8 @@ fn a_list_in_a_forward_ref_is_resolved_before_the_runtime_reads_it() {
         ("[SharedModules]", "", 1, "X,Y"),
         ("[SharedDeclarations]", "", 1, "X,Y"),
         ("[Own]", "", 1, "X,Y"),
+        // Or that do so in the file that has the list.
+        ("[Renamed]", "", 1, "X,Y"),
     ] {
         let written: String = imports.chars().filter(|c| !c.is_whitespace()).collect();
         let full = if full.is_empty() { &written } else { full };
@@ -312,4 +315,14 @@ fn a_list_under_the_name_of_a_class_has_a_warning() {
     assert_eq!(warned(&exported, CompilationMode::Full), ["Shared"]);
     let own = format!("{core}\n{classes}\nconst {list}");
     assert!(warned(&own, CompilationMode::Full).is_empty());
+    // `export { }` has the name that counts.
+    for (exports, expected) in [
+        ("export {Own, Other, Shared};", &["Shared"] as &[&str]),
+        ("export {SHARED as Panel};", &["Panel"]),
+        ("export {Shared as SHARED, SHARED as SharedImports};", &[]),
+        ("export {Other as Shared};", &[]),
+    ] {
+        let file = format!("{own}const SHARED = Shared;\nclass Own {{}}\n{exports}\n");
+        assert_eq!(warned(&file, CompilationMode::Full), expected, "{exports}");
+    }
 }

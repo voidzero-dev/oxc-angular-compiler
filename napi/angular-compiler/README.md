@@ -1483,9 +1483,11 @@ component, not with the `@defer` block that uses it.
 In full mode the runtime reads `imports`, and it does not see the classes of a list
 that has a `forwardRef` around it (`[forwardRef(() => [A, B])]`). The compiler writes
 code that resolves such a list first, also when another file exports it. It does not
-read the files of all names for this: it misses the list when `imports` names it like
-a class (`imports: [Shared]`). The template then has none of its classes, and there is a
-warning for the file that exports the list. Write the `forwardRef` around each class
+read the files of all names for this: it misses the list when it has a name like that of
+a class (`imports: [Shared]`). The template then has none of its classes. There is a
+warning if a file of the project has the `forwardRef` and exports the list by such a
+name, but none for a default export, a list of a package, or one that gets the name in
+another file. Write the `forwardRef` around each class
 (`[forwardRef(() => A), forwardRef(() => B)]`), or give the list another name: `shared`,
 `SHARED`, or one that ends in `Imports`, `Components`, `Directives`, `Pipes`, `Modules`
 or `Declarations`. Partial mode reads all names.
