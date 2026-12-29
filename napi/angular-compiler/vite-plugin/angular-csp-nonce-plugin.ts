@@ -1,12 +1,7 @@
 import type { Plugin } from 'vite'
 
-import { decodeAttributeValue, findNonce } from './critical-css.js'
+import { decodeAttributeValue, escapeAttribute, findNonce } from './critical-css.js'
 import { forEachStartTag } from './html-body-tag.js'
-
-/** An attribute value as parse5 writes it between double quotes. */
-export function escapeAttribute(value: string): string {
-  return value.replaceAll('&', '&amp;').replaceAll('\u00a0', '&nbsp;').replaceAll('"', '&quot;')
-}
 
 /**
  * `html` with the page's `ngCspNonce` as the `nonce` of each script, style, stylesheet link and

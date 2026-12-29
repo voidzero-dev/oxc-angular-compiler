@@ -9,6 +9,8 @@
  * linked) calls the compiler when its module runs.
  */
 
+import type { Insertions } from './insertions.js'
+
 export const JIT_COMPILER_MODULE = 'virtual:@oxc-angular/jit-compiler'
 export const RESOLVED_JIT_COMPILER_MODULE = `\0${JIT_COMPILER_MODULE}`
 
@@ -239,14 +241,9 @@ function isWordChar(char: number): boolean {
  * Vite and Rolldown combine it with the maps of the plugins before, which
  * then count twice.
  *
- * `added`: the texts of one line that the transform put into `code`, by their offset in it, in
- * ascending order.
+ * `added`: the texts of one line that the transform put into `code`.
  */
-export function identitySourceMap(
-  code: string,
-  source: string,
-  added: readonly (readonly [at: number, text: string])[] = [],
-): string {
+export function identitySourceMap(code: string, source: string, added: Insertions = []): string {
   let mappings = ''
   let line = 0
   let column = 0

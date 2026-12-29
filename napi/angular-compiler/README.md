@@ -970,11 +970,12 @@ follows the `@angular/ssr` installed for the server file that creates the
   `@angular/ssr` reads it from each rendered page), and both get it. Or set
   `inlineCriticalCss: false`. Otherwise the CSP blocks them, and the
   stylesheets stay `media="print"`: the page renders unstyled.
-- `index.csr.html` (served as is for `RenderMode.Client`) gets no critical CSS:
-  unlike the CLI, the plugin does not inline it at build time.
+- `index.csr.html` (served as is for `RenderMode.Client`) gets its critical CSS,
+  which is that of the page before the app renders, when the server is built. It
+  has an inline script for its stylesheets, with the `ngCspNonce` of the page.
 - When the build cannot find `@angular/ssr` from that file, it lists the
-  CSS files as for 19 to 22.1; when it cannot load the beasties of a 22.2+, it
-  gives no critical CSS. Both warn.
+  CSS files as for 19 to 22.1, and `index.csr.html` gets no critical CSS; when it
+  cannot load the beasties of a 22.2+, no page gets any. Both warn.
 - `inlineCriticalCss: false` turns it off.
 
 ### zone.js and `async`/`await`

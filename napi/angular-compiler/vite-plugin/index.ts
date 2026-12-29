@@ -244,8 +244,7 @@ export interface PluginOptions {
    *
    * For `@angular/ssr` 22.2+, the manifest has the critical CSS plans of the `beasties` that
    * `@angular/ssr` depends on, and the page's `ngCspNonce` as `nonce`; before 22.2, the CSS files
-   * as server assets. `index.csr.html` gets no critical CSS: unlike the CLI, the plugin does not
-   * inline it at build time.
+   * as server assets. `index.csr.html` gets its critical CSS when the server is built.
    *
    * As with the CLI, the critical CSS is an inline `<style>`, and the stylesheets load with an inline
    * script (22.2+) or, before 22.2, inline `onload` handlers (a script with the nonce when the

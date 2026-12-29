@@ -10,9 +10,10 @@
  *    includes the `ssr` environment `vite build --ssr` builds)
  * 2. Appends an import of the manifest setup to files that use AngularNodeAppEngine/AngularAppEngine
  * 3. Provides the client's built index.html as a server asset for SSR rendering
- * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts), and the
- *    files of its lazy routes to preload (see angular-lazy-routes-plugin.ts)
- * 5. Adds the event dispatch contract to the server's page, for event replay (see contractCode)
+ * 4. Gives @angular/ssr the client's CSS for critical CSS inlining, and inlines it itself into the
+ *    page that the browser renders (see critical-css.ts). Gives it the files of the client's lazy
+ *    routes, too, to preload them (see angular-lazy-routes-plugin.ts)
+ * 5. Adds the event dispatch contract to the server's page, for event replay (see contractInsertions)
  * 6. Prerenders the `RenderMode.Prerender` routes of a build (see angular-ssr-prerender.ts)
  * 7. Renders the pages of the dev server (see angular-ssr-dev.ts)
  *
@@ -30,7 +31,6 @@ import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder, ViteDevServer } fro
 import { isRunnableDevEnvironment, normalizePath } from 'vite'
 
 import { usesZoneJs } from './angular-async-downlevel-plugin.js'
-import { escapeAttribute } from './angular-csp-nonce-plugin.js'
 import { type LazyEntryPoints, lazyEntryPoints } from './angular-lazy-routes-plugin.js'
 import { hasVitestPlugin } from './angular-server-plugin.js'
 import {
@@ -59,14 +59,18 @@ import {
   cssForLinkMedia,
   decodeAttributeValue,
   detectCriticalCss,
+  escapeAttribute,
   findNonce,
+  inlinedCss,
   linkedCssFiles,
   linkedCssMedia,
   PLANS_KEEP_MEDIA,
   rebaseCssUrls,
+  withoutInlinedCss,
 } from './critical-css.js'
 import { bodyStartTag, forEachStartTag } from './html-body-tag.js'
 import { installedAngularVersion } from './utils/angular-version.js'
+import { insertAll, type Insertions } from './utils/insertions.js'
 import { identitySourceMap, prependImport } from './utils/jit-compiler-import.js'
 import { findPackageJson } from './utils/package-json.js'
 import { readsSourcemap } from './utils/sourcemap.js'
@@ -132,7 +136,9 @@ export function generateAppManifestCode(options: {
   indexHtmlContent: string
   /** The manifest's critical CSS fields and CSS assets (see criticalCssCode); default: none. */
   criticalCss?: CriticalCssCode
-  /** The text of `@angular/core/event-dispatch-contract.min.js` (see contractCode); default: none. */
+  /** The critical CSS of index.csr.html (see csrCriticalCss); default: none. */
+  csrCss?: Insertions
+  /** The text of `@angular/core/event-dispatch-contract.min.js` (see contractInsertions); default: none. */
   eventDispatchContract?: string
   /** The files of the client for its lazy routes (see lazyEntryPoints); default: none. */
   entryPoints?: LazyEntryPoints
@@ -141,8 +147,8 @@ export function generateAppManifestCode(options: {
   return appManifestCode(ssrEntryImport, baseHref, {
     page: `\`${pageLiteralBody(indexHtmlContent)}\``,
     size: String(pageSize(indexHtmlContent)),
-    ngcmAt: String(ngcmOffset(indexHtmlContent)),
-    contract: contractCode(indexHtmlContent, options.eventDispatchContract),
+    csr: insertionsCode(csrInsertions(indexHtmlContent, options.csrCss)),
+    server: insertionsCode(contractInsertions(indexHtmlContent, options.eventDispatchContract)),
     criticalCss,
     entryPoints: entryPointsCode(options.entryPoints),
   })
@@ -153,10 +159,10 @@ interface PageCode {
   page: string
   /** The page's size (see pageSize). */
   size: string
-  /** The page's ngcmOffset. */
-  ngcmAt: string
-  /** See contractCode. */
-  contract: string
+  /** What index.csr.html adds to the page (see csrInsertions and insertionsCode). */
+  csr: string
+  /** What index.server.html adds to it (see contractInsertions). */
+  server: string
   criticalCss: CriticalCssCode
   /** See entryPointsCode. */
   entryPoints: string
@@ -293,19 +299,47 @@ export function ngcmOffset(page: string): number {
 /** The attribute that index.csr.html adds to its `<body>` (see ngcmOffset). */
 const NGCM = ' ngcm=""'
 
-/** index.csr.html of the page. */
-function csrPage(page: string): string {
-  const html = pageText(page)
-  const at = ngcmOffset(html)
-  return at < 0 ? html : html.slice(0, at) + NGCM + html.slice(at)
+/** What index.csr.html adds to the page: its critical CSS (see csrCriticalCss) and `ngcm`. */
+function csrInsertions(page: string, css: Insertions = []): Insertions {
+  const at = ngcmOffset(page)
+  return at < 0 ? css : [...css, [at, NGCM] as const].sort(([a], [b]) => a - b)
 }
 
-/** The page of a csrPage. */
-function withoutNgcm(html: string): string {
+/** The page of a built index.html or index.csr.html, without what the build added to it. */
+function originalPage(built: string): string {
+  const html = withoutInlinedCss(built)
   const end = bodyStartTag(html)?.attrsEnd ?? 0
   return html.slice(0, end).endsWith(NGCM)
     ? html.slice(0, end - NGCM.length) + html.slice(end)
     : html
+}
+
+/** An array literal of one line with each offset, text and size. */
+function insertionsCode(added: Insertions): string {
+  const items = added.map(
+    ([at, text]) => `[${at}, ${guardedJson(text)}, ${Buffer.byteLength(text)}]`,
+  )
+  return `[${items.join(', ')}]`
+}
+
+/**
+ * The critical CSS of index.csr.html, which the Angular CLI inlines when it builds the page, too,
+ * with the beasties of @angular/ssr.
+ */
+async function csrCriticalCss(
+  support: CriticalCssSupport | undefined,
+  page: string,
+  css: readonly CssFile[],
+  base: string,
+  warn: (message: string) => void,
+): Promise<Insertions> {
+  if (!support || support.shape === 'none' || !support.beasties) return []
+  try {
+    return await inlinedCss(pageText(page), css, base, support.beasties, warn)
+  } catch (error) {
+    warn(`could not inline the critical CSS of index.csr.html: ${String(error)}`)
+    return []
+  }
 }
 
 /** The path of the page's `<base href>`, as @angular/ssr reads it. */
@@ -324,8 +358,7 @@ function documentBase(page: string): string {
 }
 
 /**
- * What index.server.html adds to the page, as an array literal of one line: the
- * offset in the text of the page (-1 to add nothing), the text and its size.
+ * What index.server.html adds to the page.
  *
  * Like the Angular CLI's addEventDispatchContract (@angular/build
  * src/utils/index-file/add-event-dispatch-contract.ts), a script with `contract`
@@ -336,15 +369,15 @@ function documentBase(page: string): string {
  * addNonce then gives the script the page's nonce. No `<body>` start tag adds
  * nothing.
  */
-function contractCode(page: string, contract: string | undefined): string {
+function contractInsertions(page: string, contract: string | undefined): Insertions {
   const html = pageText(page)
   const tag = contract === undefined ? undefined : bodyStartTag(html)
-  if (!tag) return "[-1, '', 0]"
+  if (!tag) return []
   const nonce = findNonce(html)
   const script =
     '<script type="text/javascript" id="ng-event-dispatch-contract"' +
     `${nonce ? ` nonce="${escapeAttribute(nonce)}"` : ''}>${contract}</script>`
-  return `[${tag.end}, ${guardedJson(script)}, ${Buffer.byteLength(script, 'utf-8')}]`
+  return [[tag.end, script]]
 }
 
 /**
@@ -377,15 +410,13 @@ function appManifestCode(ssrEntryImport: string, baseHref: string, page: PageCod
   // `AngularServerApp.serveClientSidePage` (19.2.21+, 20.3.17+, 21.1.5+, 21.2;
   // gone in 22) when a request fails header validation with no `allowedHosts`
   // (as here); later patches also fail any untrusted X-Forwarded-* header.
-  // The page is embedded once; index.csr.html adds the CLI's `ngcm` attribute
-  // to its <body> (see ngcmOffset), and index.server.html the CLI's event
-  // dispatch contract (see contractCode). @angular/ssr only calls `text()` of
-  // these two assets, never reads `size` or `hash`.
+  // The page is embedded once; index.csr.html adds its critical CSS and the
+  // CLI's `ngcm` attribute (see csrInsertions), and index.server.html the CLI's
+  // event dispatch contract (see contractInsertions). @angular/ssr only calls
+  // `text()` of these two assets, never reads `size` or `hash`.
   // Like the CLI, the manifest gives @angular/ssr the client CSS, so rendered
   // pages get critical CSS: CSS server assets and `inlineCriticalCss` before
-  // 22.2, `criticalCssPlans` and `nonce` in 22.2+ (see criticalCssCode). The
-  // CLI also inlines critical CSS into index.csr.html at build time; the
-  // plugin does not, so index.csr.html (served as is) has none.
+  // 22.2, `criticalCssPlans` and `nonce` in 22.2+ (see criticalCssCode).
   return `
 import { ɵsetAngularAppManifest as __oxc_setAppManifest } from '@angular/ssr';
 
@@ -394,15 +425,15 @@ const __oxc_page = {
   hash: '',
   text: () => Promise.resolve(${page.page}),
 };
-const __oxc_pageWith = (at, added, size) => ({
-  size: __oxc_page.size + size,
+const __oxc_pageWith = (added) => ({
+  size: added.reduce((sum, [, , size]) => sum + size, __oxc_page.size),
   hash: '',
-  text: () => __oxc_page.text().then((html) => at < 0 ? html : html.slice(0, at) + added + html.slice(at)),
+  text: () => __oxc_page.text().then((html) =>
+    added.reduceRight((page, [at, text]) => page.slice(0, at) + text + page.slice(at), html)),
 });
 
-const __oxc_ngcmAt = ${page.ngcmAt};
-const __oxc_indexCsrHtml = __oxc_pageWith(__oxc_ngcmAt, '${NGCM}', __oxc_ngcmAt < 0 ? 0 : ${NGCM.length});
-const __oxc_indexHtml = __oxc_pageWith(...${page.contract});
+const __oxc_indexCsrHtml = __oxc_pageWith(${page.csr});
+const __oxc_indexHtml = __oxc_pageWith(${page.server});
 
 const __oxc_prerendered = typeof ${PRERENDERED} === 'function' ? ${PRERENDERED}() : undefined;
 const __oxc_appManifest = {
@@ -557,6 +588,8 @@ interface ServerBuild {
   manifest?: { entry: string; id: string }
   /** Whether indexHtmlContent is the page of a client build, not a fallback. */
   clientPage: boolean
+  /** The critical CSS of index.csr.html (see csrCriticalCss). */
+  csrCss?: Insertions
   /** Whether a module of the app names `RenderMode.Prerender`. */
   prerenderRoutes: boolean
 }
@@ -781,10 +814,11 @@ async function fallbackPage(
     for (const name of new Set([file, 'index.html', 'index.csr.html'])) {
       const path = join(clientDir, name)
       // Undefined: not built yet.
-      const page = await readFile(path, 'utf-8').catch(() => undefined)
-      if (page === undefined || isPrerenderedPage(page)) continue
+      const text = await readFile(path, 'utf-8').catch(() => undefined)
+      if (text === undefined || isPrerenderedPage(text)) continue
+      const page = originalPage(text)
       return {
-        page: name === 'index.csr.html' ? withoutNgcm(page) : page,
+        page,
         built: true,
         warning: builder
           ? `${path} comes from an earlier client build and may be stale.` + advice
@@ -835,12 +869,12 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   const nonce = randomBytes(8).toString('hex')
   const PAGE_TOKEN = `${PAGE_PREFIX}_${nonce}__`
   const PAGE_SIZE_TOKEN = `${PAGE_PREFIX}_size_${nonce}__`
-  const PAGE_NGCM_TOKEN = `${PAGE_PREFIX}_ngcm_${nonce}__`
+  // The array literals of csrInsertions and contractInsertions.
+  const CSR_TOKEN = `${PAGE_PREFIX}_csr_${nonce}__`
+  const CONTRACT_TOKEN = `${PAGE_PREFIX}_contract_${nonce}__`
   // Object literals of the critical CSS fields and the CSS assets (see criticalCssCode).
   const CSS_FIELDS_TOKEN = `${PAGE_PREFIX}_css_fields_${nonce}__`
   const CSS_ASSETS_TOKEN = `${PAGE_PREFIX}_css_assets_${nonce}__`
-  // The array literal of contractCode.
-  const CONTRACT_TOKEN = `${PAGE_PREFIX}_contract_${nonce}__`
   // The expression of entryPointsCode.
   const ENTRY_POINTS_TOKEN = `${PAGE_PREFIX}_entry_points_${nonce}__`
   const inlineCriticalCss = options.inlineCriticalCss !== false
@@ -1321,8 +1355,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           appManifest = appManifestCode(ssrEntryImport, baseHref, {
             page: PAGE_TOKEN,
             size: PAGE_SIZE_TOKEN,
-            ngcmAt: PAGE_NGCM_TOKEN,
-            contract: CONTRACT_TOKEN,
+            csr: CSR_TOKEN,
+            server: CONTRACT_TOKEN,
             criticalCss: { fields: CSS_FIELDS_TOKEN, assets: CSS_ASSETS_TOKEN },
             entryPoints: ENTRY_POINTS_TOKEN,
           })
@@ -1330,17 +1364,16 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           const serverBuild = serverBuilds.get(this.environment.name)
           if (serverBuild) serverBuild.manifest = { entry, id }
           const page = indexHtmlContent || ''
+          const support = await detectSupport(entry, warn)
+          const { base } = resolvedConfig
+          const csrCss = await csrCriticalCss(support, page, indexCss, base, warn)
+          if (serverBuild) serverBuild.csrCss = csrCss
           appManifest = generateAppManifestCode({
             ssrEntryImport,
             baseHref,
             indexHtmlContent: page,
-            criticalCss: criticalCssCode(
-              await detectSupport(entry, warn),
-              page,
-              indexCss,
-              resolvedConfig.base,
-              warn,
-            ),
+            criticalCss: criticalCssCode(support, page, indexCss, base, warn),
+            csrCss,
             eventDispatchContract: await eventDispatchContract(entry, warn),
             entryPoints: clientEntryPoints,
           })
@@ -1438,7 +1471,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           // `/` takes the place of index.html. An app shell has its place.
           const clientPages: Pick<Page, 'file' | 'content'>[] = [...pages]
           if (!pages.some(({ file }) => file === 'index.csr.html')) {
-            clientPages.push({ file: 'index.csr.html', content: csrPage(page) })
+            clientPages.push({
+              file: 'index.csr.html',
+              content: insertAll(pageText(page), csrInsertions(page, serverBuild.csrCss)),
+            })
           }
           written.push(...clientPages.map(({ file }) => join(clientDir, file)))
           await writePages(clientDir, clientPages)
@@ -1523,11 +1559,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         const support = entry === undefined ? undefined : await detectSupport(entry, warn)
         // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
         const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
-        const contract = contractCode(
-          page,
-          entry === undefined ? undefined : await eventDispatchContract(entry, warn),
+        const csrCss = await csrCriticalCss(support, page, css, resolvedConfig.base, warn)
+        const csr = insertionsCode(csrInsertions(page, csrCss))
+        const contract = insertionsCode(
+          contractInsertions(
+            page,
+            entry === undefined ? undefined : await eventDispatchContract(entry, warn),
+          ),
         )
-
         const entryPoints = entryPointsCode(clientEntryPoints)
 
         // One line, so the code after it keeps its line in the source map. A
@@ -1537,7 +1576,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         return {
           code: code
             .replaceAll(PAGE_SIZE_TOKEN, String(pageSize(page)))
-            .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
+            .replaceAll(CSR_TOKEN, () => csr)
             .replaceAll(CSS_FIELDS_TOKEN, () => criticalCss.fields)
             .replaceAll(CSS_ASSETS_TOKEN, () => criticalCss.assets)
             .replaceAll(CONTRACT_TOKEN, () => contract)

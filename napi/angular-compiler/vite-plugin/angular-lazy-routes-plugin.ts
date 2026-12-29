@@ -13,6 +13,7 @@ import { relative, resolve } from 'node:path'
 import type { Plugin, ResolvedConfig, Rolldown } from 'vite'
 import { normalizePath } from 'vite'
 
+import { insertAll } from './utils/insertions.js'
 import { identitySourceMap } from './utils/jit-compiler-import.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 
@@ -104,17 +105,6 @@ export function lazyRoutesPlugin(): Plugin {
       },
     },
   }
-}
-
-/** `text` with each of `added` at its offset, which are in ascending order. */
-export function insertAll(text: string, added: readonly (readonly [number, string])[]): string {
-  let result = ''
-  let end = 0
-  for (const [at, more] of added) {
-    result += text.slice(end, at) + more
-    end = at
-  }
-  return result + text.slice(end)
 }
 
 /**
