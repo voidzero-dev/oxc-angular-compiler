@@ -103,7 +103,9 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
 - `prerender.format: "file"`: a page is always `<route>/index.html`.
 - `prerendered-routes.json` is not written.
 - `vite build --watch` prerenders nothing. The server renders these pages then.
-- `security.autoCsp`: set a nonce with `ngCspNonce`.
+- `security.autoCsp`: the pages have inline scripts, also `index.csr.html`. Put `ngCspNonce="…"` on the app root and
+  allow this nonce in the policy. If the app uses no event replay and no `@defer (hydrate …)`,
+  `angular({ inlineCriticalCss: false })` is enough: the pages then have no inline script that runs.
 
 ## Check
 

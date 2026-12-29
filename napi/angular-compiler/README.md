@@ -153,6 +153,9 @@ beforeEach(() => {
   If `/` is one of them, the fallback page for a static host is `index.csr.html`. An error in the app fails the build:
   "An error occurred while prerendering route". If a page needs something that the build can't reach, such as an API,
   set `angular({ prerender: false })`: the server then renders these routes on request.
+- `index.csr.html`, the page of routes with `RenderMode.Client`, now has inline critical CSS and an inline script that
+  loads its stylesheets, as rendered pages have since 0.0.48. If your Content Security Policy blocks inline scripts,
+  see [the notes on CSP](#critical-css-in-ssr), or this page has no styles.
 - Angular and the packages that depend on it are now linked and bundled into the server. You can remove
   `import '@angular/compiler'` from `src/server.ts`, and these packages from `ssr.noExternal`. Another package that
   Node.js should load itself goes into `ssr.external`, but no Angular package or library: they need the linker.

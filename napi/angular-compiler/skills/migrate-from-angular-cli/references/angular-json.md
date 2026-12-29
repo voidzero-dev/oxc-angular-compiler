@@ -118,7 +118,7 @@ extension. So look at the content, not at the status, when you check an asset.
 | Option | What to do |
 | --- | --- |
 | `budgets` | `build.chunkSizeWarningLimit` only warns. For `initial` there is a [plugin](#budgets) that can fail the build; for the other types there is nothing |
-| `security.autoCsp` | Vite writes no inline scripts, so without `inlineCriticalCss: true` a policy without hashes can do: `<meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'none'; base-uri 'self'" />`. The plugin supports `ngCspNonce` |
+| `security.autoCsp` | Without a server and without `inlineCriticalCss: true`, no inline script is added to the page, and a policy without hashes can do: `<meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'none'; base-uri 'self'" />`. With a server, this policy leaves the pages without styles, those with `RenderMode.Client` too: see [ssr.md](ssr.md#what-has-no-equivalent) |
 | `optimization.fonts.inline` | The links to Google Fonts stay, and the browser loads them |
 | `prerender.routesFile`, `discoverRoutes` | See [ssr.md](ssr.md#what-has-no-equivalent) |
 
