@@ -30,7 +30,7 @@ add a plugin that the project does not need.
 | `styles` | A `<link rel="stylesheet" href="/src/styles.scss" />` for each one, in their order. A build makes one file of them. The `bundleName` is gone. `inject: false`: [plugins.md](plugins.md#stylesheets-with-inject-false) |
 | `scripts` | [Scripts](#scripts) |
 | `inlineStyleLanguage: "scss"` | `angular({ inlineStylesExtension: 'scss' })` |
-| `stylePreprocessorOptions.includePaths` | `css: { preprocessorOptions: { scss: { loadPaths: ['src/styles/shared'] } } }`, for Less `less: { paths: ['src/less'] }` (not compared). If a partial from there has a relative `url()`, Vite does not find that file. An alias with the name in the `@use` helps: `resolve: { alias: [{ find: /^fonts$/, replacement: resolve('src/styles/shared/_fonts.scss') }] }` |
+| `stylePreprocessorOptions.includePaths` | `css: { preprocessorOptions: { scss: { loadPaths: ['src/styles/shared'] } } }`, for Less `less: { paths: ['src/less'] }` (not compared). Vite does not find a relative `url()` in a partial from there. It does with an alias for the name in the `@use`: `resolve: { alias: [{ find: /^fonts$/, replacement: resolve('src/styles/shared/_fonts.scss') }] }` |
 | `stylePreprocessorOptions.sass.silenceDeprecations` | `css: { preprocessorOptions: { scss: { silenceDeprecations: ['import'] } } }` |
 | `define` | `define`, with the same values |
 | `fileReplacements` | `angular({ fileReplacements })` with `replace` and `with`, also for `.json` files |
@@ -268,8 +268,8 @@ Vite reads `.postcssrc.json`, and not `postcss.config.json`: rename that file. F
 Do not go to `@tailwindcss/vite` if stylesheets of components use `@apply`: the plugin does not see them, and the
 `@apply` stays in the CSS without a message.
 
-The CLI finds a `tailwind.config.js` (Tailwind 3) without a PostCSS config, Vite does not. It needs a
-`.postcssrc.json` with `tailwindcss` and `autoprefixer` as plugins, and both packages. This was not tried.
+The CLI finds a `tailwind.config.js` (Tailwind 3) without a PostCSS config, Vite does not. It needs a `.postcssrc.json`
+with `{ "plugins": { "tailwindcss": {} } }`, and no `autoprefixer`: Vite adds the prefixes.
 
 ## Web workers
 
@@ -366,5 +366,10 @@ fails, the output folder has only the public files.
 | `Cannot use import statement outside a module` in dev | A web worker without `{ type: 'module' }`, see [build](#build) |
 | `JIT compiler unavailable`, in a web worker of a build | [Web workers](#web-workers) need plugins of their own |
 | The proxy answers with `index.html`, or the backend gets the old path | Globs and `pathRewrite` do nothing in Vite, without a word: [proxy](#proxy) |
+| Sass: `Can't find stylesheet to import` for a package, or `… is not exported under the conditions ["sass", …` | Vite goes by the `exports` of the package, and the CLI also finds files that they do not name. An alias: `{ find: /^@acme\/theme\/core\//, replacement: resolve('node_modules/@acme/theme/core') + '/' }`, or for the package itself `{ find: /^@acme\/theme$/, replacement: resolve('node_modules/@acme/theme/_index.scss') }`. If scripts import that name too, take `loadPaths: ['node_modules']`, which does not find a relative `url()` in it |
+| `Module "constants" has been externalized for browser compatibility`, imported by a stylesheet | A partial of `includePaths` has the name of a module of Node.js. The CSS is right. An alias as in [build](#build) ends the warning |
+| A font or an image of a stylesheet is missing, and Vite said `didn't resolve at build time` | A relative `url()` in a partial that Vite did not load itself: the alias for `includePaths` in [build](#build) |
+| CSS rules are missing, without a message | `@use './components'` next to a file `_components.scss` and a folder `components/`: Sass takes the file, Vite the folder. Write `'./components.scss'`, or for a package an alias: `{ find: /([\\/]styles[\\/])components$/, replacement: '$1_components.scss' }`. The folders of such pairs: `find src -name '_*.scss' \| sed 's#_\([^/]*\)\.scss$#\1#' \| xargs ls -d 2>/dev/null` |
+| Two builds of the same sources have one `.js.map` that differs | Vite 8.3 and older, if a file such as a font is part of the build. Update to 8.4 |
 | Many warnings about `"use client"` | `build: { rolldownOptions: { checks: { moduleLevelDirective: false } } }` |
 | `assets/` has big `*.worker-*.js` files | Vite also bundles the web workers of packages. A page loads them only when it starts them |

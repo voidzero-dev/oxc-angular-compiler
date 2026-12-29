@@ -289,6 +289,10 @@ With a theme of Angular Material, or `light-dark()` in the styles, add
 rewrites `light-dark()`, and a dark mode that the app switches on stays light in the build. If no stylesheet
 sets `color-scheme`, both colours are lost.
 
+If a build stops with `[lightningcss minify]`, the CSS has a mistake that the CLI lets through. Correct it if
+you can: `css: { lightningcss: { errorRecovery: true } }` makes it a warning, but the rule can lose more than the
+mistake then.
+
 An app with NgModules can get a third bigger, since all that an NgModule imports stays in it.
 
 ### The options of `angular.json`
@@ -303,7 +307,7 @@ An app with NgModules can get a third bigger, since all that an NgModule imports
 | `configurations`, `ng build -c staging` | `vite build --mode staging`                                                                                                                                         |
 | `define`                                | `define`                                                                                                                                                            |
 | `inlineStyleLanguage`                   | `angular({ inlineStylesExtension: 'scss' })`                                                                                                                        |
-| `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`                                                                                                                            |
+| `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`. A relative `url()` from there needs [an alias](skills/migrate-from-angular-cli/references/angular-json.md#build)          |
 | `baseHref`                              | `<base href="%BASE_URL%" />` and `vite build --base=/shop/`                                                                                                         |
 | `proxyConfig`                           | `server.proxy`. Vite knows no globs, and `pathRewrite` is `rewrite`                                                                                                 |
 | `server`, `ssr`, `outputMode`           | A server environment and `angular({ outputMode })`, see [the config](skills/migrate-from-angular-cli/references/ssr.md#config)                                      |
