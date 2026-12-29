@@ -728,7 +728,8 @@ interface PluginOptions {
   ssrEntry?: string
   // Give @angular/ssr the client CSS in the SSR manifest, so it inlines the
   // critical CSS of each server-rendered page (default: true, like the
-  // Angular CLI's production builds; see below)
+  // Angular CLI's production builds; see below). In an app without a server,
+  // true inlines it into its pages, with the package beasties (default: not)
   inlineCriticalCss?: boolean
   // What a build prerenders, like the Angular CLI's `outputMode`: see
   // "Prerendering" below (default: the `RenderMode.Prerender` routes)
@@ -977,6 +978,27 @@ follows the `@angular/ssr` installed for the server file that creates the
   CSS files as for 19 to 22.1, and `index.csr.html` gets no critical CSS; when it
   cannot load the beasties of a 22.2+, no page gets any. Both warn.
 - `inlineCriticalCss: false` turns it off.
+
+### Critical CSS in an app without a server
+
+The production builds of the Angular CLI also inline the critical CSS of an
+`index.html` that the browser renders: the CSS for what is in the file itself,
+such as a loading screen. For the same with Vite, install `beasties`, which the CLI
+uses, and set the option:
+
+```bash
+npm install --save-dev beasties
+```
+
+```ts
+angular({ inlineCriticalCss: true })
+```
+
+`vite build` then does it for each HTML page. The page has an inline `<style>` and
+an inline script for its stylesheets: under a Content Security Policy that blocks
+them, it needs `ngCspNonce`, as above, or `html.cspNonce` of Vite. An app has a
+server if it has an environment for one, or the file `src/main.server.ts`
+(`ssrEntry`).
 
 ### zone.js and `async`/`await`
 

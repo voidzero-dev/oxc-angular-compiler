@@ -64,6 +64,7 @@ add a plugin that the project does not need.
 | `statsJson` | Vite does not write that file |
 | `optimization: false` | `build: { minify: false }`; for a build in development mode see [configurations](#configurations) |
 | `optimization.styles.minify` | `build: { cssMinify: false }` |
+| `optimization.styles.inlineCritical` | On by default in production builds of the CLI, also if `angular.json` does not name it. App without a server: `npm i -D beasties`, `angular({ inlineCriticalCss: true })`. With a server it is on, unless `inlineCriticalCss: false` |
 | `extractLicenses` | On by default in the CLI, also if `angular.json` does not name it. `build: { license: { fileName: '3rdpartylicenses.txt' } }`. The file is in `outDir`, the CLI has it one folder above |
 | `subresourceIntegrity` | `npm i -D vite-plugin-sri3`, and `sri()` as the last plugin |
 | `crossOrigin` | Vite writes `crossorigin` on its tags, the CLI does not by default. To change it: `{ name: 'cross-origin', enforce: 'post', transformIndexHtml: { order: 'post', handler: (html) => html.replaceAll(' crossorigin ', ' ') } }` |
@@ -117,8 +118,7 @@ extension. So look at the content, not at the status, when you check an asset.
 | Option | What to do |
 | --- | --- |
 | `budgets` | `build.chunkSizeWarningLimit` only warns. For `initial` there is a [plugin](#budgets) that can fail the build; for the other types there is nothing |
-| `security.autoCsp` | Vite writes no inline scripts, so a policy without hashes can do: `<meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'none'; base-uri 'self'" />`. The plugin supports `ngCspNonce` |
-| `optimization.styles.inlineCritical` | Nothing for a page that the browser renders. Pages from the server have it (`inlineCriticalCss` of the plugin) |
+| `security.autoCsp` | Vite writes no inline scripts, so without `inlineCriticalCss: true` a policy without hashes can do: `<meta http-equiv="Content-Security-Policy" content="script-src 'self'; object-src 'none'; base-uri 'self'" />`. The plugin supports `ngCspNonce` |
 | `optimization.fonts.inline` | The links to Google Fonts stay, and the browser loads them |
 | `prerender.routesFile`, `discoverRoutes` | See [ssr.md](ssr.md#what-has-no-equivalent) |
 

@@ -252,6 +252,9 @@ export interface PluginOptions {
    * inline scripts and styles, put `ngCspNonce` on the app root (22.2+: the plugin passes the nonce
    * of the built `index.html` as `nonce`; before 22.2, `@angular/ssr` reads it from each rendered
    * page), or set this to `false`; otherwise the stylesheets stay `media="print"`.
+   *
+   * An app without a server gets it only with `true`: a build then inlines the critical CSS of its
+   * HTML pages, for which the project needs the package `beasties`.
    */
   inlineCriticalCss?: boolean
 

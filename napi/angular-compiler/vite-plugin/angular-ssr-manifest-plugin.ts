@@ -21,7 +21,7 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
@@ -64,7 +64,9 @@ import {
   inlinedCss,
   linkedCssFiles,
   linkedCssMedia,
+  type PageOptions,
   PLANS_KEEP_MEDIA,
+  projectBeasties,
   rebaseCssUrls,
   withoutInlinedCss,
 } from './critical-css.js'
@@ -330,12 +332,12 @@ async function csrCriticalCss(
   support: CriticalCssSupport | undefined,
   page: string,
   css: readonly CssFile[],
-  base: string,
+  options: PageOptions,
   warn: (message: string) => void,
 ): Promise<Insertions> {
   if (!support || support.shape === 'none' || !support.beasties) return []
   try {
-    return await inlinedCss(pageText(page), css, base, support.beasties, warn)
+    return await inlinedCss(pageText(page), css, options, support.beasties, warn)
   } catch (error) {
     warn(`could not inline the critical CSS of index.csr.html: ${String(error)}`)
     return []
@@ -514,6 +516,8 @@ export interface SsrManifestPluginOptions {
   /**
    * Give @angular/ssr the client CSS, so it inlines the critical CSS of each
    * rendered page (default: true, as the Angular CLI's production builds).
+   * `true` also inlines it into the pages of an app without a server, with the
+   * beasties of the project.
    */
   inlineCriticalCss?: boolean
   /**
@@ -949,6 +953,19 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
     return result
   }
 
+  const pageOptions = (page?: string): PageOptions => ({
+    base: resolvedConfig.base,
+    page,
+    cspNonce: resolvedConfig.html?.cspNonce,
+  })
+  /**
+   * Whether the app has a server, in this build or another one. Its pages have their critical CSS
+   * from there.
+   */
+  const hasServer = () =>
+    existsSync(ssrEntryPath) ||
+    Object.values(resolvedConfig.environments).some(({ consumer }) => consumer === 'server')
+
   // The event dispatch contract of the @angular/core of each server entry.
   const eventDispatchContracts = new Map<string, Promise<string | undefined>>()
   const eventDispatchContract = (entry: string, warn: (message: string) => void) => {
@@ -1060,6 +1077,21 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           return
         }
         if (environment?.config.consumer !== 'client') return
+        if (options.inlineCriticalCss === true && !hasServer()) {
+          const css = bundleCss(bundle)
+          for (const page of bundlePages(bundle)) {
+            const html = pageText(sourceText(page.source))
+            const added = await inlinedCss(
+              html,
+              css,
+              pageOptions(page.fileName),
+              () => projectBeasties(resolvedConfig.root),
+              (message) => this.warn(message),
+            )
+            if (added.length) page.source = insertAll(html, added)
+          }
+          return
+        }
         const isApp = isAppClient(environment)
         let asset = bundle['index.html'] ?? bundle[clientPageFile(environment.config)]
         if (!asset && isApp) {
@@ -1365,14 +1397,13 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           if (serverBuild) serverBuild.manifest = { entry, id }
           const page = indexHtmlContent || ''
           const support = await detectSupport(entry, warn)
-          const { base } = resolvedConfig
-          const csrCss = await csrCriticalCss(support, page, indexCss, base, warn)
+          const csrCss = await csrCriticalCss(support, page, indexCss, pageOptions(), warn)
           if (serverBuild) serverBuild.csrCss = csrCss
           appManifest = generateAppManifestCode({
             ssrEntryImport,
             baseHref,
             indexHtmlContent: page,
-            criticalCss: criticalCssCode(support, page, indexCss, base, warn),
+            criticalCss: criticalCssCode(support, page, indexCss, resolvedConfig.base, warn),
             csrCss,
             eventDispatchContract: await eventDispatchContract(entry, warn),
             entryPoints: clientEntryPoints,
@@ -1559,7 +1590,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         const support = entry === undefined ? undefined : await detectSupport(entry, warn)
         // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
         const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
-        const csrCss = await csrCriticalCss(support, page, css, resolvedConfig.base, warn)
+        const csrCss = await csrCriticalCss(support, page, css, pageOptions(), warn)
         const csr = insertionsCode(csrInsertions(page, csrCss))
         const contract = insertionsCode(
           contractInsertions(

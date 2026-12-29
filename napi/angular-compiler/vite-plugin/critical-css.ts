@@ -124,9 +124,23 @@ async function importBeasties(file: string): Promise<Beasties> {
   return 'default' in loaded ? loaded.default : loaded
 }
 
-/** The class of the beasties with this package.json. */
+/** The class of the beasties that the package with this package.json gets, or of itself. */
 function loadBeasties(packageJson: string): Promise<Beasties> {
   return importBeasties(createRequire(packageJson).resolve('beasties'))
+}
+
+/** Loads the beasties of the project, for the pages of an app without a server. */
+export async function projectBeasties(root: string): Promise<Beasties> {
+  // Yarn's Plug'n'Play has no `node_modules`, and says itself what is missing.
+  const packageJson = process.versions['pnp']
+    ? join(root, 'package.json')
+    : findPackageJson('beasties', root)
+  if (packageJson) return loadBeasties(packageJson)
+  throw new Error(
+    '`inlineCriticalCss: true` needs the package `beasties` for an app without a server, and it is ' +
+      `not installed in ${root}. Install it, for example with \`npm install --save-dev beasties\`, ` +
+      'or remove the option.',
+  )
 }
 
 /** The attribute and script with which beasties 0.5.4 and later loads a stylesheet that waits. */
@@ -135,6 +149,15 @@ const DEFERRED_LINK = `<link media="print" ${DEFERRED}="`
 const DEFERRED_SCRIPT =
   `document.querySelectorAll('link[${DEFERRED}]').forEach(function(l){` +
   `l.media=l.getAttribute('${DEFERRED}');l.removeAttribute('${DEFERRED}')})`
+
+export interface PageOptions {
+  /** Vite's `base`. */
+  base: string
+  /** The path at which the page is served (default: `index.html`). */
+  page?: string
+  /** Vite's `html.cspNonce`, for a page without `ngCspNonce`. */
+  cspNonce?: string
+}
 
 /**
  * What to insert into a page that the browser renders, so that it has its critical CSS and does not
@@ -148,7 +171,7 @@ const DEFERRED_SCRIPT =
 export async function inlinedCss(
   html: string,
   css: readonly CssFile[],
-  base: string,
+  { base, page = 'index.html', cspNonce }: PageOptions,
   beasties: () => Promise<Beasties>,
   warn: (message: string) => void,
 ): Promise<Insertions> {
@@ -172,7 +195,7 @@ export async function inlinedCss(
     )
     // Its link stays as it is.
     if (scoped.reason !== undefined) return
-    const rebased = rebaseCssUrls(scoped.css, fileName)
+    const rebased = rebaseCssUrls(scoped.css, posix.relative(posix.dirname(page), fileName))
     // Nothing that looks like a tag of its element: `\/` and `\s` are `/` and `s` in CSS.
     links.push({ start, end, media, css: rebased.replace(/<(?=\/?style)/gi, '<\\') })
   })
@@ -180,7 +203,7 @@ export async function inlinedCss(
 
   // Each stylesheet as an element, which beasties reduces to the rules that match the page.
   const marker = (index: number) => `<!--oxc-critical-css-${index}-->`
-  const page = insertAll(
+  const marked = insertAll(
     html,
     links.map(({ start, css }, i) => [start, `${marker(i)}<style>${css}</style>`]),
   )
@@ -191,9 +214,9 @@ export async function inlinedCss(
     inlineFonts: true,
     logLevel: 'warn',
     logger: { warn, error: warn, info() {}, debug() {}, trace() {} },
-  }).process(page)
+  }).process(marked)
 
-  const nonce = findNonce(html)
+  const nonce = findNonce(html) ?? cspNonce
   const attribute = nonce ? ` nonce="${escapeAttribute(nonce)}"` : ''
   const added = links.flatMap(({ start, end, media }, i): [number, string][] => {
     const from = reduced.indexOf(marker(i)) + marker(i).length
