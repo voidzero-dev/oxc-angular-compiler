@@ -41,7 +41,7 @@ async function compile(options: PluginOptions, source: string, file = 'a.ts') {
     warn: ({ message }: { message: string }) => void warnings.push(message),
     addWatchFile() {},
   }
-  const result = await plugin.transform.handler.call(context as any, source, file)
+  const result = await plugin.transform.handler.call(context as any, source, file, {} as any)
   return { code: (result as { code: string } | undefined)?.code, errors, warnings }
 }
 

@@ -47,6 +47,7 @@ async function transform(options: PluginOptions = {}): Promise<string> {
     } as any,
     COMPONENT_SOURCE,
     'app.component.ts',
+    {} as any,
   )
 
   if (!result || typeof result !== 'object' || !('code' in result)) {

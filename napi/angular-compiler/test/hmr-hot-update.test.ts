@@ -227,6 +227,7 @@ async function transformComponent(plugin: Plugin, id = componentPath) {
     } as any,
     COMPONENT_SOURCE,
     id,
+    {} as any,
   )
   return watched
 }
@@ -365,6 +366,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       originalSource,
       multiComponentPath,
+      {} as any,
     )
 
     // Edit only FirstComponent's template: the rest of the file is as it was,
@@ -409,6 +411,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiComponentPath,
+      {} as any,
     )
 
     // Trigger a hot update so both components are queued in pendingHmrUpdates.
@@ -452,6 +455,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       scopedPath,
+      {} as any,
     )
 
     writeFileSync(scopedPath, source.replace('<p>S</p>', '<p>S!</p>'))
@@ -486,6 +490,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       percentPath,
+      {} as any,
     )
 
     writeFileSync(percentPath, source.replace('<p>P</p>', '<p>P!</p>'))
@@ -522,6 +527,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiStylesPath,
+      {} as any,
     )
 
     // Edit only YComponent's styles.
@@ -567,6 +573,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiUrlPath,
+      {} as any,
     )
 
     // Edit just first.component.html, which only FirstComponent has.
@@ -605,6 +612,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       originalSource,
       stalePath,
+      {} as any,
     )
 
     // Trigger an HMR-eligible edit so a pending entry is queued for both
@@ -626,6 +634,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       reducedSource,
       stalePath,
+      {} as any,
     )
 
     const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
@@ -662,6 +671,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       originalSource,
       stalePath,
+      {} as any,
     )
 
     writeFileSync(stalePath, originalSource.replace('<keep/>', '<keep-edited/>'))
@@ -678,6 +688,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       reducedSource,
       stalePath,
+      {} as any,
     )
 
     const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
@@ -709,6 +720,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiReloadPath,
+      {} as any,
     )
 
     // Change a class member, NOT the template/styles. The stripped form will
@@ -786,6 +798,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       mixedPath,
+      {} as any,
     )
 
     writeFileSync(mixedPath, source.replace('<div>Widget</div>', '<div>Widget Edited</div>'))
@@ -830,6 +843,7 @@ describe('pendingHmrUpdates race condition', () => {
         { error() {}, warn() {}, addWatchFile() {} } as any,
         source,
         path,
+        {} as any,
       )
 
       writeFileSync(
@@ -874,6 +888,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
 
     writeFileSync(path, source.replace(edited, '<div>Edited</div>'))
@@ -1201,6 +1216,7 @@ describe('handleHotUpdate for a templateUrl shared across component files - Issu
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
   }
 
@@ -1434,6 +1450,7 @@ describe('handleHotUpdate for a resource used in two decorator roles - Issue #45
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
   }
 
@@ -1616,6 +1633,7 @@ describe('@ng/component endpoint resolves the template per class', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
   }
 
@@ -1901,6 +1919,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )) as { code: string } | undefined
   }
 
@@ -3962,6 +3981,7 @@ describe('a template edited while its component fails to compile', () => {
         { error() {}, warn() {}, addWatchFile() {} } as any,
         code,
         component,
+        {} as any,
       )) as { code: string } | undefined
     }
 
@@ -4011,6 +4031,7 @@ describe('a component without HMR code', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       component,
+      {} as any,
     )) as { code: string }
     expect(code).toContain('Beside_HmrLoad')
     expect(code).not.toContain('InNamespace_HmrLoad')

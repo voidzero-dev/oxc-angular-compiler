@@ -1106,7 +1106,7 @@ export class A {
         build: { sourcemap: true },
       })
       expect(assets.filter((file) => file.endsWith('.svg'))).toHaveLength(1)
-      expect(map!.sources.filter((source) => !source.endsWith('main.ts'))).toEqual([])
+      expect(map!.sources.filter((source) => !source!.endsWith('main.ts'))).toEqual([])
       expect(map!.sourcesContent).toHaveLength(1)
       expect(map!.sourcesContent![0]).toBe(files['main.ts'])
     }

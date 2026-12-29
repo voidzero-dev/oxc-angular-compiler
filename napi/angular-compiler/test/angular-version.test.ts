@@ -128,6 +128,7 @@ async function transform(options: PluginOptions, root: string): Promise<string> 
       } as any,
       SOURCE,
       normalizePath(join(root, 'src/app.component.ts')),
+      {} as any,
     )
     return (result as { code: string }).code
   } catch (error) {

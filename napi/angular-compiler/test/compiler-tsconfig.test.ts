@@ -104,6 +104,7 @@ async function transform(plugin: Plugin, file: string, code: string) {
     } as any,
     code,
     normalizePath(file),
+    {} as any,
   )) as { code: string } | undefined
   return { code: result?.code ?? '', errors, warnings }
 }

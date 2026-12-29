@@ -77,6 +77,7 @@ async function transformWithAutoMinify(
     } as any,
     COMPONENT_SOURCE,
     'app.component.ts',
+    {} as any,
   )
 
   if (!result || typeof result !== 'object' || !('code' in result)) {
@@ -110,6 +111,7 @@ async function transformWithAutoMinifyFromTransformContext(resolvedBuild: {
     } as any,
     COMPONENT_SOURCE,
     'app.component.ts',
+    {} as any,
   )
 
   if (!result || typeof result !== 'object' || !('code' in result)) {
@@ -150,6 +152,7 @@ async function transformWithAutoMinifyFromOutputOptions(
     } as any,
     COMPONENT_SOURCE,
     'app.component.ts',
+    {} as any,
   )
 
   if (!result || typeof result !== 'object' || !('code' in result)) {
@@ -218,6 +221,7 @@ describe('@oxc-angular/vite decorator pre-check', () => {
       } as any,
       source,
       'app.component.ts',
+      {} as any,
     )
     return result && typeof result === 'object' && 'code' in result
       ? (result.code as string)
@@ -272,6 +276,7 @@ export class AppComponent {
       } as any,
       source,
       'app.component.ts',
+      {} as any,
     )
 
     expect(reported).toEqual([
