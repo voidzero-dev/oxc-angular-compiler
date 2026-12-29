@@ -12,8 +12,8 @@ A high-performance, Rust-based Angular compiler for Node.js. Provides both a sta
   `typeCheck` of the Vite plugin
 - **Cross-file elision** - Type-only import and export detection and removal
 - **Follows ngtsc** - Output and errors are compared with those of `@angular/compiler-cli`
-- **Migration** - [A guide](#migrating-from-the-angular-cli) for projects of the Angular CLI, and a
-  skill that lets a coding agent do it
+- **Migration** - [A guide](#migrating-from-the-angular-cli) for projects of the Angular CLI, with a
+  skill that lets a coding agent do it, and [one for users of 0.0.x](#upgrading-from-00x)
 
 ## Installation
 
@@ -64,7 +64,134 @@ const result = await transformAngularFile(sourceCode, 'app.component.ts', {
 const template = await compileTemplate('<div>{{ title }}</div>', 'AppComponent', 'app.component.ts')
 ```
 
+## Upgrading from 0.0.x
+
+0.1.0 reports mistakes that 0.0.x let through, compiles the styles of components as Vite does other CSS, and does
+more for server-side rendering. Most projects are done after the five steps. If yours has
+[server-side rendering](#server-side-rendering) or [is a library](#libraries-and-the-low-level-api), read that
+section too.
+
+### Steps for every project
+
+1. Commit your work, and install the new version by its number. `^0.0.48` does not include it, and pnpm 11 and 12
+   skip a version that is less than a day old unless you name it:
+
+   ```bash
+   npm install -D @oxc-angular/vite@^0.1.0
+   # or
+   pnpm add -D @oxc-angular/vite@^0.1.0
+   ```
+
+2. Remove `angularVersion` from `angular()` in the Vite config: the plugin takes the version that is installed.
+   Many configs have `{ major: 21, minor: 0, patch: 0 }` from an old example. With Angular 22, that now stops the
+   dev server and the build with "requires Angular version 22.0.0 or newer".
+
+3. List the mistakes before you build, with the tsconfig of the app and the one of the specs:
+
+   ```bash
+   npx oxc-ngc -p tsconfig.app.json
+   npx oxc-ngc -p tsconfig.spec.json
+   ```
+
+   No output means no mistakes. But with `"files": []`, as in the `tsconfig.json` of `ng new`, nothing is checked.
+   - `NG4…`: Fix the tsconfig, and run the command again. These errors hide all others.
+   - Other codes up to `NG6…`: Fix them, since a build can fail with them now. [The table](#errors-and-warnings) has
+     the most likely ones.
+   - `TS…` and `NG8…`: Type errors, which fail a build only with [`typeCheck`](#type-errors-in-the-vite-plugin). If you
+     can't fix them all now, go on: a `TS…` can hide other codes, but the next step finds those too.
+
+4. Build the project and run the tests. This also finds what `oxc-ngc` does not look at: errors in Sass and Less,
+   and libraries that need a newer Angular.
+
+5. Look at the built app with `npx vite preview`, or start the built server if you have one. Check the console of the
+   browser, and the colours and images: [the styles of components](#styles-of-components) can change without a message.
+
+### Errors and warnings
+
+Mistakes in classes come up mostly in spec and story files. No option turns the errors off.
+
+| Message                                                                                     | What to do                                                                                                                                                                   |
+| ------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| NG2001: `@Component is missing a template`                                                  | Add `template: ''`                                                                                                                                                           |
+| NG5002 for syntax that worked, such as `n++`                                                | Your Angular does not have it yet: `++` needs 22.3, `x => y` 21.2, `...` 21.1, `+=` 20.1, `**` 20.0, and a template literal 19.2. Update Angular, or write it in another way |
+| NG6007: `declared by more than one NgModule`                                                | Declare and export the class in one NgModule, and import that in the others. In a spec, see below                                                                            |
+| NG2010: `'imports' is only valid on a component that is standalone`                         | Remove `imports`: the NgModule of the component has them. Or remove `standalone: false`                                                                                      |
+| NG6008: `is standalone, and cannot be declared in an NgModule`                              | Move the class from `declarations` to `imports`                                                                                                                              |
+| NG2005, NG2006, NG2007: a class has no Angular decorator                                    | Add `@Injectable()` to a service, and `@Directive()` to a base class of components                                                                                           |
+| NG1010: a wrong value in a decorator (TS2345 in `oxc-ngc`)                                  | For example, write `@HostListener('click', ['$event'])`, not `'$event'`                                                                                                      |
+| `Failed to preprocess style`                                                                | Fix the Sass or Less. 0.0.x printed this too, but went on and shipped the source as CSS                                                                                      |
+| NG4002 to NG4005                                                                            | Fix `angularCompilerOptions` in the tsconfig. The message names the options                                                                                                  |
+| Warning: `tsconfig.json sets …, but the plugin's … option is …`                             | You can leave it: 0.0.x ignored the value too. To use it, give `angular()` the option of that name. That can change the output                                               |
+| `requires Angular version … or newer`                                                       | See step 2. If you did that, update Angular, or use an older version of the library                                                                                          |
+| In the browser: `JIT compiler unavailable` or `needs to be compiled using the JIT compiler` | The app compiles templates at run time, and `platformBrowserDynamic()` no longer loads the compiler. Make `import '@angular/compiler'` the first line of `src/main.ts`       |
+
+For NG6007 in specs, one test module takes the place of the NgModule in each test, and of `imports: [TestModule]`:
+
+```typescript
+// Before, in each `it`: @NgModule({ declarations: [Card] }) class TestModule {}
+beforeEach(() => {
+  TestBed.configureTestingModule({ declarations: [Card] })
+})
+```
+
+### Styles of components
+
+- **`light-dark()`:** A build now rewrites it for older browsers, as it did before in global styles. A dark mode that
+  the app switches on then stays light, or both colours are lost. To keep it, set `build.cssTarget` to
+  `['chrome123', 'edge123', 'firefox120', 'safari17.5']`.
+- **Inline `styles` and `<style>` in templates:** They now go through your PostCSS config, and through Sass or Less if
+  `inlineStylesExtension` is set. If you have one of these, look at the components with such styles.
+- **Relative `url()`:** The file next to the stylesheet is now found, and is part of the build. Copies in `public`
+  that you made for this can go. A file that is only in `public` still works, with a warning in the build.
+
+### Server-side rendering
+
+- `vite` now renders the pages with `src/server.ts`, if that is the input of a server environment. Code that needs
+  the browser fails there, for example with `localStorage is not defined` in the terminal. Move it into
+  `afterNextRender()`, or [set the input for builds only](#srcserverts-in-the-dev-server) to render as before.
+- A build now writes the pages of routes with `RenderMode.Prerender`, which the server of 0.0.x answered with a 404.
+  If `/` is one of them, the fallback page for a static host is `index.csr.html`. An error in the app fails the build:
+  "An error occurred while prerendering route". If a page needs something that the build can't reach, such as an API,
+  set `angular({ prerender: false })`: the server then renders these routes on request.
+- Angular and the packages that depend on it are now linked and bundled into the server. You can remove
+  `import '@angular/compiler'` from `src/server.ts`, and these packages from `ssr.noExternal`. A package that Node.js
+  should load itself goes into `ssr.external`.
+
+### Libraries and the low-level API
+
+With `compilationMode: 'partial'`, compare the package with your last release, and try it in an app before you publish
+it. Expect minified styles, `isStandalone: true`, more details in `dependencies`, and in a `vite build` the code
+behind `ngDevMode`. With `light-dark()`, a `vite build` needs the `build.cssTarget` above.
+
+A build can also fail with NG3003: a template uses a class whose file imports the component's file. Move the code that
+both files need to a third one. If the class injects the component, let it inject an `InjectionToken` instead, which
+the component provides with `useExisting: forwardRef(() => …)`.
+
+If you call `@oxc-angular/vite/api` yourself:
+
+- Read `warnings` as well as `errors`. A `selector` that comes from another file, for example, is only a warning now.
+- Write `encapsulation: 'Emulated'`, not `'emulated'`. Unknown values of `encapsulation`, `changeDetection` and
+  `compilationMode` throw, and in TypeScript a `string` does not fit any more: declare them as `TransformOptions`.
+- If you convert `start` and `end` of an error from bytes, remove that: they are indexes of the string now.
+- `extractComponentMetadataSync` leaves out a `changeDetection` that is not set.
+- With `jit: true`, resolve `angular:jit:style:inline;<base64>`, as you do with `angular:jit:style:file;`.
+
+### From a version before 0.0.48, and back
+
+- Step 3 can list more errors, such as NG5002 for `<div />` or `(click)=""` in a template, and NG2003 for a
+  constructor parameter whose class is imported with `import type`.
+- Before 0.0.47, `fileReplacements` did nothing for a file such as `environment.ts`. Now it works, also in the dev
+  server. For builds only, set it when the `mode` of `defineConfig(({ mode }) => ({ … }))` is `'production'`.
+- Since 0.0.48, the pages of a server have inline critical CSS, see [the notes on CSP](#critical-css-in-ssr).
+- The [changelog](https://github.com/voidzero-dev/oxc-angular-compiler/blob/main/CHANGELOG.md) has the rest.
+
+To go back, undo your changes from this guide, above all the removed copies of images, and install the version that you
+had, for example `@oxc-angular/vite@0.0.48`. Please
+[open an issue](https://github.com/voidzero-dev/oxc-angular-compiler/issues) with the message and the code it is about.
+
 ## Migrating from the Angular CLI
+
+If your project already has `@oxc-angular/vite` 0.0.x, go to [Upgrading from 0.0.x](#upgrading-from-00x) instead.
 
 For Angular 19 and later. The code of the app stays as it is. `ng generate` and `ng update` go on
 working, so `angular.json` stays too. Until you remove `@angular/build`, `ng build` and `ng test` work

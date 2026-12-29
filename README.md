@@ -22,6 +22,8 @@ A high-performance Angular template compiler written in Rust, leveraging the [Ox
   projects of the Angular CLI, and a
   [skill](napi/angular-compiler/skills/migrate-from-angular-cli/SKILL.md) that lets a coding agent do
   it
+- **Upgrading** - [What to do](napi/angular-compiler/README.md#upgrading-from-00x) when you come from
+  version 0.0.x
 
 ## Installation
 
