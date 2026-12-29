@@ -9,6 +9,7 @@ import {
   mkdtempSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -318,6 +319,22 @@ describe('the dev server', () => {
       edit(file, text)
       await vi.waitFor(() => expect(told().sort()).toEqual(ids), 10_000)
     }
+  })
+
+  // On macOS, the watcher tells of the old name as if the file was edited.
+  it('watches a file by its new name if only the case of that changed', async () => {
+    const { edit, server, load, path, told } = await start()
+    const watched = vi.spyOn(server.watcher, 'add')
+    expect(await load('/style.ts')).toContain('left: 1px')
+    expect(watched).toHaveBeenCalledWith(path('app.scss'))
+    if (links.delete(path('App.scss'))) rmSync(path('App.scss'))
+    renameSync(path('app.scss'), path('App.scss'))
+    standIn(path('app.scss'), path('App.scss'))
+    edit('app.scss', '.a { left: 2px }')
+    await vi.waitFor(() => expect(told()).toEqual(['style.ts@A']), 10_000)
+    watched.mockClear()
+    await load('/style.ts')
+    expect(watched).toHaveBeenCalledWith(path('App.scss'))
   })
 
   it('starts again for a tsconfig', async () => {

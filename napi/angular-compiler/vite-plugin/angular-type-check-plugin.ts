@@ -526,7 +526,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     change(file: string, event: string) {
       if (isClosed) return
       changed.add(file)
-      if (event !== 'update') names.forgetDirectories()
+      names.forgetDirectories()
       if (event === 'delete' && outside.delete(pathKey(file))) {
         // The watcher forgets it, and could only see it again in a directory that is still there.
         deleted.set(file, undefined)

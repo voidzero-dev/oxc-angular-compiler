@@ -90,7 +90,10 @@ export class FileNames {
     return [...(this.#names.get(keyOf(path)) ?? [])].filter((name) => name !== path)
   }
 
-  /** To be called when a file was created or deleted, or renamed, which is both. */
+  /**
+   * To be called for each event, as any can come with a new name: a watcher can tell of a file that is
+   * renamed only in its case as of an edit, and tells nothing of a new one next to the root.
+   */
   forgetDirectories(): void {
     this.#directories.clear()
   }

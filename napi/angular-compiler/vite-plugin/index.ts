@@ -1502,7 +1502,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // anything can preprocess one (see `compiledStyles`).
     startStyleCycle()
 
-    if (!isEdit) fileNames.forgetDirectories()
+    fileNames.forgetDirectories()
     for (const name of [normalizePath(file), ...fileNames.othersOf(file)]) {
       watchedFiles.delete(name)
       // The file's cached contents are stale, whatever its role now. A
