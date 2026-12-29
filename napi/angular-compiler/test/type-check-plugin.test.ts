@@ -716,7 +716,8 @@ describe('build that watches', () => {
     project.edit('src/app.ts', 'import', "import type { Name } from './name'\nimport")
     project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
     const { config } = buildConfig(project)
-    const watch = { chokidar: { usePolling: true } }
+    // Vite reads this one, and its types have only that of Rolldown, which it ignores.
+    const watch: object = { chokidar: { usePolling: true } }
     const watcher = await build({ ...config, build: { ...config.build, watch } })
     const { ends } = follow(watcher as Rolldown.RolldownWatcher)
     await ends()
@@ -882,7 +883,9 @@ describe('build that watches', () => {
     let rounds = 0
     const generator: Plugin = {
       name: 'generator',
-      buildStart: () => void rounds++,
+      buildStart() {
+        rounds++
+      },
       closeBundle() {
         rmSync(project.path('src/types'), { recursive: true, force: true, maxRetries: 5 })
         setTimeout(() => project.write('src/types/name.ts', 'export type Name = string'), 300)
@@ -921,8 +924,18 @@ describe('build that watches', () => {
         input: project.path(`src/${name}.ts`),
         cwd: project.root,
         external,
-        onLog: () => void errors++,
-        plugins: [{ name: 'count', buildStart: () => void rounds[name]++ }, plugins(project)],
+        onLog() {
+          errors++
+        },
+        plugins: [
+          {
+            name: 'count',
+            buildStart() {
+              rounds[name]++
+            },
+          },
+          plugins(project),
+        ],
         output: { dir: `dist/${name}` },
       })),
     )
