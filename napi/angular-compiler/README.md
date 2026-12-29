@@ -98,7 +98,8 @@ section too.
    - Other codes up to `NG6…`: Fix them, since a build can fail with them now. [The table](#errors-and-warnings) has
      the most likely ones.
    - `TS…` and `NG8…`: Type errors, which fail a build only with [`typeCheck`](#type-errors-in-the-vite-plugin). If you
-     can't fix them all now, go on: a `TS…` can hide other codes, but the next step finds those too.
+     can't fix them all now, go on: a `TS…` can hide other codes, but the next step finds those too. A `TS…` with
+     `unknown` in code that `ngc` accepts can be [a difference of TypeScript 7](#differences-from-ngc).
 
 4. Build the project and run the tests. This also finds what `oxc-ngc` does not look at: errors in Sass and Less,
    and libraries that need a newer Angular.
@@ -1335,12 +1336,13 @@ Some code is an error in TypeScript 7 and not before, or the other way around, a
 [list of its changes](https://github.com/microsoft/typescript-go/blob/main/CHANGES.md)
 says. Besides that:
 
-- **Generic classes in `inject`.** TypeScript 7 can infer `unknown` for the type arguments
-  of `inject(Config)` where TypeScript 5 and 6 infer `any`, for example if `Config<T>` has
-  a property `changed: (value: T) => void`. Then `inject(Config).value.x` is an error that
-  `ngc` does not have, and as in `ngc`, an error of TypeScript in the code of a project
-  keeps its templates from being checked. A type argument helps:
-  `inject<Config<any>>(Config)`.
+- **Generic classes in `inject`, `viewChild`, `contentChildren` and the like.** TypeScript 7
+  can infer `unknown` for the type arguments of `inject(Config)` where TypeScript 5 and 6
+  infer `any`, for example if `Config<T>` has a property `changed: (value: T) => void`.
+  Then `inject(Config).value.x` is an error that `ngc` does not have, and as in `ngc`, an
+  error of TypeScript in the code of a project keeps its templates from being checked. A
+  type argument helps: `inject<Config<any>>(Config)`,
+  `contentChildren<Toggle<any>>(Toggle)`.
 - **Texts.** Some messages of TypeScript have other words, and the members of a union or
   the properties of an object are listed in another order.
 - **Repeated and false reports.** With Angular 19.0 to 20.0, `ngc` repeats an error in the
