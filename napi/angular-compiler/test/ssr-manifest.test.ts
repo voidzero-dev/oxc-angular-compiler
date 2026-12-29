@@ -1831,24 +1831,29 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         })
 
         it('has the nonce of the page, and the media of the links', async () => {
-          const print = '<link rel="stylesheet" media="print" href="/assets/print.css">'
+          const all = '<link rel="stylesheet" href="/assets/print.css">'
           const wide = '<link media="(width &gt;= 1px)" href="/assets/print.css" rel="stylesheet">'
           // These stay as they are.
           const others =
+            // The page does not wait for these.
+            '<link rel="stylesheet" href="/assets/print.css" media=" PRINT ">' +
+            `<link rel="stylesheet" href="/assets/print.css" media="print" onload="this.media='all'">` +
+            '<link rel="stylesheet" href="/assets/print.css" onload="loaded()">' +
+            '<link rel="stylesheet" href="/assets/print.css" disabled>' +
             '<link rel="stylesheet" href="https://other.test/assets/print.css">' +
             '<link rel="stylesheet" href="/assets/missing.css">' +
             '<link rel="stylesheet" href="/assets/print.css" data-beasties-skip>' +
             '<!-- <link rel="stylesheet" href="/assets/print.css"> -->'
           const { app } = await manifest(newRoot(), {
             ...page(
-              `<head>${print}\r\n${wide}${others}</head><body ngcm><app-root ngCspNonce='a"&amp;b'>`,
+              `<head>${all}\r\n${wide}${others}</head><body ngcm><app-root ngCspNonce='a"&amp;b'>`,
             ),
             ...cssAsset('assets/print.css', 'a{content:"</style><style>"}'),
           })
           const nonce = ' nonce="a&quot;&amp;b"'
           const css = 'a{content:"<\\/style><\\style>"}'
           expect(await csr(app)).toBe(
-            `<head>${inlined(print, `@media print{${css}}`, 'print', nonce)}\n` +
+            `<head>${inlined(all, css, 'all', nonce)}\n` +
               `${inlined(wide, `@media (width >= 1px){${css}}`, '(width >= 1px)', nonce)}${others}</head>` +
               `<body ngcm><app-root ngCspNonce='a"&amp;b'><script${nonce}>${SCRIPT}</script>`,
           )
@@ -1913,18 +1918,18 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         })
 
         it.skipIf(!REAL_BEASTIES)('is what the real beasties finds in the page', async () => {
-          const print = '<link rel="stylesheet" href="./assets/print.css" media="print">'
+          const screen = '<link rel="stylesheet" href="./assets/screen.css" media="screen">'
           const { app, warnings } = await manifest(newRoot({ link: REAL_BEASTIES! }), {
-            ...page(CSS_PAGE.replace('</head>', `${print}</head>`)),
+            ...page(CSS_PAGE.replace('</head>', `${screen}</head>`)),
             ...cssAsset(
               'assets/index-abc.css',
               ':root{--a:1}.unused{color:red}app-root{background:url(a.png)}app-root .b{top:0}',
             ),
-            ...cssAsset('assets/print.css', '.unused{top:0}'),
+            ...cssAsset('assets/screen.css', '.unused{top:0}'),
           })
           expect(await csr(app)).toContain(
             inlined(LINK, ':root{--a:1}app-root{background:url(assets/a.png)}') +
-              inlined(print, '', 'print'),
+              inlined(screen, '', 'screen'),
           )
           expect(warnings).toEqual([])
         })

@@ -973,7 +973,9 @@ follows the `@angular/ssr` installed for the server file that creates the
   stylesheets stay `media="print"`: the page renders unstyled.
 - `index.csr.html` (served as is for `RenderMode.Client`) gets its critical CSS,
   which is that of the page before the app renders, when the server is built. It
-  has an inline script for its stylesheets, with the `ngCspNonce` of the page.
+  has an inline script for its stylesheets, with the `ngCspNonce` of the page. A
+  stylesheet that does not block the page stays as it is: one that is `disabled`,
+  or has `media="print"` or an `onload`.
 - When the build cannot find `@angular/ssr` from that file, it lists the
   CSS files as for 19 to 22.1, and `index.csr.html` gets no critical CSS; when it
   cannot load the beasties of a 22.2+, no page gets any. Both warn.

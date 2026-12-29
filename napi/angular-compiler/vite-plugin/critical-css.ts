@@ -182,12 +182,15 @@ export async function inlinedCss(
     if (name !== 'link' || rel.toLowerCase() !== 'stylesheet' || attrs.has('data-beasties-skip')) {
       return
     }
+    const media = decodeAttributeValue(attrs.get('media') ?? '').trim() || 'all'
+    // The page does not wait for these, and a script of its own may load them: the CSS of a
+    // disabled theme must not show, and `onload` may set `media` before the script below does.
+    if (/^print$/i.test(media) || attrs.has('disabled') || attrs.has('onload')) return
     const fileName = outDirFileName(decodeAttributeValue(attrs.get('href') ?? ''), base)
     const text = fileName && files.get(fileName)
     // Neither `<LINK` nor one that would end its `<noscript>`.
     const tag = html.slice(start, end)
     if (!text || !tag.startsWith('<link') || /<\/noscript/i.test(tag)) return
-    const media = decodeAttributeValue(attrs.get('media') ?? '').trim() || 'all'
     const scoped = cssForLinkMedia(
       text,
       media.toLowerCase() === 'all' ? undefined : [media],
