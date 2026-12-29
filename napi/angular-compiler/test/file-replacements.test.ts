@@ -25,6 +25,8 @@ vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => {
   return { ...original, pathKey: vi.fn(original.pathKey) }
 })
 
+const ignoresCase = existsSync(swapCase(tmpdir()))
+
 const roots: string[] = []
 // Newest first: a symlink goes before its target, which `rmSync` cannot remove once dangling.
 afterAll(() =>
@@ -422,6 +424,24 @@ describe('fileReplacements', () => {
     const code = await buildApp(other, { workspaceRoot: root, fileReplacements }, [], true)
     expect(code).toContain('PROD_ENVIRONMENT')
     expect(code).not.toContain('DEV_ENVIRONMENT')
+  })
+
+  // As if only Node is on a disk that ignores case, and not the project.
+  it.skipIf(ignoresCase)('keeps a file with the same name in another case', async () => {
+    const root = tempRoot()
+    writeFileSync(join(root, 'src/Environment.ts'), "export const other = 'OTHER_ENVIRONMENT'\n")
+    writeFileSync(
+      join(root, 'src/main.ts'),
+      "import { environment } from './environment'\nimport { other } from './Environment'\n" +
+        'console.log(environment, other)\n',
+    )
+    vi.mocked(pathKey).mockImplementation((path) => foldCase(normalizePath(path)))
+    onTestFinished(() => void vi.mocked(pathKey).mockReset())
+    for (const preserveSymlinks of [false, true]) {
+      const code = await buildApp(root, { fileReplacements }, [], preserveSymlinks)
+      expect(code).toContain('PROD_ENVIRONMENT')
+      expect(code).toContain('OTHER_ENVIRONMENT')
+    }
   })
 
   // On Windows, Vite can have `c:/app` for `C:/App`, or `Z:/app` for a network drive.

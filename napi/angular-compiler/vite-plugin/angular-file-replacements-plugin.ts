@@ -35,6 +35,8 @@ export function fileReplacementsPlugin(
   // matches, and the replacement gets the id Vite gives it when it is imported
   // directly (one module, not two). Built on first use, once files exist.
   const byPath = new Map<boolean, Map<string, string>>()
+  // The keys of that, by `pathKey`.
+  const ids = new Map<string, string>()
   const replacementsFor = (preserveSymlinks: boolean) => {
     let map = byPath.get(preserveSymlinks)
     if (!map) {
@@ -42,11 +44,12 @@ export function fileReplacementsPlugin(
       map = new Map()
       for (const [from, to] of Object.entries(replacements)) {
         const id = toId(to)
-        map.set(pathKey(toId(from)), id)
+        map.set(toId(from), id)
         // Also as written (through `workspaceRoot`), for an earlier resolver
         // that returns that spelling without asking Vite's resolver.
-        map.set(pathKey(normalizePath(from)), id)
+        map.set(normalizePath(from), id)
       }
+      for (const id of map.keys()) ids.set(pathKey(id), id)
       byPath.set(preserveSymlinks, map)
     }
     return map
@@ -55,8 +58,14 @@ export function fileReplacementsPlugin(
   // By the id of the replaced file, once for all that import it.
   const names = new Map<string, string>()
   const replacementFor = (id: string, preserveSymlinks: boolean) => {
-    const replacement = replacementsFor(preserveSymlinks).get(pathKey(id))
-    if (!replacement) return undefined
+    const map = replacementsFor(preserveSymlinks)
+    let replacement = map.get(id)
+    if (!replacement) {
+      const other = ids.get(pathKey(id))
+      // Another file, if only the disk of Node ignores case, and not that of the project.
+      if (!other || realPath(other) !== realPath(id)) return undefined
+      replacement = map.get(other)!
+    }
     let name = names.get(id)
     if (name === undefined) names.set(id, (name = nameLike(id, replacement, preserveSymlinks)))
     return name

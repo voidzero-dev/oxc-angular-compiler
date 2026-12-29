@@ -36,7 +36,7 @@ export class FileNames {
   readonly #names = new Map<string, Set<string>>()
   /** What `add` returned. */
   readonly #added = new Map<string, string>()
-  /** For each directory, its name on the disk and those in it, by their keys. */
+  /** For each directory, its name on the disk and those in it, by themselves and by their keys. */
   readonly #directories = new Map<string, { path: string; names: Map<string, string> }>()
   #ignoresCase: boolean | undefined
   #root = ''
@@ -123,7 +123,7 @@ export class FileNames {
     const end = path.lastIndexOf('/')
     const name = path.slice(end + 1)
     const directory = this.#read(path.slice(0, end))
-    return `${directory.path}/${directory.names.get(keyOf(name)) ?? name}`
+    return `${directory.path}/${directory.names.get(name) ?? directory.names.get(keyOf(name)) ?? name}`
   }
 
   #read(directory: string) {
@@ -142,6 +142,8 @@ export class FileNames {
         // It does not exist, or may not be read.
       }
       known = { path, names: new Map(names.map((name) => [keyOf(name), name])) }
+      // A disk that tells `a` from `A` has both, if only that of TypeScript ignores case.
+      for (const name of names) known.names.set(name, name)
       this.#directories.set(directory, known)
     }
     return known

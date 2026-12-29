@@ -51,6 +51,8 @@ vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => {
 
 beforeEach(() => void vi.mocked(readdirSync).mockClear())
 
+const isCaseIgnored = existsSync(swapCase(tmpdir()))
+
 /** Writes `files` into a new directory. The function has the path of a file there. */
 function createFiles(files: Record<string, string>) {
   const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'file-names-')))
@@ -123,6 +125,15 @@ describe('FileNames', () => {
     writeFileSync(path('src/new.html'), '')
     names.forgetDirectories()
     expect(names.add(path('src/New.html'))).toBe(path('src/new.html'))
+  })
+
+  // As if TypeScript is on another disk than the project.
+  it.skipIf(isCaseIgnored)('keeps two files that a disk tells apart', () => {
+    const path = createFiles({ 'Src/a.html': '', 'src/a.html': '', 'src/A.html': '' })
+    const names = ignoresCase()
+    for (const file of ['Src/a.html', 'src/a.html', 'src/A.html']) {
+      expect(names.add(path(file))).toBe(path(file))
+    }
   })
 
   it('does nothing on a disk that does not ignore case', () => {
