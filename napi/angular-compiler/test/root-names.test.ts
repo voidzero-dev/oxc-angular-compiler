@@ -230,6 +230,10 @@ describe('RootNames', () => {
     expect(names.byRoot('/home/Mono/apps/app/a.ts')).toBe('/home/link/apps/app/a.ts')
     expect(names.byRoot('/home/Mono/libs/b.ts')).toBe('/home/link/libs/b.ts')
     expect(names.byRoot('/home/other/c.ts')).toBe('/home/other/c.ts')
+    // The directory with the link is in another case.
+    const other = namesOf('/home/mono/link', '/home/Mono/app')!
+    expect(other.byRoot('/home/Mono/app/a.ts')).toBe('/home/mono/link/a.ts')
+    expect(other.byRoot('/home/Mono/libs/b.ts')).toBe('/home/mono/libs/b.ts')
   })
 
   it('lead to each other', () => {

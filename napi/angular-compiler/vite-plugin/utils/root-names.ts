@@ -28,18 +28,11 @@ export class RootNames {
     let name = directory(root)
     let real = directory(realPath(name))
     while (name !== real) {
-      const isLast = posix.basename(name).toLowerCase() !== posix.basename(real).toLowerCase()
-      const parent = posix.join(name, '../')
-      const realParent = posix.join(real, '../')
+      directories.push([name, real])
+      name = posix.join(name, '../')
+      real = posix.join(real, '../')
       // Files next to the root have two names, too, but not those next to a link.
-      const hasParent = !isLast && directory(realPath(parent)) === realParent
-      // Else that of the parent has it, too.
-      if (!hasParent || posix.basename(name) !== posix.basename(real)) {
-        directories.push([name, real])
-      }
-      if (!hasParent) break
-      name = parent
-      real = realParent
+      if (directory(realPath(name)) !== real) break
     }
     return directories.length > 0 ? new RootNames(directories) : undefined
   }
