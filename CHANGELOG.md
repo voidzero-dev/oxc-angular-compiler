@@ -4,6 +4,11 @@
 
 `^0.0.48` does not include this version. Set the range to `^0.1.0`. [Upgrading from 0.0.x](https://github.com/voidzero-dev/oxc-angular-compiler/blob/main/napi/angular-compiler/README.md#upgrading-from-00x) has the steps.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-0.1.0-dark.svg">
+  <img src=".github/assets/speed-0.1.0-light.svg" width="860" alt="Bar chart: in seven open source Angular projects, oxc-ngc checks the types 17 to 23 times faster than ngc. In four of them, vite build is 2.6 to 7.7 times faster than ng build. For PeerTube in 41 languages it is 1.8 times faster.">
+</picture>
+
 ### Breaking changes
 
 - Failed the build on mistakes in decorators that compiled silently before, as `ngc` does. Among them are a component without a template (NG2001) or in two NgModules (NG6007), `imports` with `standalone: false` (NG2010), and a class that an NgModule can't declare, import or export (NG6001 to NG6003). Fix the class, most likely in a spec or story file.
@@ -54,9 +59,38 @@
 
 ### Speed and size
 
+- Checked types 17 to 23 times faster than `ngc --noEmit`, and built 2.6 to 7.7 times faster than the Angular CLI, with the type check, in the projects of the chart. PeerTube in all its 41 languages builds 1.8 times faster, with the plugin from the i18n guide.
 - Made compilation faster: the plugin's part of a build of Bitwarden's 5,567 files takes 2.1 s of CPU time instead of 44.7 s. Small apps gain little, since most of their `vite build` is Vite's own work.
 - Made apps that call `platformBrowserDynamic()` about 500 kB smaller, without the Angular compiler.
-- Made the native packages bigger, mostly by the type checker, which they contain also without `typeCheck`: 32.4 MB instead of 14.4 MB on Linux x64.
+- Made the native packages bigger, mostly by the type checker, which they contain also without `typeCheck`: 33 MB instead of 14 MB on Linux x64.
+
+<details>
+<summary>Numbers and method of the comparison</summary>
+
+| Type check          | `ngc --noEmit` | `oxc-ngc` |            |
+| ------------------- | -------------: | --------: | ---------- |
+| Artemis             |         49.7 s |     2.2 s | 23× faster |
+| ThingsBoard         |         44.0 s |     2.0 s | 22× faster |
+| Bitwarden web vault |         31.7 s |     1.6 s | 20× faster |
+| SAP Spartacus       |         25.2 s |     1.5 s | 17× faster |
+| PeerTube            |         21.0 s |     1.0 s | 22× faster |
+| DSpace              |         20.2 s |     1.2 s | 17× faster |
+| Angular Components  |         14.4 s |     0.6 s | 23× faster |
+
+| Production build       | `ng build` | `vite build` |             |
+| ---------------------- | ---------: | -----------: | ----------- |
+| ThingsBoard            |    112.6 s |       27.7 s | 4.1× faster |
+| Artemis                |     94.9 s |       21.9 s | 4.3× faster |
+| SAP Spartacus          |     63.2 s |        8.2 s | 7.7× faster |
+| PeerTube, 41 languages |     62.0 s |       34.2 s | 1.8× faster |
+| PeerTube               |     35.4 s |       13.7 s | 2.6× faster |
+
+- Median of three runs, one at a time, on 4 cores of an Intel Xeon at 2.1 GHz with 15 GB of memory, on Linux. Each run starts without caches. All ran on the same day and the same machine, those of `ngc` and `ng build` some hours earlier, except for the 41 languages.
+- The type checks use the tsconfig of the app: [Artemis](https://github.com/ls1intum/Artemis) at `950cc21` (Angular 22.3), [Bitwarden](https://github.com/bitwarden/clients) at `04bd9ba` (21.2), [SAP Spartacus](https://github.com/SAP/spartacus) at `2db8cb9` (21.2, from source), [ThingsBoard](https://github.com/thingsboard/thingsboard) 4.3.1.9 (20.3), [PeerTube](https://github.com/Chocobozzz/PeerTube) at `0f75cdc` (22.2), [DSpace](https://github.com/DSpace/dspace-angular) at `6249e1a` (20.3) and the dev app of [Angular Components](https://github.com/angular/components) at `f83e570` (22.4 next). Neither tool finds an error.
+- Artemis and Bitwarden got one type annotation each, for TypeScript 7, and SAP Spartacus got quotes around one `url()`. Both sides use the changed code.
+- `vite build` (Vite 8.3 or 8.4) runs with `typeCheck: true`, and the projects were migrated with the guide. The CLI builds Artemis without critical CSS and CSS source maps, which the Vite build does not make. Spartacus is built without its server.
+
+</details>
 
 ## 0.0.48 - 2026-12-15
 
