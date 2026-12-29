@@ -269,10 +269,11 @@ export class ChildModule {}
   const files = {
     'app/a.ts': component(
       'app-a',
-      'imports: [ChildModule, LibModule], template: `<app-child />${WORD}${LIB_WORD}`',
+      'imports: [ChildModule, LibModule, Page], template: `<app-child />${WORD}${LIB_WORD}`',
       `import { ChildModule } from './child.module';
 import { WORD } from './word';
 import { ChildModule as LibModule } from '../lib/child.module';
+import { A as Page } from '../lib/page';
 import { WORD as LIB_WORD } from '../lib/word';`,
     ),
     'app/child.module.ts': childModule,
@@ -280,6 +281,8 @@ import { WORD as LIB_WORD } from '../lib/word';`,
     'app/word.ts': word('old'),
     'lib/child.module.ts': childModule,
     'lib/child.ts': child('old'),
+    'lib/page.html': 'old',
+    'lib/page.ts': component('app-page', "templateUrl: './page.html'"),
     'lib/word.ts': word('old'),
   }
 
@@ -364,6 +367,10 @@ import { WORD as LIB_WORD } from '../lib/word';`,
       expect(await edit(`${directory}/word.ts`, word(text))).toEqual(['full-reload'])
       expect(await load()).toContain(text)
     }
+    expect((await edit('lib/page.html', 'lib-page')).filter((type) => type === UPDATE)).toEqual([
+      UPDATE,
+    ])
+    expect(await load()).toContain('lib-page')
   }
 
   // Vite 8.0 and 8.1, and later versions with `preserveSymlinks`, take the root as it is written.

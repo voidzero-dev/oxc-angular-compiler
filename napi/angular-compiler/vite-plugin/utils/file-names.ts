@@ -9,6 +9,7 @@ import { foldCase } from './case-sensitive.js'
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 
 interface Watcher {
+  readonly options?: { useFsEvents?: boolean }
   on(event: string, listener: (file: string) => void): unknown
   emit?(event: string, file: string): unknown
 }
@@ -41,9 +42,11 @@ export class FileNames {
   /** `ignoresCase` is only called when it matters. */
   constructor(private readonly ignoresCase: () => boolean) {}
 
-  /** Has `watcher` tell of files by their names in the code. `root` is spelled as it spells it. */
+  /** Has `watcher` tell of files by their names in the code. `root` is that of Vite. */
   follow(watcher: Watcher, root: string): void {
-    this.#root = normalizePath(root)
+    // A watcher keeps the spelling of the root, except for that of macOS.
+    this.#root = watcher.options?.useFsEvents ? '' : normalizePath(root)
+    this.forgetDirectories()
     if (!this.#isCaseIgnored()) return
     const known = followers.get(watcher)
     if (known) return void known.add(this)
@@ -119,10 +122,12 @@ export class FileNames {
   #read(directory: string) {
     let known = this.#directories.get(directory)
     if (!known) {
-      const isRoot = keyOf(directory) === keyOf(this.#root)
+      // The root, or the directory above it that can be this one.
+      const root = this.#root.split('/').slice(0, directory.split('/').length).join('/')
       // `C:`, or nothing for `/`.
       const isTop = !directory.includes('/')
-      const path = isRoot ? this.#root : isTop ? directory : this.#find(directory)
+      const isRoot = keyOf(directory) === keyOf(root)
+      const path = isRoot ? root : isTop ? directory : this.#find(directory)
       let names: string[] = []
       try {
         names = readdirSync(`${path}/`)
