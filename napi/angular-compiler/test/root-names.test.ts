@@ -27,7 +27,7 @@ import {
 } from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { angular } from '../vite-plugin/index.js'
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
 import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
 import { RootNames } from '../vite-plugin/utils/root-names.js'
 
@@ -55,6 +55,36 @@ const UPDATE = 'angular:component-update'
 const tempDir = realpathSync.native(tmpdir())
 const ignoresCase = existsSync(swapCase(tempDir))
 
+/** The modules of `store.ts` in dev and in a build, and whether `main.ts` has one class of them. */
+async function modulesOf(config: InlineConfig, options: PluginOptions) {
+  const common: InlineConfig = {
+    configFile: false,
+    logLevel: 'silent',
+    resolve: { tsconfigPaths: true },
+    ...config,
+  }
+  const isStore = (id: string) => id.endsWith('store.ts')
+  const server = await createServer({
+    ...common,
+    plugins: [angular(options)],
+    optimizeDeps: { noDiscovery: true },
+    server: { middlewareMode: true, ws: false, watch: null },
+  })
+  cleanups.push(() => server.close())
+  const { isSame } = await server.ssrLoadModule('/main.ts')
+  const { output } = (await build({
+    ...common,
+    plugins: [angular(options)],
+    build: { write: false, ssr: 'main.ts' },
+  })) as Rolldown.RolldownOutput
+  return {
+    isSame,
+    inDev: [...server.environments.ssr.moduleGraph.idToModuleMap.keys()].filter(isStore),
+    inBuild: Object.keys(output[0].modules).filter(isStore),
+  }
+}
+const one = { isSame: true, inDev: [expect.any(String)], inBuild: [expect.any(String)] }
+
 describe('a file that an alias and a relative import lead to', () => {
   const files = {
     'tsconfig.json': JSON.stringify({ compilerOptions: { paths: { '@lib/*': ['./lib/*'] } } }),
@@ -64,36 +94,6 @@ export const isSame = byAlias === Store;
 `,
     'lib/store.ts': 'export class Store {}',
   }
-
-  /** The modules of it in dev and in a build. */
-  async function modulesOf(config: InlineConfig, tsconfig: string) {
-    const common: InlineConfig = {
-      configFile: false,
-      logLevel: 'silent',
-      resolve: { tsconfigPaths: true },
-      ...config,
-    }
-    const isStore = (id: string) => id.endsWith('store.ts')
-    const server = await createServer({
-      ...common,
-      plugins: [angular({ tsconfig })],
-      optimizeDeps: { noDiscovery: true },
-      server: { middlewareMode: true, ws: false, watch: null },
-    })
-    cleanups.push(() => server.close())
-    const { isSame } = await server.ssrLoadModule('/main.ts')
-    const { output } = (await build({
-      ...common,
-      plugins: [angular({ tsconfig })],
-      build: { write: false, ssr: 'main.ts' },
-    })) as Rolldown.RolldownOutput
-    return {
-      isSame,
-      inDev: [...server.environments.ssr.moduleGraph.idToModuleMap.keys()].filter(isStore),
-      inBuild: Object.keys(output[0].modules).filter(isStore),
-    }
-  }
-  const one = { isSame: true, inDev: [expect.any(String)], inBuild: [expect.any(String)] }
 
   function changeDirectory(path: string): void {
     const cwd = process.cwd()
@@ -111,12 +111,45 @@ export const isSame = byAlias === Store;
     ])('is one module if the root is %s', async (_, rootOf) => {
       const root = project(files)
       changeDirectory(write(root))
-      expect(await modulesOf({ root: rootOf?.(root) }, './tsconfig.json')).toEqual(one)
+      const options = { tsconfig: './tsconfig.json' }
+      expect(await modulesOf({ root: rootOf?.(root) }, options)).toEqual(one)
     })
 
     it.runIf(isPath)('is one module with an absolute path of the tsconfig', async () => {
       const root = project(files)
-      expect(await modulesOf({ root }, join(write(root), 'tsconfig.json'))).toEqual(one)
+      const options = { tsconfig: join(write(root), 'tsconfig.json') }
+      expect(await modulesOf({ root }, options)).toEqual(one)
+    })
+  })
+})
+
+describe('a file that a replacement and another file import', () => {
+  const files = {
+    'main.ts': `import { Store } from './lib/store';
+import { Store as inReplacement } from './env';
+export const isSame = inReplacement === Store;
+`,
+    'env.ts': 'export const Store = undefined;',
+    'env.prod.ts': "export { Store } from './lib/store';",
+    'lib/store.ts': 'export class Store {}',
+  }
+  const same = (path: string) => path
+
+  describe.each([{ preserveSymlinks: false }, { preserveSymlinks: true }])('with %j', (resolve) => {
+    describe.each([
+      ['with the names on the disk', same, same, true],
+      ['with the root in another case', swapCase, same, ignoresCase],
+      ['with the `workspaceRoot` in another case', same, swapCase, ignoresCase],
+      ['with both in another case', swapCase, swapCase, ignoresCase],
+    ])('%s', (_, rootOf, workspaceRootOf, isPath) => {
+      it.runIf(isPath)('is one module', async () => {
+        const path = project(files)
+        const options = {
+          workspaceRoot: workspaceRootOf(path),
+          fileReplacements: [{ replace: 'env.ts', with: 'env.prod.ts' }],
+        }
+        expect(await modulesOf({ root: rootOf(path), resolve }, options)).toEqual(one)
+      })
     })
   })
 })
