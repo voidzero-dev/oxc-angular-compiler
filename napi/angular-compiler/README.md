@@ -40,8 +40,6 @@ export default defineConfig({
       tsconfig: 'tsconfig.app.json',
       // Type errors, those of templates too, in the terminal, over the page and in builds
       typeCheck: true,
-      // As in the tsconfig of `ng new`
-      strictInjectionParameters: true,
     }),
   ],
 })
@@ -121,9 +119,13 @@ Mistakes in classes come up mostly in spec and story files. No option turns the 
 | NG1010: a wrong value in a decorator (TS2345 in `oxc-ngc`)                                  | For example, write `@HostListener('click', ['$event'])`, not `'$event'`                                                                                                      |
 | `Failed to preprocess style`                                                                | Fix the Sass or Less. 0.0.x printed this too, but went on and shipped the source as CSS                                                                                      |
 | NG4002 to NG4005                                                                            | Fix `angularCompilerOptions` in the tsconfig. The message names the options                                                                                                  |
-| Warning: `tsconfig.json sets …, but the plugin's … option is …`                             | You can leave it: 0.0.x ignored the value too. To use it, give `angular()` the option of that name. That can change the output                                               |
+| NG2003: `No suitable injection token for parameter`                                         | The tsconfig has `strictInjectionParameters: true`, as `ng new` writes it, which 0.0.x ignored. Give the parameter a class as its type, or `@Inject(TOKEN)`                  |
+| Warning: `tsconfig.json sets …, but the plugin's … option is …`                             | The option in the Vite config counts. Remove it there to use the value of the tsconfig, as `ng build` does                                                                   |
 | `requires Angular version … or newer`                                                       | See step 2. If you did that, update Angular, or use an older version of the library                                                                                          |
 | In the browser: `JIT compiler unavailable` or `needs to be compiled using the JIT compiler` | The app compiles templates at run time, and `platformBrowserDynamic()` no longer loads the compiler. Make `import '@angular/compiler'` the first line of `src/main.ts`       |
+
+0.1.0 also uses the other `angularCompilerOptions` of the tsconfig, where 0.0.x only warned. Some change the output, such
+as `preserveWhitespaces`, `legacyOptionalChaining` and `enableI18nLegacyMessageIdFormat`: it is then the one of `ng build`.
 
 For NG6007 in specs, one test module takes the place of the NgModule in each test, and of `imports: [TestModule]`:
 
@@ -240,7 +242,6 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
          tsconfig: 'tsconfig.app.json',
          // Type errors, those of templates too: in the terminal, over the page, and as a failed build
          typeCheck: true,
-         strictInjectionParameters: true,
        }),
      ],
      server: { port: 4200 },
@@ -660,10 +661,11 @@ interface PluginOptions {
   // Project configuration
   // The app's tsconfig (relative to the working directory), also used by
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
-  // `useDefineForClassFields: false` applies. Of its angularCompilerOptions,
-  // only strictTemplates and fullTemplateTypeCheck are applied (see above); see
-  // strictInjectionParameters and strictStandalone below. `typeCheck` reads
-  // the other checks too, such as extendedDiagnostics.
+  // `useDefineForClassFields: false` applies. Its angularCompilerOptions (also
+  // from the configs it extends) are used as by ngc and `ng build`, unless an
+  // option of the same name below is set: that wins, with a warning when the two
+  // differ. `compilationMode` is not read from there. The checks of templates,
+  // such as extendedDiagnostics, are for `typeCheck`.
   // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
@@ -739,8 +741,11 @@ interface PluginOptions {
   // Template hook, applied during both the initial build and HMR
   templateTransform?: (content: string, filePath: string) => string
 
-  // Project-wide default (`angularCompilerOptions.preserveWhitespaces`);
-  // a component's own `preserveWhitespaces` wins (default: false)
+  // The options from here to `legacyOptionalChaining` are Angular compiler
+  // options of the same name. The default of each is its value in the tsconfig
+  // that `tsconfig` tells of, else the one named here.
+
+  // For components without a `preserveWhitespaces` of their own (default: false)
   preserveWhitespaces?: boolean
 
   // How the message IDs of translations are computed, see "i18n" below
@@ -748,12 +753,9 @@ interface PluginOptions {
   i18nPreserveWhitespaceForLegacyExtraction?: boolean // default: true
   i18nNormalizeLineEndingsInICUs?: boolean // default: false
 
-  // Angular compiler options of the same name (default: false). These values
-  // are used, not the tsconfig's: when angularCompilerOptions (also from the
-  // configs it extends) set another one, the plugin warns once per build or
-  // dev server start; set the plugin option to match. The tsconfig read:
-  // `tsconfig`, else Vite's `tsconfig`, else tsconfig.json in Vite's root
+  // Default of these: false
   forbidOrphanComponents?: boolean
+  // ngtsc reads it from the tsconfig since Angular 22.1
   enableTemplateSourceLocations?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
@@ -767,8 +769,10 @@ interface PluginOptions {
   // from a base class in this or another file (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
   // `a?.b` in a template gives null for a missing `a`, not undefined
-  // (default: true before Angular 22, false since)
+  // (default: true before Angular 22, where ngtsc does not read it from the
+  // tsconfig, false since)
   legacyOptionalChaining?: boolean
+
   // Roots for ɵsetClassDebugInfo's filePath and source locations,
   // resolved against workspaceRoot (default: [workspaceRoot], like ngtsc)
   rootDirs?: string[]
@@ -1519,13 +1523,15 @@ Angular, and the types of `@angular/core` do not have it. A component that uses 
 - External message IDs
 - File-based naming
 
-- Legacy message IDs: `enableI18nLegacyMessageIdFormat: true` (also a Vite plugin option) makes
-  `$localize` messages carry them, for translation files keyed by legacy IDs. Off by default, as
-  in the `tsconfig.json` that `ng new` generates.
-- `i18nPreserveWhitespaceForLegacyExtraction: false` (also a Vite plugin option) computes message
-  IDs without insignificant whitespace, for translations extracted with that option.
-- `i18nNormalizeLineEndingsInICUs: true` (also a Vite plugin option) reads CRLF in the switch value
-  of an ICU of a `templateUrl` file as LF, for translations extracted with that option.
+- Legacy message IDs: `enableI18nLegacyMessageIdFormat: true` makes `$localize` messages carry them,
+  for translation files keyed by legacy IDs. Off by default, as in the `tsconfig.json` that `ng new`
+  generates. (`ngc` has them on when the tsconfig does not say.)
+- `i18nPreserveWhitespaceForLegacyExtraction: false` computes message IDs without insignificant
+  whitespace, for translations extracted with that option.
+- `i18nNormalizeLineEndingsInICUs: true` reads CRLF in the switch value of an ICU of a `templateUrl`
+  file as LF, for translations extracted with that option.
+
+The Vite plugin takes these three from the tsconfig, and has options of the same names.
 
 ## Platform Support
 

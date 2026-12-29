@@ -284,12 +284,15 @@ describe('a changed tsconfig in the dev server', () => {
         'tsconfig.base.json': { compilerOptions: { ...OPTIONS, ...paths('app/two') } },
         'app/tsconfig.json': {
           extends: '../tsconfig.base.json',
-          angularCompilerOptions: { preserveWhitespaces: true },
+          angularCompilerOptions: { forbidOrphanComponents: true },
         },
       }),
     ).toBe(1)
     expect(await app.app()).toEqual(['TWO', 'two'])
-    expect(app.messages.join('\n')).toContain('sets angularCompilerOptions.preserveWhitespaces')
+    const code = async () => (await app.server.transformRequest('/src/app.ts'))!.code
+    expect(await code()).toContain('forbidOrphanRendering')
+    expect(await app.change({ 'app/tsconfig.json': { extends: '../tsconfig.base.json' } })).toBe(1)
+    expect(await code()).not.toContain('forbidOrphanRendering')
   })
 
   it('restarts for the options that only the compiler reads', async () => {
@@ -368,6 +371,23 @@ export class Own {}`,
   })
 })
 
+/** The app, with a template that `preserveWhitespaces` matters for. */
+const whitespaceApp = {
+  'app/src/app.ts': APP['app/src/app.ts'].replace('}` })', '}<br />  <br />` })'),
+}
+
+/** Waits for a build of `whitespaceApp` with or without its whitespace. */
+function expectWhitespace(root: string, preserved: boolean): Promise<void> {
+  return vi.waitFor(
+    () => {
+      const code = readFileSync(join(root, 'dist/app.js'), 'utf-8')
+      expect(code).toContain('compiled ONE')
+      expect(/text\(\d+, "  "\)/.test(code)).toBe(preserved)
+    },
+    { timeout: 20_000, interval: 50 },
+  )
+}
+
 /** Waits for a build with this constant, in the template and in the import. */
 function expectBuild(root: string, text: string): Promise<void> {
   return vi.waitFor(
@@ -409,7 +429,7 @@ describe('a changed tsconfig in `vite build --watch`', () => {
       },
     })) as Rolldown.RolldownWatcher
     onTestFinished(() => watcher.close())
-    return { write, messages, watcher, builds: (text: string) => expectBuild(root, text) }
+    return { root, write, messages, watcher, builds: (text: string) => expectBuild(root, text) }
   }
 
   async function expectBuilds(_: string, { file, files, tsconfig }: Case) {
@@ -426,6 +446,20 @@ describe('a changed tsconfig in `vite build --watch`', () => {
     expectBuilds,
   )
 
+  it('builds with the new `angularCompilerOptions`', async () => {
+    const config = { compilerOptions: { ...OPTIONS, ...paths('one') } }
+    const app = await watchApp({ 'app/tsconfig.json': config, ...whitespaceApp })
+    await expectWhitespace(app.root, false)
+    app.write('app/tsconfig.json', {
+      ...config,
+      angularCompilerOptions: { preserveWhitespaces: true },
+    })
+    await expectWhitespace(app.root, true)
+    app.write('app/tsconfig.json', config)
+    await expectWhitespace(app.root, false)
+    expect(app.messages).toEqual([])
+  })
+
   it('warns about options that it cannot use', async () => {
     const config = { compilerOptions: { ...OPTIONS, ...paths('one') } }
     const app = await watchApp({ 'app/tsconfig.json': config })
@@ -433,14 +467,10 @@ describe('a changed tsconfig in `vite build --watch`', () => {
     expect(app.messages).toEqual([])
     app.write('app/tsconfig.json', {
       compilerOptions: { ...config.compilerOptions, verbatimModuleSyntax: true },
-      angularCompilerOptions: { preserveWhitespaces: true },
     })
     await vi.waitFor(
-      () => {
-        const text = app.messages.join('\n')
-        expect(text).toContain('changed an option of the TypeScript transform')
-        expect(text).toContain('sets angularCompilerOptions.preserveWhitespaces')
-      },
+      () =>
+        expect(app.messages.join('\n')).toContain('changed an option of the TypeScript transform'),
       { timeout: 20_000, interval: 50 },
     )
   })
@@ -467,8 +497,8 @@ describe('a changed tsconfig in `vite build --watch`', () => {
 
 // Rolldown watches the tsconfig itself, but not the ones that it extends. tsdown does as Rolldown.
 describe('a changed tsconfig in the watch mode of Rolldown', () => {
-  async function expectBuilds(_: string, { file, files, tsconfig }: Case) {
-    const { dir, write } = createProject(files('one'))
+  function watchApp(files: Record<string, string | Json>, tsconfig?: string) {
+    const { dir, write } = createProject(files)
     const cwd = join(dir, 'app')
     const watcher = watch({
       cwd,
@@ -478,6 +508,11 @@ describe('a changed tsconfig in the watch mode of Rolldown', () => {
       output: { file: join(cwd, 'dist/app.js') },
     })
     onTestFinished(() => watcher.close())
+    return { cwd, write }
+  }
+
+  async function expectBuilds(_: string, { file, files, tsconfig }: Case) {
+    const { cwd, write } = watchApp(files('one'), tsconfig)
     await expectBuild(cwd, 'ONE')
     write(file, files('two')[file]!)
     await expectBuild(cwd, 'TWO')
@@ -489,4 +524,20 @@ describe('a changed tsconfig in the watch mode of Rolldown', () => {
     'builds with the new `paths` of %s that is named in another case',
     expectBuilds,
   )
+
+  it('builds with the new `angularCompilerOptions` of a base', async () => {
+    const { cwd, write } = watchApp({
+      'app/base.json': {},
+      'app/tsconfig.json': {
+        extends: './base.json',
+        compilerOptions: { ...OPTIONS, ...paths('one') },
+      },
+      ...whitespaceApp,
+    })
+    await expectWhitespace(cwd, false)
+    write('app/base.json', { angularCompilerOptions: { preserveWhitespaces: true } })
+    await expectWhitespace(cwd, true)
+    write('app/base.json', {})
+    await expectWhitespace(cwd, false)
+  })
 })

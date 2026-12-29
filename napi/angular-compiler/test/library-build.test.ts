@@ -235,7 +235,7 @@ describe('the project outside Vite', () => {
         angularCompilerOptions: { strictTemplates: false, extendedDiagnostics: {} },
       }),
     })
-    await buildLibrary(root)
+    await buildLibrary(root, { strictStandalone: false })
     expect(warnings).toEqual([
       expect.stringContaining('tsconfig.json sets angularCompilerOptions.strictStandalone to true'),
     ])

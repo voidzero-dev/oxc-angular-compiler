@@ -42,7 +42,6 @@ export function app(
       angular({
         workspaceRoot,
         tsconfig: join(project, 'tsconfig.app.json'),
-        strictInjectionParameters: true,
         typeCheck: true,
         ...options,
       }),
@@ -127,7 +126,6 @@ export default defineConfig({
     angular({
       workspaceRoot,
       tsconfig: join(project, 'tsconfig.spec.json'),
-      strictInjectionParameters: true,
     }),
   ],
   test: {
@@ -207,7 +205,6 @@ export default defineConfig({
     angular({
       compilationMode: 'partial',
       inlineStylesExtension: 'scss',
-      strictInjectionParameters: true,
       typeCheck: true,
     }),
   ],

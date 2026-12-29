@@ -109,7 +109,7 @@ extension. So look at the content, not at the status, when you check an asset.
 | --- | --- |
 | `paths`, `baseUrl` | Nothing, `angular()` with `tsconfig` turns on `resolve.tsconfigPaths` |
 | `strictTemplates`, `extendedDiagnostics`, `typeCheckHostBindings` | Nothing, `typeCheck` reads them |
-| Other `angularCompilerOptions` | `angular()` has options of the same name: `strictInjectionParameters`, `strictStandalone`, `forbidOrphanComponents`, `onlyExplicitDeferDependencyImports`, `preserveWhitespaces`, `compileNonExportedClasses`, `legacyOptionalChaining`, `enableTemplateSourceLocations`, `enableI18nLegacyMessageIdFormat`, `i18nPreserveWhitespaceForLegacyExtraction`, `i18nNormalizeLineEndingsInICUs`, `compilationMode`. The plugin warns if the tsconfig has another value |
+| Other `angularCompilerOptions` | Nothing, `angular()` uses them. Only `compilationMode` has to be an option of `angular()`, for a library |
 
 ## What has no equivalent
 

@@ -151,7 +151,6 @@ export default defineConfig(({ mode }) => ({
       // Type errors, those of templates too: in the terminal, over the page, and as a failed build
       typeCheck: true,
       inlineStylesExtension: 'scss', // `inlineStyleLanguage`
-      strictInjectionParameters: true, // From the angularCompilerOptions
       fileReplacements: mode === 'production' ? production : [],
     }),
   ],
@@ -163,9 +162,7 @@ export default defineConfig(({ mode }) => ({
 
 - `vite` has the mode `development`, `vite build` has `production`, Vitest has `test`. If `angular.json` replaces
   files for `development`, use those in every mode but `production`.
-- The checks of the `angularCompilerOptions`, such as `strictTemplates` and `extendedDiagnostics`, come from the
-  tsconfig. Options that change the output, such as `preserveWhitespaces`, do not: if the tsconfig has one, the plugin
-  warns and names its own option for it. Set that.
+- The `angularCompilerOptions`, `paths` and `baseUrl` come from the tsconfig. Nothing has to be repeated here.
 - With a theme of Angular Material, or `light-dark()` in the styles, add
   `cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite rewrites
   `light-dark()`, and a dark mode that the app switches on stays light, only in the build and without a message. If no

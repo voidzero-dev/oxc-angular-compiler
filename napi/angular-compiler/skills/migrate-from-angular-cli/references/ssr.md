@@ -21,7 +21,6 @@ export default defineConfig(({ command }) => ({
     angular({
       tsconfig: 'tsconfig.app.json',
       typeCheck: true,
-      strictInjectionParameters: true,
       outputMode: 'server',
     }),
   ],
