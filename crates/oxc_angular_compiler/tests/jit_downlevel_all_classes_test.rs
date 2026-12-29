@@ -306,7 +306,7 @@ fn class_expression_is_not_transformed_but_its_body_is_walked() {
 export const E = class {
   m() { @Injectable() class InExpr { constructor(d: Dep) {} } return InExpr; }
 };
-export const Expr = class { constructor(@Inject(T) t: Dep) {} };
+export const Expr = class { constructor(t: Dep) {} };
 ");
     assert!(
         code.contains(
@@ -1418,7 +1418,7 @@ fn method_parameter_decorators_are_lowered() {
   set x(@Foo() v) {}
   @Foo() set y(@Foo() v) {}
   ['l'](@Foo() a) {}
-  o(@Foo() a); o(a, b?) {}
+  o(a); o(@Foo() a, b?) {}
 }
 ");
     assert!(
@@ -1427,9 +1427,21 @@ fn method_parameter_decorators_are_lowered() {
              __decorate([Foo(),__param(0,Foo())],A.prototype,\"n\",null);\
              __decorate([Foo(),__param(0,Foo())],A.prototype,\"y\",null);\
              __decorate([__param(0,Foo())],A.prototype,\"l\",null);\
+             __decorate([__param(0,Foo())],A.prototype,\"o\",null);\
              __decorate([__param(0,Foo())],A,\"s\",null);"
         ),
         "{code}"
     );
     assert!(!code.contains("@Foo"), "{code}");
+}
+
+/// TypeScript refuses them, too (TS1206).
+#[test]
+fn parameter_decorators_of_overloads_and_class_expressions_are_errors() {
+    for source in [
+        "@Injectable() export class A { o(@Foo() a); o(a, b?) {} }",
+        "@Injectable() export class A {} export const E = class { constructor(@Foo() a) {} };",
+    ] {
+        assert_eq!(transform_jit_with_diagnostics(&format!("{PRELUDE}{source}")).1, 1, "{source}");
+    }
 }

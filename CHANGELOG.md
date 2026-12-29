@@ -38,6 +38,7 @@
 - Fixed paths that are spelled in another case than on the disk on Windows and macOS, where `fileReplacements` could do nothing, so that a production build contained the development environment.
 - Fixed `liveReload: false`, with which the page still reloaded after edits of scripts.
 - Fixed crashes on deeply nested code and on inline templates of 256 KB or more, and source maps, which lead into the template now.
+- Updated Oxc to 0.165. Since this Oxc, a decorator on a parameter of an overload signature or of a class expression is an error, as in TypeScript (TS1206).
 
 ### Speed and size
 
