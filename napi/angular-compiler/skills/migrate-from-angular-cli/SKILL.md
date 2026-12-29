@@ -266,7 +266,6 @@ For the options of `angular.json`, tests and workspaces there are more in the re
 | `Tsconfig not found` | `tsconfig` is relative to the working directory: `join(import.meta.dirname, 'tsconfig.app.json')` |
 | `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
 | `[lightningcss minify] Invalid …` fails the build | The CSS has a rule that is not valid, which the CLI let through. Show the user the place. `css: { lightningcss: { errorRecovery: true } }` makes it a warning |
-| Sass warns about files in `node_modules` | It is newer than that of the CLI: `css: { preprocessorOptions: { scss: { quietDeps: true } } }` |
 | An edit in a lazy component does nothing in dev, without an error | The app calls `enableProdMode()` in dev, too. `ng serve` does the same then |
 | The scripts are a quarter bigger or more | All that an NgModule imports or exports stays, used or not, and so does `CommonModule` in a component. If the user agrees to that edit, name the classes that are used, `NgIf` and `MatList` and not `CommonModule` and `MatListModule`. Since Angular 21, `ng generate @angular/core:common-to-standalone` does it for components |
 

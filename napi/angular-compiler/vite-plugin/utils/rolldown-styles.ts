@@ -56,7 +56,14 @@ export class RolldownStyles {
   async #load(root: string): Promise<void> {
     const nodeEnv = process.env['NODE_ENV']
     this.config = await resolveConfig(
-      { root, configFile: false, envDir: false, logLevel: 'warn' },
+      {
+        root,
+        configFile: false,
+        envDir: false,
+        logLevel: 'warn',
+        // As in the hook `config` of the plugin.
+        css: { preprocessorOptions: { scss: { quietDeps: true }, sass: { quietDeps: true } } },
+      },
       'build',
       'production',
       'production',

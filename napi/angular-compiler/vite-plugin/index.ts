@@ -3349,12 +3349,22 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             }
           : undefined
 
+        // Like the Angular CLI, which always sets it: Sass then says nothing of
+        // the deprecations in the stylesheets of packages.
+        const sassOptions = config.css?.preprocessorOptions
+        const quietDeps = Object.fromEntries(
+          (['scss', 'sass'] as const)
+            .filter((language) => sassOptions?.[language]?.quietDeps === undefined)
+            .map((language) => [language, { quietDeps: true }]),
+        )
+
         // An include wins over an exclude: keep the user's exclude.
         const excludesCompiler = [
           config.optimizeDeps?.exclude,
           config.environments?.client?.optimizeDeps?.exclude,
         ].some((exclude) => exclude?.includes('@angular/compiler'))
         return {
+          css: { preprocessorOptions: quietDeps },
           optimizeDeps: {
             // In JIT, every app module imports the compiler (through
             // `jitCompilerPlugin`), which the dependency scan cannot see.

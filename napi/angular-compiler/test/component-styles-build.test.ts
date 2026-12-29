@@ -16,7 +16,14 @@ import { dirname, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { runInThisContext } from 'node:vm'
 
-import { build, normalizePath, type InlineConfig, type Plugin, type Rolldown } from 'vite'
+import {
+  build,
+  createLogger,
+  normalizePath,
+  type InlineConfig,
+  type Plugin,
+  type Rolldown,
+} from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -584,6 +591,47 @@ RolldownError: NG1010: selector must be a string Value is of type 'number'.
     const message = await printed(files, { jit })
     expect(message).toContain('[plugin @oxc-angular/vite] <root>/main.ts:3:21\n')
     expect(message).toContain('3  |  export class A { x = ; }\n   |                       ^')
+  })
+})
+
+describe('component styles: warnings', () => {
+  /** What a build of `files` warns of. */
+  async function warnings(files: Record<string, string>, css?: InlineConfig['css']) {
+    const root = createProject(files)
+    const messages: string[] = []
+    const customLogger = createLogger('silent')
+    customLogger.warn = customLogger.warnOnce = (message) => void messages.push(message)
+    await build({ ...config(root, { inlineStylesExtension: 'scss' }), css, customLogger })
+    return messages
+  }
+
+  it('say nothing of the deprecations in packages, as in the Angular CLI', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.scss'"),
+      'a.scss': "@use 'old'; .a { top: 0 }",
+      'node_modules/old/package.json': JSON.stringify({ name: 'old', sass: './index.scss' }),
+      'node_modules/old/index.scss': "@import './part';",
+      'node_modules/old/_part.scss': '.part { top: 0 }',
+    }
+    /** The files with a deprecation. Sass has a logger of its own. */
+    const deprecations = async (style: string, options: { quietDeps?: boolean } = {}) => {
+      const messages: string[] = []
+      const logger = {
+        warn: (message: string, { span }: { span?: { url?: URL } }) => {
+          messages.push(`${/^Sass @import/.exec(message)} ${span?.url?.pathname.split('/').pop()}`)
+        },
+      }
+      await warnings(
+        { ...files, 'a.scss': style },
+        { preprocessorOptions: { scss: { logger, ...options } } },
+      )
+      return messages
+    }
+    expect(await deprecations(files['a.scss'])).toEqual([])
+    expect(await deprecations("@import 'old';")).toEqual(['Sass @import a.scss'])
+    expect(await deprecations(files['a.scss'], { quietDeps: false })).toEqual([
+      'Sass @import index.scss',
+    ])
   })
 })
 
