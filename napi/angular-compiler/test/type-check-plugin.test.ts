@@ -5,6 +5,7 @@ import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join, normalize, relative } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { rolldown, watch, type OutputOptions } from 'rolldown'
 import {
@@ -641,21 +642,25 @@ describe('build that watches', () => {
       if (event.code === 'ERROR') last = event.error.message
       if (event.code === 'BUNDLE_END') last = 'no error'
     })
+    /**
+     * Waits for something. On macOS, a watcher misses an edit from when it starts to watch other
+     * files, so `edited` is written again then.
+     */
+    const until = async (check: () => void, edited?: string) => {
+      const again = setInterval(() => {
+        if (edited) project!.write(edited, readFileSync(project!.path(edited), 'utf8'))
+      }, WAIT / 6)
+      try {
+        await vi.waitFor(check, WAIT)
+      } finally {
+        clearInterval(again)
+      }
+    }
     return {
-      /**
-       * Waits until the last round has ended without an error, or with this one. On macOS, a watcher
-       * misses an edit from when it starts to watch other files, so `edited` is written again then.
-       */
-      ends: async (error = 'no error', edited?: string) => {
-        const again = setInterval(() => {
-          if (edited) project!.write(edited, readFileSync(project!.path(edited), 'utf8'))
-        }, WAIT / 6)
-        try {
-          await vi.waitFor(() => expect(last).toContain(error), WAIT)
-        } finally {
-          clearInterval(again)
-        }
-      },
+      until,
+      /** Waits until the last round has ended without an error, or with this one. */
+      ends: (error = 'no error', edited?: string) =>
+        until(() => expect(last).toContain(error), edited),
     }
   }
 
@@ -793,6 +798,51 @@ describe('build that watches', () => {
     expect(rounds).toBeLessThanOrEqual(edits + 4)
   })
 
+  // As one that empties its directory first.
+  it.each(['watchChange', 'buildStart', 'writeBundle'] as const)(
+    'waits for the types that a plugin deletes and writes again in `%s`',
+    async (hook) => {
+      const project = createProject({ 'src/types/name.ts': 'export type Name = string' })
+      project.edit('src/app.ts', 'import', "import type { Name } from './types/name'\nimport")
+      project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+      let countChecks = () => 0
+      /** How often it was checked without the types. */
+      const checks: number[] = []
+      const generator: Plugin = {
+        name: 'generator',
+        async [hook]() {
+          const before = countChecks()
+          rmSync(project.path('src/types'), { recursive: true, maxRetries: 5 })
+          // More than it takes to notice that.
+          await sleep(500)
+          project.write('src/types/name.ts', 'export type Name = string')
+          checks.push(countChecks() - before)
+        },
+      }
+      const { config } = buildConfig(project)
+      const watcher = (await build({
+        ...config,
+        plugins: [generator, config.plugins],
+        build: { ...config.build, watch: {} },
+      })) as Rolldown.RolldownWatcher
+      const errors: string[] = []
+      watcher.on('event', (event) => {
+        if (event.code === 'ERROR') errors.push(event.error.message)
+      })
+      const { ends, until } = follow(watcher, project)
+      await ends()
+      const check = vi.spyOn(checkers.started[0]!, 'check')
+      countChecks = () => check.mock.calls.length
+      const first = checks.length
+      project.edit('src/app.html', 'Hello', 'Hi')
+      await until(() => expect(checks.length).toBeGreaterThan(first), 'src/app.html')
+      project.edit('src/app.html', 'user()', 'nobody')
+      await ends('src/app.html:2:19 - error TS2339: ', 'src/app.html')
+      expect(errors.filter((message) => !message.includes('error TS2339: '))).toEqual([])
+      expect(checks).toEqual(checks.map(() => 0))
+    },
+  )
+
   it('checks a template that is edited as `templateTransform` returns it', async () => {
     const project = createProject()
     const templateTransform = (text: string) => text.replace('NAME', 'user()')
@@ -817,24 +867,32 @@ describe('build that watches', () => {
     await hasProcesses(0)
   })
 
-  /** Watches with a client and a server, whose first rounds have an error. */
-  async function watchTwice(project: FakeProject, watch: { exclude?: RegExp[] }) {
+  /** Watches with a client and a server, whose first rounds end like this. */
+  async function watchTwice(
+    project: TypeCheckProject,
+    watch: { exclude?: RegExp[] },
+    end = summary(project, '1 error'),
+    [client, server] = ['src/app.ts', 'src/app.ts'],
+  ) {
     const { config, log } = buildConfig(project)
     const watchers: Rolldown.RolldownWatcher[] = []
+    const buildOf = (file: string, outDir: string) => ({
+      build: { outDir, rolldownOptions: { input: project.path(file) } },
+    })
     const builder = await createBuilder({
       ...config,
       builder: {},
       build: { ...config.build, watch },
       environments: {
-        client: { build: { outDir: 'dist/client' } },
-        ssr: { build: { outDir: 'dist/server' } },
+        client: buildOf(client!, 'dist/client'),
+        ssr: buildOf(server!, 'dist/server'),
       },
     })
     for (const environment of Object.values(builder.environments)) {
       watchers.push((await builder.build(environment)) as Rolldown.RolldownWatcher)
     }
     const all = watchers.map((watcher) => follow(watcher, project))
-    await Promise.all(all.map(({ ends }) => ends(summary(project, '1 error'))))
+    await Promise.all(all.map(({ ends }) => ends(end)))
     return { log, watchers, all }
   }
 
@@ -845,6 +903,22 @@ describe('build that watches', () => {
     expect(project.checks().filter(({ changes }) => changes.length === 0)).toHaveLength(1)
     expect(log.filter((message) => message.includes(ERROR.text))).toHaveLength(1)
     expect(log.filter((message) => message.includes('See the other build.'))).toHaveLength(1)
+  })
+
+  it('has a round for each environment, also if only one has the file with the error', async () => {
+    const project = createProject({
+      'src/shared.ts': "export const name = 'Ada'\nexport const greet = (name: string) => name",
+      'src/client.ts': "import { name } from './shared'\nimport './app'\nconsole.log(name)",
+      'src/server.ts':
+        "import { greet } from './shared'\nimport './app'\nconsole.log(greet('Ada'))",
+    })
+    const { all } = await watchTwice(project, {}, 'no error', ['src/client.ts', 'src/server.ts'])
+    const end = (error?: string, edited?: string) =>
+      Promise.all(all.map(({ ends }) => ends(error, edited)))
+    project.edit('src/shared.ts', '(name: string)', '(name: string, count: number)')
+    await end(summary(project, '1 error'), 'src/shared.ts')
+    project.edit('src/server.ts', "greet('Ada')", "greet('Ada', 1)")
+    await end('no error', 'src/server.ts')
   })
 
   it('goes on if the build of another environment ends', async () => {

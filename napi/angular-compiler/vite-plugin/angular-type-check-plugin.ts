@@ -100,7 +100,8 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
   let server: ViteDevServer | undefined
   let dev: ReturnType<typeof checkInDev> | undefined
   let project: WatchedProject | undefined
-  let result: Promise<TypeCheckResult> | undefined
+  /** The check of each build. */
+  const checks = new WeakMap<object, Promise<TypeCheckResult>>()
 
   return {
     name: '@oxc-angular/vite-type-check',
@@ -139,40 +140,43 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
           return
         }
         const build = this.environment ?? self
+        let check: Promise<TypeCheckResult>
         if (this.meta.watchMode) {
-          // Without builds, it was closed.
-          if (!project?.builds.size) {
+          if (!project || project.isClosed) {
             const { watch } = this.environment?.config.build ?? {}
             const isPolling = watch?.watcher?.usePolling === true
-            project = watchProject(getOptions(), isPolling, (message) => this.warn(message))
+            const warn = (message: string) => this.warn(message)
+            project = watchProject(getOptions(), isPolling, warn)
           }
-          project.builds.set(
-            build,
-            [...outputs].map((directory) => resolve(cwd, directory)),
-          )
-          for (const entry of Object.values(input)) project.sources.add(resolve(cwd, entry))
-          if (project.stamp !== undefined) this.addWatchFile(project.stamp)
-          result = project.check()
+          const directories = [...outputs].map((directory) => resolve(cwd, directory))
+          const entries = Object.values(input).map((entry) => resolve(cwd, entry))
+          check = project.start(build, directories, entries)
+          const stamp = project.stampOf(build)
+          if (stamp !== undefined) this.addWatchFile(stamp)
         } else {
-          result = checkOnce(getOptions(), build)
+          check = checkOnce(getOptions(), build)
         }
+        checks.set(build, check)
         // Nobody waits for it if the build fails for another reason.
-        result.catch(() => {})
+        check.catch(() => {})
       },
     },
     // The last hook before Vite empties the output directory.
     async buildEnd(error) {
-      const check = result
+      const build = this.environment ?? self
+      const check = checks.get(build)
       if (!check) return
       // An error from here would replace that one.
-      if (error) return giveUp(check, this.environment ?? self)
+      if (error) return giveUp(check, build)
       const options = getOptions()
       const outcome = await check.catch((crash: Error) => crash)
       const fail = (message: string) => {
         outdated.add(check)
         // tsdown empties its output before each build, so that a failed one leaves nothing there.
-        if (this.meta.watchMode && !this.environment) this.warn(message)
-        else this.error({ message, stack: '' })
+        if (this.meta.watchMode && !this.environment) return this.warn(message)
+        // No other hook follows.
+        project?.end(build)
+        this.error({ message, stack: '' })
       }
       if (outcome instanceof Error) return fail(outcome.message)
       const problem = problemOf(outcome, options)
@@ -186,26 +190,44 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
       if (outcome.errorCount > 0) fail(message)
       else if (outcome.warningCount > 0 && !isKnown) this.warn(message)
     },
-    async watchChange(file, { event }) {
-      if (dev) return dev.change(file, event)
-      // All builds that watch mostly call this before one of them starts, and then get the same
-      // result.
-      await project?.change(file)
+    watchChange: {
+      // Before the plugins that generate sources here.
+      order: 'pre',
+      handler(file, { event }) {
+        if (dev) return dev.change(file, event)
+        // All builds that watch mostly call this before one of them starts, and then get the same
+        // result.
+        project?.change(this.environment ?? self, file)
+      },
     },
     closeWatcher() {
       if (!project) return
-      project.builds.delete(this.environment ?? self)
-      if (project.builds.size > 0) return
+      project.leave(this.environment ?? self)
+      if (!project.isClosed) return
       for (const [key, other] of watched) if (other === project) watched.delete(key)
-      project.close()
     },
-    closeBundle() {
-      const build = this.environment ?? self
-      runs.get(builderOf.get(build) ?? build)?.ended.add(build)
-      // If its check still runs, it failed before the `buildEnd` of this plugin.
-      if (result && running.has(result)) giveUp(result, build)
-      // A server closes its environments, and a restarted one starts another plugin.
-      if (this.environment?.name === 'client') dev?.close()
+    writeBundle: {
+      // After the plugins that generate sources here.
+      order: 'post',
+      sequential: true,
+      handler() {
+        // Not everybody who calls Rolldown closes the result.
+        if (!this.environment) project?.end(self)
+      },
+    },
+    closeBundle: {
+      order: 'post',
+      sequential: true,
+      handler() {
+        const build = this.environment ?? self
+        project?.end(build)
+        runs.get(builderOf.get(build) ?? build)?.ended.add(build)
+        // If its check still runs, it failed before the `buildEnd` of this plugin.
+        const check = checks.get(build)
+        if (check && running.has(check)) giveUp(check, build)
+        // A server closes its environments, and a restarted one starts another plugin.
+        if (this.environment?.name === 'client') dev?.close()
+      },
     },
     resolveId: {
       filter: { id: /^\/@ng\/type-errors$/ },

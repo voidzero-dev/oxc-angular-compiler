@@ -14,7 +14,7 @@ const DELAY = 100
 /** How long to wait at least between two looks at files that nothing tells of. */
 export const SEARCH_INTERVAL = 300
 
-/** How long to wait for a round before asking for it again, at first. */
+/** How long to wait for rounds before asking for them again, at first. */
 const PATIENCE = 1000
 
 /** What a new or deleted file is like that a check can depend on: a source, template, style, JSON. */
@@ -29,35 +29,50 @@ const IGNORED = /^(?:node_modules|\.(?:angular|git|hg|nx|svn))$/
 
 type Outcome = TypeCheckResult | Error
 
+interface WatchedBuild {
+  /** Its output directories. */
+  outputs: string[]
+  /** A file that only this build watches: a change of it starts a round. */
+  stamp: string | undefined
+  /** Whether Rolldown has told it of a change, and starts a round with that. */
+  isTold: boolean
+  /** Whether a round runs. */
+  isRunning: boolean
+  /** What its last round says of the check, once that is done. */
+  last?: string
+}
+
 /**
  * The project of builds that watch, which have one process.
  *
  * Rolldown starts a round for each change of a file that it is told to watch. A plugin that writes
  * types in each round would start the next one with that. On Linux, Rolldown also loses a file that
  * is deleted, even if it is there again. So it is told of none that only the check reads. This
- * follows them, checks again when one changes, and starts a round if the result is another one.
+ * follows them, checks again when one changes, and starts a round of each build whose last one had
+ * another result. The edit of a file that only one build has can fix the others too.
+ *
+ * All of this waits for the end of a round: a plugin may delete its types in there before it writes
+ * them again.
  */
 export class WatchedProject {
-  readonly checker: Promise<TypeCheckProcess>
-  /** The output directories of each of the builds. */
-  readonly builds = new Map<object, string[]>()
+  readonly #checker: Promise<TypeCheckProcess>
+  readonly #builds = new Map<object, WatchedBuild>()
   /** The tsconfig and the entries of the builds, which can be in an output directory too. */
-  readonly sources: Set<string>
-  /** A file that the builds watch: a change of it starts a round. */
-  readonly stamp: string | undefined
+  readonly #sources: Set<string>
   readonly #directory: string
   readonly #describe: (outcome: Outcome) => string
+  readonly #warn: (message: string) => void
   #watcher: { close(): void } | undefined
   #isClosed = false
-  /** The check of the last round. */
-  #last: Promise<TypeCheckResult> | undefined
   /** The last result, and the keys of its files. */
   #result: TypeCheckResult | undefined
   #files = new Set<string>()
-  /** What changed since the last check, but for what Rolldown has told of. */
+  /** What changed since the last check. */
   readonly #changed = new Set<string>()
+  /** Whether something did that is not in there. */
   #isIncomplete = false
   #timer: NodeJS.Timeout | undefined
+  #isComparing = false
   /** What the files that Rolldown has told of were like then, by {@link pathKey}. */
   readonly #told = new Map<string, string | undefined>()
   /**
@@ -69,6 +84,7 @@ export class WatchedProject {
   readonly #changing = new Set<string>()
   #search: NodeJS.Timeout | undefined
   #request: NodeJS.Timeout | undefined
+  #patience = PATIENCE
 
   /**
    * @param tsconfig its absolute path
@@ -84,54 +100,105 @@ export class WatchedProject {
     isPolling: boolean,
     warn: (message: string) => void,
   ) {
-    this.sources = new Set([tsconfig])
+    this.#sources = new Set([tsconfig])
     this.#directory = dirname(tsconfig)
     this.#describe = describe
-    try {
-      this.stamp = createStampFile()
-    } catch (error) {
-      warn(
-        'could not make a temporary file, so an edit of a file with only types starts no build: ' +
-          String(error),
-      )
-    }
-    this.checker = open().then(async (checker) => {
+    this.#warn = warn
+    this.#checker = open().then(async (checker) => {
       // Before the first check, so that nothing is missed that changes while it runs.
-      if (!isPolling) await this.#watch(warn)
+      if (!isPolling) await this.#watch()
       return checker
     })
   }
 
-  /** Checks for a round. If nothing changed since the last check, it is that one. */
-  check(): Promise<TypeCheckResult> {
-    clearTimeout(this.#request)
-    this.#last = this.checker.then((checker) => this.#check(checker))
-    return this.#last
+  get isClosed(): boolean {
+    return this.#isClosed
   }
 
-  /** Rolldown has told of a change, and starts a round with it. */
-  async change(file: string): Promise<void> {
-    if (this.stamp !== undefined && pathKey(file) === pathKey(this.stamp)) return
-    clearTimeout(this.#timer)
-    this.#timer = undefined
-    this.#changed.clear()
+  /**
+   * Checks for a round of `build` that starts, with its output directories and its entries. If
+   * nothing changed since the last check, it is that one.
+   */
+  start(build: object, outputs: string[], entries: string[]): Promise<TypeCheckResult> {
+    this.#stopTimers()
+    this.#patience = PATIENCE
+    for (const entry of entries) this.#sources.add(entry)
+    const { stamp } = this.#builds.get(build) ?? { stamp: this.#createStamp() }
+    const state: WatchedBuild = { outputs, stamp, isTold: false, isRunning: true }
+    this.#builds.set(build, state)
+    const check = this.#checker.then((checker) => {
+      this.#update(checker)
+      return this.#check(checker)
+    })
+    void outcomeOf(check).then((outcome) => (state.last = this.#describe(outcome)))
+    return check
+  }
+
+  /** What `build` has to watch, once it has started. */
+  stampOf(build: object): string | undefined {
+    return this.#builds.get(build)?.stamp
+  }
+
+  /** Rolldown has told `build` of a change, and starts a round with it. */
+  change(build: object, file: string): void {
+    const state = this.#builds.get(build)
+    if (!state) return
+    this.#stopTimers()
+    state.isTold = true
+    // Also for the stamp: other plugins may write files before the check.
+    this.#isIncomplete = true
     this.#told.set(pathKey(file), fileStamp(file))
-    const checker = await this.checker
-    checker.update({ isIncomplete: true })
   }
 
-  close(): void {
+  /**
+   * The round of `build` has ended. Nobody tells it if another plugin fails after the check: all
+   * waits for the next round then.
+   */
+  end(build: object): void {
+    const state = this.#builds.get(build)
+    if (!state) return
+    if (state.isRunning) {
+      state.isRunning = false
+    } else if (state.isTold) {
+      // Another plugin has failed before the check, and would do so again.
+      state.isTold = false
+      state.last = undefined
+    }
+    this.#compareSoon()
+  }
+
+  /** `build` does not watch any more. Without another one, this is closed. */
+  leave(build: object): void {
+    this.#builds.delete(build)
+    if (this.#builds.size > 0) return this.#compareSoon()
     this.#isClosed = true
-    clearTimeout(this.#timer)
+    this.#stopTimers()
     clearTimeout(this.#search)
-    clearTimeout(this.#request)
-    void this.checker.then((checker) => {
+    void this.#checker.then((checker) => {
       this.#watcher?.close()
       checker.close()
     })
   }
 
-  async #watch(warn: (message: string) => void) {
+  #createStamp(): string | undefined {
+    try {
+      return createStampFile()
+    } catch (error) {
+      this.#warn(
+        'could not make a temporary file, so an edit of a file with only types starts no build: ' +
+          String(error),
+      )
+      return undefined
+    }
+  }
+
+  #stopTimers() {
+    clearTimeout(this.#timer)
+    clearTimeout(this.#request)
+    this.#timer = undefined
+  }
+
+  async #watch() {
     // Only loaded with the option.
     const { watchFiles } = await import('../type-check/watch-files.js')
     this.#watcher = watchFiles(
@@ -140,10 +207,10 @@ export class WatchedProject {
       (file) => this.#add(file),
       () => {
         this.#isIncomplete = true
-        this.#checkSoon()
+        this.#compareSoon()
       },
       {
-        onError: (error) => warn(`${error}. Looking for file changes every few seconds.`),
+        onError: (error) => this.#warn(`${error}. Looking for file changes every few seconds.`),
         // The process ends with the watcher of Rolldown.
         watch: (directory, options, listener) =>
           watch(directory, { ...options, persistent: false }, listener),
@@ -156,15 +223,41 @@ export class WatchedProject {
     const key = pathKey(file)
     if (this.#told.has(key) && this.#told.get(key) === fileStamp(file)) return
     this.#changed.add(file)
-    this.#checkSoon()
+    this.#compareSoon()
   }
 
-  #checkSoon() {
-    if (!this.#isClosed) this.#timer ??= setTimeout(() => void this.#checkAgain(), DELAY).unref()
+  get #isBusy(): boolean {
+    return [...this.#builds.values()].some(({ isTold, isRunning }) => isTold || isRunning)
   }
 
-  async #checkAgain() {
-    this.#timer = undefined
+  #compareSoon() {
+    if (this.#isClosed || this.#isBusy) return
+    this.#timer ??= setTimeout(() => void this.#compare(), DELAY).unref()
+  }
+
+  /** Checks again if something changed, and starts a round of each build that says something else. */
+  async #compare() {
+    this.#stopTimers()
+    // If it could not start, the round has failed with that.
+    const checker = await this.#checker.catch(() => undefined)
+    if (!checker) return
+    this.#update(checker)
+    // The check of another call goes on until it has this change too.
+    if (this.#isComparing) return
+    this.#isComparing = true
+    const outcome = await outcomeOf(this.#check(checker))
+    this.#isComparing = false
+    // After a round, this is called again.
+    if (this.#isClosed || this.#isBusy) return
+    const text = this.#describe(outcome)
+    const isOther = ({ last }: WatchedBuild) => last !== undefined && last !== text
+    const others = [...this.#builds.values()].filter(isOther)
+    this.#startRounds(others.flatMap(({ stamp }) => stamp ?? []))
+  }
+
+  /** Tells the type checker what changed since the last check. */
+  #update(checker: TypeCheckProcess) {
+    if (this.#changed.size === 0 && !this.#isIncomplete) return
     const keyOf = fileKeys()
     const isWritten = this.#outputs(keyOf)
     // Not a log, for example.
@@ -173,13 +266,7 @@ export class WatchedProject {
     const isIncomplete = this.#isIncomplete
     this.#changed.clear()
     this.#isIncomplete = false
-    if (changed.length === 0 && !isIncomplete) return
-    const checker = await this.checker
-    checker.update({ changed, isIncomplete })
-    const outcome = await outcomeOf(this.#check(checker))
-    // A round that has started since then can have the same one.
-    const last = await outcomeOf(this.#last!)
-    if (!this.#isClosed && this.#describe(outcome) !== this.#describe(last)) this.#startRound()
+    if (changed.length > 0 || isIncomplete) checker.update({ changed, isIncomplete })
   }
 
   async #check(checker: TypeCheckProcess): Promise<TypeCheckResult> {
@@ -209,8 +296,8 @@ export class WatchedProject {
    * one of {@link fileKeys}.
    */
   #outputs(keyOf: (file: string) => string): (file: string) => boolean {
-    const own = Array.from(this.sources, keyOf)
-    const outputs = [...this.builds.values()].flat().map(directoryKey)
+    const own = Array.from(this.#sources, keyOf)
+    const outputs = [...this.#builds.values()].flatMap((build) => build.outputs).map(directoryKey)
     // Those that have sources in them too, as if the output directory is that of the project.
     const mixed = new Set(outputs.filter((output) => own.some((key) => key.startsWith(output))))
     return (file) => {
@@ -242,18 +329,20 @@ export class WatchedProject {
   }
 
   /**
-   * Asks for a round until there is one: Rolldown begins to watch the stamp at the end of the first
+   * Asks for rounds until they are there: Rolldown begins to watch a stamp at the end of the first
    * one, and on macOS it misses what changes while it begins to watch other files.
    */
-  #startRound(patience = PATIENCE) {
-    clearTimeout(this.#request)
-    if (this.stamp === undefined) return
-    try {
-      writeFileSync(this.stamp, `${performance.now()}`)
-    } catch {
-      // Something has emptied the directory for temporary files.
+  #startRounds(stamps: string[]) {
+    if (stamps.length === 0) return
+    for (const stamp of stamps) {
+      try {
+        writeFileSync(stamp, `${performance.now()}`)
+      } catch {
+        // Something has emptied the directory for temporary files.
+      }
     }
-    this.#request = setTimeout(() => this.#startRound(2 * patience), patience).unref()
+    this.#request = setTimeout(() => void this.#compare(), this.#patience).unref()
+    this.#patience *= 2
   }
 }
 

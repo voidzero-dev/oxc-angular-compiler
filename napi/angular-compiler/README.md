@@ -1279,10 +1279,10 @@ In a build:
 - An error fails the build before Vite empties the output directory. A warning does not.
 - The check runs beside the build, once for all environments and formats. With it,
   `vite build` of that client takes 6.3 s instead of 6.0 s on 4 cores.
-- With `vite build --watch`, an error fails the round, and the last output stays. A file
-  that is not in the output, such as one with only types, starts a round for all
-  environments when it is edited, created or deleted, but only if that changes the errors.
-  The list below has the exceptions.
+- With `vite build --watch`, an error fails the round, and the last output stays. If you
+  edit, create or delete a file and that changes the errors, there is a round for all
+  environments, also if the file is not in their output, such as one with only types. The
+  list below has the exceptions.
 - tsdown empties its output directory before the build starts, so an error leaves nothing
   there. With `--watch`, tsdown and Rolldown therefore print the errors and write the
   output. Without it, they fail.
@@ -1317,6 +1317,8 @@ What to know if other plugins or tools write files:
 - `vite build --watch` does not notice a new file outside of the directory of the tsconfig,
   such as the output of a library that was never built before, or a new template with an
   extension like `.txt`. Save a file of the project, too.
+- If another plugin fails a round of `vite build --watch`, the types may not be checked
+  again before the next round. Save a file that is in the output then.
 - Files in the output directory start no round. If the sources are in there too, this is
   so for the `.d.ts` and `.js` files that only the check reads, also if you write them by
   hand.
