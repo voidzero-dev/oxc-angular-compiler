@@ -485,7 +485,9 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
       // Vite watches its root. Of other files it only knows those that a page has loaded.
       if (!key.startsWith(root) && !outside.has(pathKey(file))) {
         outside.add(pathKey(file))
-        added.push(names.add(file))
+        // The watcher of macOS tells of a file by no other name. Others tell of it by the one that
+        // they were given, and Vite can have added it by that.
+        added.push(watcher.options.useFsEvents ? names.onDisk(file) : file)
       }
       return key
     })

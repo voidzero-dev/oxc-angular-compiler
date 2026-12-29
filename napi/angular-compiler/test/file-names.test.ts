@@ -92,6 +92,14 @@ describe('FileNames', () => {
     expect(ignoresCase().add(inCode)).toBe(inCode)
   })
 
+  it('has it for a script, too, without telling of its other names', () => {
+    const path = createFiles({ 'src/app.ts': '' })
+    const names = ignoresCase()
+    expect(names.onDisk(path('src/App.ts'))).toBe(path('src/app.ts'))
+    expect(names.add(path('src/App.ts'))).toBe(path('src/App.ts'))
+    expect(names.othersOf(path('src/app.ts'))).toEqual([])
+  })
+
   it('reads a directory once until files are created or deleted', () => {
     const path = createFiles({ 'src/a.html': '', 'src/b.html': '' })
     const names = ignoresCase()
@@ -114,6 +122,7 @@ describe('FileNames', () => {
     expect(isIgnored).not.toHaveBeenCalled()
     for (const name of ['src/App.html', 'src/app.html']) {
       expect(names.add(path(name))).toBe(path(name))
+      expect(names.onDisk(path(name))).toBe(path(name))
       expect(names.othersOf(path(name))).toEqual([])
     }
     expect(isIgnored).toHaveBeenCalledTimes(1)

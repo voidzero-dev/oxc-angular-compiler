@@ -1094,19 +1094,48 @@ describe('dev server', () => {
     await logs(log, [expect.anything(), expect.stringContaining('no errors')])
   })
 
-  it('watches a file outside of the root by its name on the disk', async () => {
-    vi.mocked(isFileSystemCaseSensitive).mockReturnValueOnce(false)
-    const project = createFakeProject({ files: ['src/app.ts', 'lib/Page.html', 'lib/New.html'] })
-    project.write('lib/page.html', '')
-    const { server, change, open } = await start(project, {}, { root: project.path('src') })
-    const add = vi.spyOn(server.watcher, 'add')
-    const files = () => add.mock.calls.flat(2).map((file) => file.replaceAll('\\', '/'))
+  /** Starts a server for `src`. The function has the files that its watcher is told of. */
+  async function startWatching(project: TypeCheckProject, useFsEvents: boolean) {
+    const isCaseSensitive = vi.mocked(isFileSystemCaseSensitive).mockReturnValue(false)
+    onTestFinished(() => void isCaseSensitive.mockReset())
+    const add = vi.fn()
+    const spy = {
+      name: 'watcher',
+      configureServer({ watcher }: ViteDevServer) {
+        watcher.options = { ...watcher.options, useFsEvents }
+        vi.spyOn(watcher, 'add').mockImplementation((files) => (add(files), watcher))
+      },
+    }
+    const { change, open } = await start(
+      project,
+      {},
+      { root: project.path('src'), plugins: [plugins(project), spy] },
+    )
     await (await open()).shows(null)
-    expect(files()).toEqual(['lib/page.html', 'lib/New.html'].map(project.path))
+    const files = () => add.mock.calls.flat(2).map((file: string) => file.replaceAll('\\', '/'))
+    return { change, files }
+  }
+
+  it('has macOS watch a file outside of the root by its name on the disk', async () => {
+    const inCode = ['lib/Text.ts', 'lib/Page.html', 'lib/New.html']
+    const project = createFakeProject({ files: ['src/app.ts', ...inCode] })
+    project.write('lib/text.ts', '')
+    project.write('lib/page.html', '')
+    const { change, files } = await startWatching(project, true)
+    const onDisk = ['lib/text.ts', 'lib/page.html', 'lib/New.html']
+    expect(files()).toEqual(onDisk.map(project.path))
     // The watcher forgets a file that is deleted, and is told of it again.
     project.write('lib/new.html', '')
     await change('lib/New.html', 'delete')
-    await vi.waitFor(() => expect(files().slice(2)).toEqual([project.path('lib/new.html')]), WAIT)
+    await vi.waitFor(() => expect(files().slice(3)).toEqual([project.path('lib/new.html')]), WAIT)
+  })
+
+  // Vite has a script by the name in the code, and would reload the page for the other one.
+  it('has other systems watch a file outside of the root by its name in the code', async () => {
+    const project = createFakeProject({ files: ['src/app.ts', 'lib/Text.ts'] })
+    project.write('lib/text.ts', '')
+    const { files } = await startWatching(project, false)
+    expect(files()).toEqual([project.path('lib/Text.ts')])
   })
 
   // The checker tells of the name in the code, and the watcher of macOS of the one on the disk.

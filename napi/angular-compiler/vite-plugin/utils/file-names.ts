@@ -5,7 +5,7 @@ import { normalizePath } from 'vite'
 
 import { foldCase } from './case-sensitive.js'
 
-/** Vite has two modules for a script that is imported by two names. */
+/** Vite has two modules for a script that is imported by two names, and `RootNames` is for those. */
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
 
 interface Watcher {
@@ -40,7 +40,7 @@ export class FileNames {
   /** `ignoresCase` is only called when it matters. */
   constructor(private readonly ignoresCase: () => boolean) {}
 
-  /** Has `watcher` tell of files by their names in the code. Its `root` has the name it uses. */
+  /** Has `watcher` tell of files by their names in the code. `root` is spelled as it spells it. */
   follow(watcher: Watcher, root: string): void {
     if (watcher === this.#watcher) return
     this.#watcher = watcher
@@ -59,19 +59,27 @@ export class FileNames {
   }
 
   /**
-   * To be called for each `file` that something is compiled from, whether it exists or not. Returns
-   * the name for a watcher, which is that on the disk: macOS tells of no other one, and neither does
-   * Rolldown on Windows.
+   * To be called for each `file` that something is compiled from, whether it exists or not: events
+   * are repeated for its name. Returns that for a watcher, see `onDisk`. A script is left alone.
    */
   add(file: string): string {
-    this.#ignoresCase ??= this.ignoresCase()
-    if (!this.#ignoresCase || SCRIPT_REGEX.test(file)) return file
+    if (SCRIPT_REGEX.test(file) || !this.#isCaseIgnored()) return file
     const path = normalizePath(file)
     const key = keyOf(path)
     const names = this.#names.get(key)
     if (names) names.add(path)
     else this.#names.set(key, new Set([path]))
-    const onDisk = this.#onDisk(path)
+    return this.onDisk(file)
+  }
+
+  /**
+   * The name that a watcher is to have for `file`, which is that on the disk: macOS tells of no other
+   * one, and neither does Rolldown on Windows. A link has its own name, not that of its target.
+   */
+  onDisk(file: string): string {
+    if (!this.#isCaseIgnored()) return file
+    const path = normalizePath(file)
+    const onDisk = this.#find(path)
     return onDisk === path ? file : normalize(onDisk)
   }
 
@@ -87,8 +95,12 @@ export class FileNames {
     this.#directories.clear()
   }
 
-  /** The name of a link, not of what it leads to. A file that does not exist has the one it is given. */
-  #onDisk(path: string): string {
+  #isCaseIgnored(): boolean {
+    return (this.#ignoresCase ??= this.ignoresCase())
+  }
+
+  /** A file that does not exist has the name that it is given. */
+  #find(path: string): string {
     const end = path.lastIndexOf('/')
     const name = path.slice(end + 1)
     const directory = this.#read(path.slice(0, end))
@@ -101,7 +113,7 @@ export class FileNames {
       const isRoot = keyOf(directory) === keyOf(this.#root)
       // `C:`, or nothing for `/`.
       const isTop = !directory.includes('/')
-      const path = isRoot ? this.#root : isTop ? directory : this.#onDisk(directory)
+      const path = isRoot ? this.#root : isTop ? directory : this.#find(directory)
       let names: string[] = []
       try {
         names = readdirSync(`${path}/`)
