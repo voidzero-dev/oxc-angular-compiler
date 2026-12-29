@@ -1008,8 +1008,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // The same for a script file that the compiler read, by its name below the root: the watcher of the
   // root may have it already, and would report each edit of it twice.
   function watchScript(file: string, normalizedFile: string): void {
-    const name = rootNames?.byRoot(normalizedFile) ?? normalizedFile
-    watchFile(name === normalizedFile ? file : name, name)
+    if (!rootNames) return watchFile(file, normalizedFile)
+    const name = rootNames.byRoot(normalizedFile)
+    if (watchedFiles.has(name)) return
+    watchFile(fileNames.ofScript(name === normalizedFile ? file : name), name)
   }
 
   // For each component .ts file, the set of component class names declared

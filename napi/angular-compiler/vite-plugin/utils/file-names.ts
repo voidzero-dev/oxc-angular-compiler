@@ -40,14 +40,16 @@ export class FileNames {
   readonly #directories = new Map<string, { path: string; names: Map<string, string> }>()
   #ignoresCase: boolean | undefined
   #root = ''
+  #isFsEvents = false
 
   /** `ignoresCase` is only called when it matters. */
   constructor(private readonly ignoresCase: () => boolean) {}
 
   /** Has `watcher` tell of files by their names in the code. `root` is that of Vite. */
   follow(watcher: Watcher, root: string): void {
+    this.#isFsEvents = !!watcher.options?.useFsEvents
     // A watcher keeps the spelling of the root, except for that of macOS.
-    this.#root = watcher.options?.useFsEvents ? '' : normalizePath(root)
+    this.#root = this.#isFsEvents ? '' : normalizePath(root)
     this.forgetDirectories()
     if (!this.#isCaseIgnored()) return
     const known = followers.get(watcher)
@@ -96,6 +98,11 @@ export class FileNames {
     const path = normalizePath(file)
     const onDisk = this.#find(path)
     return onDisk === path ? file : normalize(onDisk)
+  }
+
+  /** The same for a script that Vite may watch by its name in the code: only macOS needs another. */
+  ofScript(file: string): string {
+    return this.#isFsEvents ? this.onDisk(file) : file
   }
 
   /** The other names (normalized) that code has for `file`. */

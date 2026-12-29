@@ -13,6 +13,7 @@ import {
   renameSync,
   rmdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -22,7 +23,7 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { build, createServer, type InlineConfig, type Rolldown } from 'vite'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
-import { angular } from '../vite-plugin/index.js'
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
 import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
 
 const TIMEOUT = 60_000
@@ -39,6 +40,7 @@ const ignoresAccentForm = (() => {
 })()
 
 interface Component {
+  imports?: string
   /** What is in its decorator. */
   metadata: string
   /** The name on the disk of the file that is edited. */
@@ -76,13 +78,16 @@ function createProject(
     mkdirSync(dirname(join(root, file)), { recursive: true })
     writeFileSync(join(root, file), text)
   }
-  const writeText = ({ file }: Component, text: string) =>
-    write(file, file.endsWith('.html') ? text : `.a { content: '${text}' }`)
+  const writeText = ({ file }: Component, text: string) => {
+    if (file.endsWith('.ts')) write(file, `export const WORD = '${text}'`)
+    else write(file, file.endsWith('.html') ? text : `.a { content: '${text}' }`)
+  }
 
-  const writeCode = (name: string, { metadata }: Component) =>
+  const writeCode = (name: string, { imports = '', metadata }: Component) =>
     write(
       `src/${name}.ts`,
       `import { Component } from '@angular/core'
+${imports}
 @Component({ selector: 'a-${name}', ${metadata} })
 export class A {}
 console.log(A)
@@ -121,7 +126,7 @@ console.log(A)
   }
 }
 
-const config = (root: string, jit: boolean): InlineConfig => ({
+const config = (root: string, jit: boolean, options?: PluginOptions): InlineConfig => ({
   root,
   configFile: false,
   logLevel: 'silent',
@@ -132,14 +137,20 @@ const config = (root: string, jit: boolean): InlineConfig => ({
       enforce: 'pre',
       resolveId: (id) => (/^(@angular\/|tslib$)/.test(id) ? { id, external: true } : null),
     },
-    angular({ jit, workspaceRoot: root, zoneless: true }),
+    angular({ jit, workspaceRoot: root, zoneless: true, ...options }),
   ],
 })
 
 /** Starts a dev server. The function has the code of a component and its resources in a page. */
-async function serve(root: string, jit: boolean) {
+async function serve(
+  root: string,
+  jit: boolean,
+  options?: PluginOptions,
+  preserveSymlinks = false,
+) {
   const server = await createServer({
-    ...config(root, jit),
+    ...config(root, jit, options),
+    resolve: { preserveSymlinks },
     optimizeDeps: { noDiscovery: true },
     server: {
       middlewareMode: true,
@@ -255,3 +266,26 @@ describe.each([
     await edit(cafe, 'last-text', code)
   })
 })
+
+// Vite does not load the file, as the component has its value. So only the plugin has it watched, and
+// the watcher of macOS does not know the root in another case.
+it.runIf(ignoresCase)(
+  'a constant of a linked package is watched from a root in another case',
+  async () => {
+    const constant = {
+      word: {
+        imports: "import { WORD } from '@org/lib/word'",
+        metadata: 'template: `${WORD}`',
+        file: '../lib/word.ts',
+        others: { '../lib/package.json': '{ "name": "@org/lib" }' },
+      },
+    }
+    const { root, edit } = createProject(constant)
+    mkdirSync(join(root, 'node_modules/@org'), { recursive: true })
+    symlinkSync(join(root, '../lib'), join(root, 'node_modules/@org/lib'), 'junction')
+    const code = await serve(swapCase(root), false, { emitClassMetadata: false }, true)
+    expect(await code('word')).toContain('old-text')
+    await edit(constant, 'new-text', code)
+    await edit(constant, 'last-text', code)
+  },
+)

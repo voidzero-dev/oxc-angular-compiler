@@ -109,6 +109,7 @@ describe('FileNames', () => {
     const names = ignoresCase()
     expect(names.onDisk(path('src/App.ts'))).toBe(path('src/app.ts'))
     expect(names.add(path('src/App.ts'))).toBe(path('src/App.ts'))
+    expect(names.ofScript(path('src/App.ts'))).toBe(path('src/App.ts'))
     expect(names.othersOf(path('src/app.ts'))).toEqual([])
   })
 
@@ -290,10 +291,21 @@ const config = (root: string, plugins: Plugin[]): InlineConfig => ({
 
 describe('the dev server', () => {
   /** Starts a server for `root`, by default the project. The events of its watcher come from the tests. */
-  async function start(options: PluginOptions = {}, path = createProject(), root = path()) {
+  async function start(
+    options: PluginOptions = {},
+    path = createProject(),
+    root = path(),
+    isMacOS = false,
+  ) {
     const plugins = angular({ workspaceRoot: root, zoneless: true, ...options })
+    const system: Plugin = {
+      name: 'system',
+      configureServer({ watcher }) {
+        if (isMacOS) watcher.options = { ...watcher.options, useFsEvents: true }
+      },
+    }
     const server = await createServer({
-      ...config(root, plugins),
+      ...config(root, [system, ...plugins]),
       optimizeDeps: { noDiscovery: true },
       server: {
         middlewareMode: true,
@@ -380,6 +392,22 @@ describe('the dev server', () => {
     watched.mockClear()
     await load('/style.ts')
     expect(watched).toHaveBeenCalledWith(path('App.scss'))
+  })
+
+  // The watcher of macOS tells of no other name, not even of that of the root.
+  it('follows a script by its name on the disk on macOS', async () => {
+    const path = createProject()
+    const root = join(dirname(path()), swapCase(basename(path())))
+    standIn(root, path())
+    onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+    const imports = "import { WORD } from './word'\n"
+    writeFileSync(path('word.ts'), "export const WORD = 'text-1'")
+    writeFileSync(path('constant.ts'), imports + component('constant', 'template: `${WORD}`'))
+    const { load, server } = await start({ emitClassMetadata: false }, path, root, true)
+    const added = vi.spyOn(server.watcher, 'add')
+    expect(await load('/constant.ts')).toContain('text-1')
+    const files = added.mock.calls.flat(2).map((file) => normalizePath(String(file)))
+    expect(files).toContain(normalizePath(path('word.ts')))
   })
 
   it('starts again for a tsconfig', async () => {
