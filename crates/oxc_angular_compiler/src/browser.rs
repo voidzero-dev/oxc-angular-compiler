@@ -6,7 +6,7 @@
 
 use std::path::{Path, PathBuf};
 
-use oxc_allocator::{Allocator, CloneIn, TakeIn, Vec as ArenaVec};
+use oxc_allocator::{Allocator, CloneIn, GetAllocator, TakeIn, Vec as ArenaVec};
 use oxc_ast::ast::{
     AssignmentTarget, ClassBody, ClassElement, Expression, IdentifierName, PropertyKey, Statement,
 };
@@ -78,7 +78,8 @@ pub fn transform_for_browser(
     }
     let mut program = parsed.program;
     if typescript {
-        let mut split = SplitDecoratedStaticFields { allocator, errors: Vec::new() };
+        let ast = AstBuilder::from_program(allocator, &program);
+        let mut split = SplitDecoratedStaticFields { ast, errors: Vec::new() };
         split.visit_program(&mut program);
         if !split.errors.is_empty() {
             return BrowserTransformResult { errors: split.errors, ..Default::default() };
@@ -138,7 +139,7 @@ pub fn transform_for_browser(
 /// transform turns an initialized static field into a static block itself, before the legacy decorator pass sees the
 /// field, and the decorator is lost; a field without an initializer keeps it.
 struct SplitDecoratedStaticFields<'a> {
-    allocator: &'a Allocator,
+    ast: AstBuilder<'a>,
     errors: Vec<OxcDiagnostic>,
 }
 
@@ -152,28 +153,28 @@ impl<'a> VisitMut<'a> for SplitDecoratedStaticFields<'a> {
         if !body.body.iter().any(splits) {
             return;
         }
-        let allocator = self.allocator;
-        let ast = AstBuilder::new(allocator);
-        let mut elements = ArenaVec::with_capacity_in(body.body.len() + 1, &ast);
-        for mut element in body.body.take_in(&ast) {
+        let ast = &self.ast;
+        let allocator = ast.allocator();
+        let mut elements = ArenaVec::with_capacity_in(body.body.len() + 1, ast);
+        for mut element in body.body.take_in(ast) {
             if !splits(&element) {
                 elements.push(element);
                 continue;
             }
             let ClassElement::PropertyDefinition(prop) = &mut element else { unreachable!() };
-            let this = Expression::new_this_expression(SPAN, &ast);
+            let this = Expression::new_this_expression(SPAN, ast);
             let target = match &prop.key {
                 PropertyKey::StaticIdentifier(id) => {
-                    let name = IdentifierName::new(id.span, id.name, &ast);
-                    AssignmentTarget::new_static_member_expression(SPAN, this, name, false, &ast)
+                    let name = IdentifierName::new(id.span, id.name, ast);
+                    AssignmentTarget::new_static_member_expression(SPAN, this, name, false, ast)
                 }
                 PropertyKey::StaticStringLiteral(lit) => {
                     let key = Expression::StringLiteral(lit.clone_in(allocator));
-                    AssignmentTarget::new_computed_member_expression(SPAN, this, key, false, &ast)
+                    AssignmentTarget::new_computed_member_expression(SPAN, this, key, false, ast)
                 }
                 PropertyKey::StaticNumericLiteral(lit) => {
                     let key = Expression::NumericLiteral(lit.clone_in(allocator));
-                    AssignmentTarget::new_computed_member_expression(SPAN, this, key, false, &ast)
+                    AssignmentTarget::new_computed_member_expression(SPAN, this, key, false, ast)
                 }
                 _ => {
                     self.errors.push(
@@ -192,15 +193,15 @@ impl<'a> VisitMut<'a> for SplitDecoratedStaticFields<'a> {
                 AssignmentOperator::Assign,
                 target,
                 value,
-                &ast,
+                ast,
             );
             let block = ClassElement::new_static_block(
                 prop.span,
                 ArenaVec::from_value_in(
-                    Statement::new_expression_statement(SPAN, assign, &ast),
-                    &ast,
+                    Statement::new_expression_statement(SPAN, assign, ast),
+                    ast,
                 ),
-                &ast,
+                ast,
             );
             elements.push(element);
             elements.push(block);

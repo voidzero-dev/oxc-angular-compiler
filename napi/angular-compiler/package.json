@@ -99,7 +99,7 @@
     "rolldown": "^1.3.1",
     "rolldown-plugin-dts": "^0.30.1",
     "rxjs": "catalog:",
-    "sass": "^1.93.2",
+    "sass": "^2.0.0",
     "typescript": "catalog:",
     "vite": "catalog:",
     "vitest": "catalog:"

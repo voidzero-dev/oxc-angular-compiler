@@ -4071,10 +4071,8 @@ fn strip_typescript<'a>(
     let KeepConstEnumObjects { has_type_keys, has_tags, .. } = enums;
 
     if !use_define {
-        super::inherited_constructor::add_inherited_constructors(
-            &mut program,
-            oxc_ast::builder::AstBuilder::new(allocator),
-        );
+        let ast = oxc_ast::builder::AstBuilder::from_program(allocator, &program);
+        super::inherited_constructor::add_inherited_constructors(&mut program, ast);
     }
 
     // The transformer's enum lowering reads the member values that
@@ -4094,7 +4092,7 @@ fn strip_typescript<'a>(
     // member values again.
     let mut reads = ConstEnumReads {
         scoping: &scoping,
-        ast: oxc_ast::builder::AstBuilder::new(allocator),
+        ast: oxc_ast::builder::AstBuilder::from_program(allocator, &program),
         ambient: 0,
         changed: false,
     };
@@ -4108,7 +4106,7 @@ fn strip_typescript<'a>(
     let mut ambient_reads = super::ambient_enum_reads::InlineAmbientEnumReads::new(
         &program,
         &scoping,
-        oxc_ast::builder::AstBuilder::new(allocator),
+        oxc_ast::builder::AstBuilder::from_program(allocator, &program),
         imported_enum_reads,
     );
     let has_dropped_exports =
@@ -4120,7 +4118,7 @@ fn strip_typescript<'a>(
         scoping = build_scoping(&program);
     }
 
-    let ast = oxc_ast::builder::AstBuilder::new(allocator);
+    let ast = oxc_ast::builder::AstBuilder::from_program(allocator, &program);
     if super::merged_namespaces::read_through_namespaces(&mut program, &scoping, ast) {
         scoping = build_scoping(&program);
     }
