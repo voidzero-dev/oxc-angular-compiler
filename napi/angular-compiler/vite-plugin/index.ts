@@ -3393,11 +3393,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         )
 
         // An include wins over an exclude: keep the user's exclude.
-        const excluded = [
-          config.optimizeDeps?.exclude,
-          config.environments?.client?.optimizeDeps?.exclude,
-        ].flatMap((exclude) => exclude ?? [])
+        const clientDeps = [config.environments?.client?.optimizeDeps, config.optimizeDeps]
+        const excluded = clientDeps.flatMap((deps) => deps?.exclude ?? [])
         const include = (name: string) => (excluded.includes(name) ? [] : [name])
+        // Without discovery, Angular may not be prebundled at all.
+        const prebundlesAngular =
+          !clientDeps.find((deps) => deps?.noDiscovery !== undefined)?.noDiscovery ||
+          clientDeps.some((deps) => deps?.include?.some((name) => name.startsWith('@angular/')))
         return {
           css: {
             preprocessorOptions: quietDeps,
@@ -3416,7 +3418,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               // `@angular/platform-browser` is prebundled with it. An app that does
               // not import it, too, would load it once more for a package that is
               // not prebundled, and the page would stay empty.
-              ...(excluded.length > 0 ? include('@angular/common') : []),
+              ...(excluded.length > 0 && prebundlesAngular ? include('@angular/common') : []),
             ],
             exclude: ['@angular/platform-server'],
           },
@@ -4867,19 +4869,20 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       partial: pluginOptions.compilationMode === 'partial',
     }),
     // The last one: a build that fails for another reason does not wait for the check.
-    options.typeCheck &&
-      typeCheckPlugin(() => ({
-        tsconfig:
-          appTsconfigPath(resolvedConfig) ??
-          join(resolvedConfig?.root ?? workspaceRoot, 'tsconfig.json'),
-        // The Angular CLI and ng-packagr set the options of source maps themselves. A tsconfig of
-        // `ng generate library` has this one without `sourceMap`, which is an error (TS5051).
-        args: ['--inlineSources', 'false'],
-        angularVersion: pluginOptions.angularVersion,
-        fileReplacements: replacementsPlugin?.compilerReplacements(),
-        jit: pluginOptions.jit,
-        templateTransform: options.templateTransform,
-      })),
+    ...(options.typeCheck
+      ? typeCheckPlugin(() => ({
+          tsconfig:
+            appTsconfigPath(resolvedConfig) ??
+            join(resolvedConfig?.root ?? workspaceRoot, 'tsconfig.json'),
+          // The Angular CLI and ng-packagr set the options of source maps themselves. A tsconfig of
+          // `ng generate library` has this one without `sourceMap`, which is an error (TS5051).
+          args: ['--inlineSources', 'false'],
+          angularVersion: pluginOptions.angularVersion,
+          fileReplacements: replacementsPlugin?.compilerReplacements(),
+          jit: pluginOptions.jit,
+          templateTransform: options.templateTransform,
+        }))
+      : []),
   ].filter(Boolean) as Plugin[]
 }
 

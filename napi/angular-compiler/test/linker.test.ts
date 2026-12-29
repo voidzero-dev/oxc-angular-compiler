@@ -930,16 +930,25 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
 
     it('leaves @angular/common alone without an excluded package, or if it is one', async () => {
       const plugin = angular().find(({ name }) => name === '@oxc-angular/vite')!
-      const include = async (exclude?: string[]) =>
+      const include = async (exclude?: string[], optimizeDeps?: object, client?: object) =>
         (
           await (plugin.config as Function)(
-            { environments: { client: { optimizeDeps: { exclude } } } },
+            { optimizeDeps, environments: { client: { optimizeDeps: { exclude, ...client } } } },
             { command: 'serve' },
           )
         ).optimizeDeps.include
       expect(await include()).not.toContain('@angular/common')
       expect(await include(['fakelib'])).toContain('@angular/common')
       expect(await include(['fakelib', '@angular/common'])).not.toContain('@angular/common')
+      // Nor if no Angular is prebundled: this one would bring a second `@angular/core`.
+      const noDiscovery = { noDiscovery: true }
+      expect(await include(['fakelib'], noDiscovery)).not.toContain('@angular/common')
+      expect(await include(['fakelib'], {}, noDiscovery)).not.toContain('@angular/common')
+      expect(await include(['fakelib'], noDiscovery, { noDiscovery: false })).toContain(
+        '@angular/common',
+      )
+      const router = { include: ['@angular/router'] }
+      expect(await include(['fakelib'], noDiscovery, router)).toContain('@angular/common')
     })
   })
 })

@@ -93,7 +93,7 @@ const printed = new WeakSet<TypeCheckResult>()
 const watched = new Map<string, WatchedProject>()
 
 /** Reports type errors: in dev in the terminal and an overlay, and by failing a build. */
-export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugin {
+export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugin[] {
   // The build, if it has no environment (plain Rolldown).
   const self = {}
   const outputs = new Set<string>()
@@ -101,12 +101,29 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
   let server: ViteDevServer | undefined
   let dev: ReturnType<typeof checkInDev> | undefined
   let project: WatchedProject | undefined
+  /** Whether the system tells of no changes. */
+  let isPolling = false
   /** The check of each build. */
   const checks = new WeakMap<object, Promise<TypeCheckResult>>()
 
-  return {
+  const apply: Plugin['apply'] = ({ plugins }, { isPreview }) =>
+    !isPreview && !hasVitestPlugin(plugins)
+
+  const start: Plugin = {
+    name: '@oxc-angular/vite-type-check-start',
+    apply,
+    buildStart: {
+      // Before the plugins that generate sources here.
+      order: 'pre',
+      handler() {
+        project?.begin(this.environment ?? self)
+      },
+    },
+  }
+
+  const check: Plugin = {
     name: '@oxc-angular/vite-type-check',
-    apply: ({ plugins }, { isPreview }) => !isPreview && !hasVitestPlugin(plugins),
+    apply,
     configResolved(resolved) {
       config = resolved
       for (const { build } of Object.values(resolved.environments)) {
@@ -115,6 +132,8 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
     },
     options(options) {
       const { watch } = options
+      // Vite makes this of `build.watch.chokidar`, and ignores `build.watch.watcher`.
+      if (watch) isPolling = watch.watcher?.usePolling === true
       if (!watch || !watch.include) return null
       // Rolldown would not tell of the files that start a round.
       return { ...options, watch: { ...watch, include: [watch.include, STAMP_FILE].flat() } }
@@ -150,8 +169,6 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
         let check: Promise<TypeCheckResult>
         if (this.meta.watchMode) {
           if (!project || project.isClosed) {
-            const { watch } = this.environment?.config.build ?? {}
-            const isPolling = watch?.watcher?.usePolling === true
             const warn = (message: string) => this.warn(message)
             project = watchProject(getOptions(), build, isPolling, warn)
           }
@@ -253,6 +270,8 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
           : undefined,
     },
   }
+
+  return [start, check]
 }
 
 function hasOverlay({ config }: ViteDevServer): boolean {

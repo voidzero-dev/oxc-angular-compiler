@@ -196,8 +196,8 @@ export default defineConfig({
   tsconfig: 'tsconfig.lib.json',
   platform: 'neutral',
   outDir: '../../dist/kit',
-  // An entry point imports the others by name, as with ng-packagr
-  deps: { neverBundle: [/^@acme\/kit(\/|$)/] },
+  // As with ng-packagr, neither the other entry points nor Angular and RxJS are bundled
+  deps: { neverBundle: [/^@acme\/kit(\/|$)/, /^@angular\//, /^rxjs(\/|$)/] },
   dts: true,
   sourcemap: true,
   copy: ['package.json', 'README.md', 'CHANGELOG.md', 'theme'],
@@ -229,7 +229,12 @@ ng-packagr writes `exports` and finds the entry points by itself. Here you do th
    With `"type": "module"`, tsdown writes `index.js` and `index.d.ts`, and `paths` to `./dist/kit` still find them.
    Without it they are `index.mjs` and `index.d.mts`, and the app says `TS2307 Cannot find module`.
 
-2. In `tsconfig.lib.json`, `paths` for all entry points of the library:
+2. In the same file, name each package that the library imports in `peerDependencies` or `dependencies`.
+   `ng generate library` only names `@angular/core` and `@angular/common`, and tsdown bundles what is missing, which it
+   tells with `Detected dependencies in bundle`. With a second `@angular/router` or `@angular/forms`, an app fails
+   with NG0201.
+
+3. In `tsconfig.lib.json`, `paths` for all entry points of the library:
 
    ```json
    "paths": {

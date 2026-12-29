@@ -1,6 +1,6 @@
 /** The option `typeCheck`: what a build, a build that watches and the dev server do with errors. */
 import type { ChildProcess } from 'node:child_process'
-import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
+import { existsSync, linkSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -716,13 +716,16 @@ describe('build that watches', () => {
     project.edit('src/app.ts', 'import', "import type { Name } from './name'\nimport")
     project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
     const { config } = buildConfig(project)
-    const watch = { watcher: { usePolling: true } }
+    const watch = { chokidar: { usePolling: true } }
     const watcher = await build({ ...config, build: { ...config.build, watch } })
     const { ends } = follow(watcher as Rolldown.RolldownWatcher)
     await ends()
-    project.write('src/name.ts', 'export type Name = number')
+    // The system tells of a change in the directory where it is made.
+    project.write('node_modules/host/index.ts', '')
+    linkSync(project.path('src/name.ts'), project.path('node_modules/host/name.ts'))
+    project.write('node_modules/host/name.ts', 'export type Name = number')
     await ends('error TS2345: ')
-    project.write('src/name.ts', 'export type Name = string')
+    project.write('node_modules/host/name.ts', 'export type Name = string')
     await ends()
   })
 
@@ -871,6 +874,65 @@ describe('build that watches', () => {
       expect(checks).toEqual(checks.map(() => 0))
     },
   )
+
+  it('has few rounds for the types of a program that no plugin waits for', async () => {
+    const project = createProject({ 'src/types/name.ts': 'export type Name = string' })
+    project.edit('src/app.ts', 'import', "import type { Name } from './types/name'\nimport")
+    project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+    let rounds = 0
+    const generator: Plugin = {
+      name: 'generator',
+      buildStart: () => void rounds++,
+      closeBundle() {
+        rmSync(project.path('src/types'), { recursive: true, force: true, maxRetries: 5 })
+        setTimeout(() => project.write('src/types/name.ts', 'export type Name = string'), 300)
+      },
+    }
+    const { config } = buildConfig(project)
+    const watcher = await build({
+      ...config,
+      plugins: [generator, config.plugins],
+      build: { ...config.build, watch: {} },
+    })
+    const { ends } = follow(watcher as Rolldown.RolldownWatcher, project)
+    let last = -1
+    const isQuiet = () => {
+      const before = last
+      last = rounds
+      expect(rounds).toBe(before)
+    }
+    await vi.waitFor(isQuiet, { timeout: WAIT, interval: 2500 })
+    // Without waits, these are more than three in a second, until one is late by chance.
+    expect(rounds).toBeLessThan(15)
+    await ends()
+  })
+
+  // Rolldown tells both of each change, and starts a round of those that have the file.
+  it('goes on after a round that only one of the builds of Rolldown has', async () => {
+    const project = createProject({
+      'src/a.ts': "import type { Name } from './name'\nconst a: Name = 'Ada'\nconsole.log(a)",
+      'src/b.ts': "console.log('b')",
+      'src/name.ts': 'export type Name = string',
+    })
+    let errors = 0
+    const rounds = { a: 0, b: 0 }
+    const watcher = watch(
+      (['a', 'b'] as const).map((name) => ({
+        input: project.path(`src/${name}.ts`),
+        cwd: project.root,
+        external,
+        onLog: () => void errors++,
+        plugins: [{ name: 'count', buildStart: () => void rounds[name]++ }, plugins(project)],
+        output: { dir: `dist/${name}` },
+      })),
+    )
+    const { until } = follow(watcher, project)
+    await until(() => expect(rounds.b).toBe(1))
+    await until(() => expect(rounds.b).toBeGreaterThan(1), 'src/b.ts')
+    expect(errors).toBe(0)
+    project.write('src/name.ts', 'export type Name = number')
+    await until(() => expect(errors).toBeGreaterThan(1), 'src/name.ts')
+  })
 
   it('checks a template that is edited as `templateTransform` returns it', async () => {
     const project = createProject()
