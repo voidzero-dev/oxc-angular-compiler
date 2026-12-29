@@ -136,6 +136,9 @@ beforeEach(() => {
 
 ### Styles of components
 
+- **`light-dark()`:** A build now keeps it, also in global styles, where Vite rewrote it for older browsers. Browsers
+  before Chrome 123, Firefox 120 and Safari 17.5 don't know it, and leave out the declaration. If you need them, set
+  `css: { lightningcss: { exclude: 0 } }` in the Vite config to have it rewritten.
 - **Inline `styles` and `<style>` in templates:** They now go through your PostCSS config, and through Sass or Less if
   `inlineStylesExtension` is set. If you have one of these, look at the components with such styles.
 - **Relative `url()`:** The file next to the stylesheet is now found, and is part of the build. Copies in `public`
