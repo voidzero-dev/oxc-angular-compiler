@@ -154,8 +154,8 @@ beforeEach(() => {
   "An error occurred while prerendering route". If a page needs something that the build can't reach, such as an API,
   set `angular({ prerender: false })`: the server then renders these routes on request.
 - Angular and the packages that depend on it are now linked and bundled into the server. You can remove
-  `import '@angular/compiler'` from `src/server.ts`, and these packages from `ssr.noExternal`. A package that Node.js
-  should load itself goes into `ssr.external`.
+  `import '@angular/compiler'` from `src/server.ts`, and these packages from `ssr.noExternal`. Another package that
+  Node.js should load itself goes into `ssr.external`, but no Angular package or library: they need the linker.
 
 ### Libraries and the low-level API
 
@@ -816,7 +816,9 @@ Like the Angular CLI, the plugin defines `ngServerMode` as `true` in server
 environments, in dev and in builds. It adds `@angular/core` and the installed
 packages that depend on it to their `resolve.noExternal`: loaded by Node.js, they
 would lack the linker, `ngServerMode` and the other defines. Other dependencies
-stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
+stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins,
+so do not list Angular packages or libraries there: the server would fail with
+"needs to be compiled using the JIT compiler". The plugin warns about them.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 
 The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` of

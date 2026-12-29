@@ -61,7 +61,7 @@ with zone.js imports it only in `src/main.ts`: the server gets `zone.js/node` by
 | --- | --- |
 | `outputMode: "static"` with an `ssr.entry` | `outputMode: 'static'`, and `environments.ssr.build.outDir: '.angular/server'`. The build still needs a server, but you do not deploy it |
 | `outputMode: "static"` without one | The same, with the file [below](#a-static-site-without-srcserverts) as `input` |
-| `externalDependencies` | `environments.ssr.resolve.external: ['express']`, next to `noExternal: true` |
+| `externalDependencies` | `environments.ssr.resolve.external: ['express']`, next to `noExternal: true`. Never a package with Angular code, which needs the linker |
 | `ssr.platform: "neutral"` | `environments.ssr.build.rolldownOptions.platform: 'neutral'`, and a `server.ts` with `AngularAppEngine` and `createRequestHandler` |
 | `extractLicenses` | `environments.client.build.license: { fileName: '3rdpartylicenses.txt' }`. In the `build` at the top, the server gets a file, too |
 
