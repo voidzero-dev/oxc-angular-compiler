@@ -67,7 +67,7 @@ import { createStampFile, ssrManifestPlugin } from './angular-ssr-manifest-plugi
 import { typeCheckPlugin } from './angular-type-check-plugin.js'
 import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
-import { isFileSystemCaseSensitive } from './utils/case-sensitive.js'
+import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
 import { styleTargets } from './utils/css-target.js'
 import {
   combineErrors,
@@ -2590,8 +2590,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function appTsconfigState(): TsconfigState & { has(file: string): boolean } {
     const root = resolvedConfig?.root ?? workspaceRoot
     const state = readTsconfigState(appTsconfigPath(resolvedConfig) ?? join(root, 'tsconfig.json'))
-    const files = new Set(state.files.map((file) => normalizePath(file)))
-    return { ...state, has: (file) => files.has(normalizePath(file)) }
+    // The watcher tells of the name on the disk, and an `extends` can have it in another case.
+    const files = new Set(state.files.map(pathKey))
+    return { ...state, has: (file) => files.has(pathKey(file)) }
   }
 
   /**
@@ -2609,7 +2610,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
     const read = () => {
       const state = appTsconfigState()
-      for (const file of state.files) {
+      for (const name of state.files) {
+        const file = fileNames.onDisk(name)
         // Vite watches the root.
         if (!normalizePath(file).startsWith(`${config.root}/`) && existsSync(file)) {
           watcher.add(file)
@@ -2690,11 +2692,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       | undefined,
   ): void {
     if (!context?.meta?.watchMode) return
-    if (rolldownBuild) {
-      // Each build of Rolldown reads it again, but Rolldown does not watch the ones that it extends.
-      for (const file of appTsconfigState().files) if (existsSync(file)) context.addWatchFile(file)
-      return
+    const watch = ({ files }: TsconfigState) => {
+      for (const file of files) if (existsSync(file)) context.addWatchFile(fileNames.onDisk(file))
     }
+    // Each build of Rolldown reads it again, but Rolldown does not watch the ones that it extends.
+    if (rolldownBuild) return watch(appTsconfigState())
     if (resolvedConfig?.command !== 'build') return
     if (!watchedTsconfig) {
       watchedTsconfig = { state: appTsconfigState(), environments: new Set() }
@@ -2709,7 +2711,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
     const { state, stamp, environments } = watchedTsconfig
     environments.add(context.environment)
-    for (const file of state.files) if (existsSync(file)) context.addWatchFile(file)
+    watch(state)
     if (stamp !== undefined) context.addWatchFile(stamp)
     if (hasNewAngularOptions) {
       checkTsconfigOptions(resolvedConfig, appTsconfigPath(resolvedConfig))
@@ -3420,9 +3422,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       configureServer(server) {
         viteServer = server
         watchedFiles.clear()
+        fileNames.follow(server.watcher, server.config.root)
         restartOnTsconfigChange(server)
         fileChanges.watch(server)
-        fileNames.follow(server.watcher, server.config.root)
 
         // No custom file watcher — Vite's chokidar already watches every file
         // it knows about, and `transform()` has it watch component templates and

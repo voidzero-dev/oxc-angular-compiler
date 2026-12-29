@@ -41,10 +41,11 @@ vi.mock('node:fs', async (importOriginal) => {
   return { ...original, readdirSync: vi.fn(readdirSync) }
 })
 
-vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../vite-plugin/utils/case-sensitive.js')>()),
-  isFileSystemCaseSensitive: () => false,
-}))
+vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../vite-plugin/utils/case-sensitive.js')>()
+  const pathKey = (path: string) => original.foldCase(path.replaceAll('\\', '/'))
+  return { ...original, isFileSystemCaseSensitive: () => false, pathKey }
+})
 
 beforeEach(() => void vi.mocked(readdirSync).mockClear())
 
@@ -194,13 +195,15 @@ function standIn(name: string, file: string) {
 
 /** A project whose files are named in another case in the code. */
 function createProject() {
-  const path = createFiles({ 'tsconfig.json': '{}', ...APP.files })
+  const path = createFiles(APP.files)
   for (const [name, file] of Object.entries(APP.names)) standIn(path(name), path(file))
   return path
 }
 
 const APP = {
   files: {
+    'tsconfig.json': '{ "extends": "./tsconfig.Base.json" }',
+    'tsconfig.base.json': '{}',
     'template.ts': component('template', "templateUrl: './App.html'"),
     'other.ts': component('other', "templateUrl: './app.html'"),
     'late.ts': component('late', "templateUrl: './Late.html'"),
@@ -218,6 +221,7 @@ const APP = {
     'Alone.html': 'alone.html',
     'App.scss': 'app.scss',
     '_Partial.scss': '_partial.scss',
+    'tsconfig.Base.json': 'tsconfig.base.json',
   },
 }
 
@@ -299,6 +303,24 @@ describe('the dev server', () => {
     }
   })
 
+  it('starts again for a tsconfig', async () => {
+    const { server, path } = await start()
+    const restart = vi.spyOn(server, 'restart').mockResolvedValue()
+    writeFileSync(path('tsconfig.base.json'), '{ "compilerOptions": { "target": "ES2020" } }')
+    server.watcher.emit('change', path('tsconfig.base.json'))
+    expect(restart).toHaveBeenCalledTimes(1)
+  })
+
+  it('watches a tsconfig outside of the root by its name on the disk', async () => {
+    const outside = createFiles({ 'tsconfig.base.json': '{}' })
+    standIn(outside('tsconfig.Base.json'), outside('tsconfig.base.json'))
+    const { server } = await start({ tsconfig: outside('tsconfig.Base.json') })
+    const add = vi.spyOn(server.watcher, 'add')
+    // It looks which files to watch from now on.
+    server.watcher.emit('change', outside('tsconfig.base.json'))
+    expect(add.mock.calls).toEqual([[outside('tsconfig.base.json')]])
+  })
+
   it('loads the page again in JIT mode', async () => {
     const { edit, loadResource, told } = await start({ jit: true })
     for (const [url, file, text, expected] of [
@@ -347,11 +369,8 @@ describe('a build', () => {
     const files: string[] = []
     const plugins = angular({ workspaceRoot: path(), zoneless: true, ...options })
     for (const plugin of plugins) {
-      const hooks = [plugin.load, plugin.transform] as { handler: Function }[]
-      for (const hook of hooks) {
-        const handler = hook?.handler
-        if (!handler) continue
-        hook.handler = function (this: Rolldown.PluginContext, ...args: unknown[]) {
+      const spyOn = (handler: Function) =>
+        function (this: Rolldown.PluginContext, ...args: unknown[]) {
           const addWatchFile = this.addWatchFile.bind(this)
           this.addWatchFile = (file) => {
             files.push(normalizePath(file))
@@ -359,7 +378,9 @@ describe('a build', () => {
           }
           return handler.apply(this, args)
         }
-      }
+      if (typeof plugin.buildStart === 'function') plugin.buildStart = spyOn(plugin.buildStart)
+      const hooks = [plugin.load, plugin.transform] as { handler: Function }[]
+      for (const hook of hooks) if (hook?.handler) hook.handler = spyOn(hook.handler)
     }
     const input = ['template.ts', 'style.ts', 'partial.ts'].map(path)
     const result = await build({
@@ -386,7 +407,9 @@ describe('a build', () => {
     const files = await watchedFiles(path, { jit }, true)
     expect(files).toEqual(
       expect.arrayContaining(
-        ['app.html', 'app.scss', '_partial.scss'].map((file) => normalizePath(path(file))),
+        ['app.html', 'app.scss', '_partial.scss', 'tsconfig.base.json'].map((file) =>
+          normalizePath(path(file)),
+        ),
       ),
     )
   })
