@@ -7,6 +7,7 @@ import type { TypeCheckOptions, TypeCheckOutput, TypeCheckResult } from '#bindin
 import type { ErrorPayload, Plugin, ResolvedConfig, ViteDevServer } from 'vite'
 
 import { hasVitestPlugin } from './angular-server-plugin.js'
+import { STAMP_FILE } from './angular-ssr-manifest-plugin.js'
 import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
 import { codeFrame } from './utils/diagnostic.js'
 import { directoryKey, fileKeys, fileStamp } from './utils/file-keys.js'
@@ -111,6 +112,12 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
       for (const { build } of Object.values(resolved.environments)) {
         outputs.add(resolve(resolved.root, build.outDir))
       }
+    },
+    options(options) {
+      const { watch } = options
+      if (!watch || !watch.include) return null
+      // Rolldown would not tell of the files that start a round.
+      return { ...options, watch: { ...watch, include: [watch.include, STAMP_FILE].flat() } }
     },
     outputOptions({ dir, file }) {
       outputs.add(dir ?? (file === undefined ? 'dist' : dirname(file)))

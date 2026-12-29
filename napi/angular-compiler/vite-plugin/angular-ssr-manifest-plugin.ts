@@ -572,6 +572,9 @@ export function createStampFile(): string {
   return path
 }
 
+/** The files that {@link createStampFile} makes. */
+export const STAMP_FILE = /[\\/]oxc-angular-ssr-[^\\/]+[\\/]client\.stamp$/
+
 function newClientRound(): ClientRound {
   let resolve!: () => void
   const promise = new Promise<void>((r) => (resolve = r))

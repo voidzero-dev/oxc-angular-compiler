@@ -712,6 +712,21 @@ describe('build that watches', () => {
     await ends()
   })
 
+  it('notices a file that only has types if the build only watches some files', async () => {
+    const project = createProject({ 'src/name.ts': 'export type Name = string' })
+    project.edit('src/app.ts', 'import', "import type { Name } from './name'\nimport")
+    project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+    const { config } = buildConfig(project)
+    const watch = { include: /[\\/]src[\\/]/ }
+    const watcher = await build({ ...config, build: { ...config.build, watch } })
+    const { ends } = follow(watcher as Rolldown.RolldownWatcher, project)
+    await ends()
+    project.write('src/name.ts', 'export type Name = number')
+    await ends('error TS2345: ', 'src/name.ts')
+    project.write('src/name.ts', 'export type Name = string')
+    await ends('no error', 'src/name.ts')
+  })
+
   /** Starts a build of a project that uses a type of the library `lib/dist`. */
   async function watchWithLibrary(tsconfig: string) {
     const project = createProject({
