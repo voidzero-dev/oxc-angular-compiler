@@ -136,9 +136,6 @@ beforeEach(() => {
 
 ### Styles of components
 
-- **`light-dark()`:** A build now rewrites it for older browsers, as it did before in global styles. A dark mode that
-  the app switches on then stays light, or both colours are lost. To keep it, set `build.cssTarget` to
-  `['chrome123', 'edge123', 'firefox120', 'safari17.5']`.
 - **Inline `styles` and `<style>` in templates:** They now go through your PostCSS config, and through Sass or Less if
   `inlineStylesExtension` is set. If you have one of these, look at the components with such styles.
 - **Relative `url()`:** The file next to the stylesheet is now found, and is part of the build. Copies in `public`
@@ -161,7 +158,7 @@ beforeEach(() => {
 
 With `compilationMode: 'partial'`, compare the package with your last release, and try it in an app before you publish
 it. Expect minified styles, `isStandalone: true`, more details in `dependencies`, and in a `vite build` the code
-behind `ngDevMode`. With `light-dark()`, a `vite build` needs the `build.cssTarget` above.
+behind `ngDevMode`.
 
 A build can also fail with NG3003: a template uses a class whose file imports the component's file. Move the code that
 both files need to a third one. If the class injects the component, let it inject an `InjectionToken` instead, which
@@ -283,11 +280,6 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
 
 Scripts and styles are now in `assets/` and have other names. If the server has cache rules for
 `main-*.js`, change them.
-
-With a theme of Angular Material, or `light-dark()` in the styles, add
-`cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite
-rewrites `light-dark()`, and a dark mode that the app switches on stays light in the build. If no stylesheet
-sets `color-scheme`, both colours are lost.
 
 An app with NgModules can get a third bigger, since all that an NgModule imports stays in it.
 
@@ -573,6 +565,9 @@ interface TransformOptions {
   minifyComponentStyles?: boolean
   // Browsers the minified styles have to work in, as Lightning CSS targets
   componentStyleTargets?: StyleTargets
+  // Features of Lightning CSS to lower always, or never (1048576: `light-dark()`)
+  componentStyleInclude?: number
+  componentStyleExclude?: number
 
   // Default for components that do not set their own (project-wide option)
   preserveWhitespaces?: boolean
@@ -794,7 +789,7 @@ interface PluginOptions {
 
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
 
-Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies. That rewrites `light-dark()` too, see the note on it in [the guide](#a-normal-project).
+Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies. Only `light-dark()` stays as it is, also in global styles, as in the Angular CLI: what Lightning CSS writes instead ignores a dark mode that the app switches on, and can lose both colours. To choose yourself what is rewritten, set `css.lightningcss.include` or `exclude`, which also apply to component styles. With `exclude: 0`, `light-dark()` is rewritten too.
 
 Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import. A URL like `/logo.png` leads to the file in `public`, also when Vite has a `base`.
 
@@ -1114,8 +1109,8 @@ There, the plugin has no Vite config to read:
   and no `css` options. Files of relative `url()`s are inlined.
 - `minifyComponentStyles: 'auto'` minifies the styles of a library, as
   ng-packagr does. In `'full'` mode it follows Rolldown's `output.minify`. The
-  browsers are the first ones with `light-dark()`, which stays as it is: Chrome
-  and Edge 123, Firefox 120 and Safari 17.5.
+  browsers are those of Vite's default `build.cssTarget`, and `light-dark()`
+  stays as it is.
 
 What an application needs from Vite is missing: `ngDevMode`, `ngJitMode`,
 `ngI18nClosureMode` and `ngServerMode` are not defined, the build optimizer does

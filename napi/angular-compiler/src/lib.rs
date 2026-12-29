@@ -38,7 +38,10 @@ use oxc_angular_compiler::{
     compile_template_for_hmr, compile_template_to_js_with_options,
     encapsulate_style_for_version as rust_encapsulate_style_for_version,
     generate_hmr_update_module, generate_hmr_update_module_from_js, generate_style_update_module,
-    styles::minify_component_style as rust_minify_component_style,
+    styles::{
+        StyleBrowsers, StyleFeatures, StyleTargets as RustStyleTargets,
+        minify_component_style as rust_minify_component_style,
+    },
 };
 use oxc_diagnostics::{
     GraphicalReportHandler, GraphicalTheme, LabeledSpan, NamedSource, OxcDiagnostic,
@@ -217,7 +220,7 @@ pub struct StyleTargets {
     pub samsung: Option<u32>,
 }
 
-impl From<StyleTargets> for oxc_angular_compiler::styles::StyleTargets {
+impl From<StyleTargets> for StyleBrowsers {
     fn from(targets: StyleTargets) -> Self {
         Self {
             android: targets.android,
@@ -230,6 +233,20 @@ impl From<StyleTargets> for oxc_angular_compiler::styles::StyleTargets {
             safari: targets.safari,
             samsung: targets.samsung,
         }
+    }
+}
+
+/// What minified styles are lowered for: `browsers`, and the features `include` and `exclude`.
+fn style_targets(
+    browsers: Option<StyleTargets>,
+    include: Option<u32>,
+    exclude: Option<u32>,
+) -> RustStyleTargets {
+    let features = |flags: Option<u32>| StyleFeatures::from_bits_truncate(flags.unwrap_or(0));
+    RustStyleTargets {
+        browsers: browsers.map(Into::into),
+        include: features(include),
+        exclude: features(exclude),
     }
 }
 
@@ -613,6 +630,14 @@ pub struct TransformOptions {
     /// (`max-width: 1px` becomes `width<=1px`).
     pub component_style_targets: Option<StyleTargets>,
 
+    /// The features of Lightning CSS (its `Features` flags) that minified component styles are
+    /// always lowered for, also when the browsers support them, like its option `include`.
+    pub component_style_include: Option<u32>,
+
+    /// The features of Lightning CSS (its `Features` flags) that minified component styles are
+    /// never lowered for, like its option `exclude`: `1048576` keeps `light-dark()`.
+    pub component_style_exclude: Option<u32>,
+
     /// Compilation mode: `"full"` (default) or `"partial"`.
     ///
     /// - `"full"` emits fully-resolved Ivy definitions (`ɵɵdefineComponent`,
@@ -707,7 +732,11 @@ impl From<TransformOptions> for RustTransformOptions {
             // Class metadata for TestBed support
             emit_class_metadata: options.emit_class_metadata.unwrap_or(true),
             minify_component_styles: options.minify_component_styles.unwrap_or(false),
-            component_style_targets: options.component_style_targets.map(Into::into),
+            component_style_targets: Some(style_targets(
+                options.component_style_targets,
+                options.component_style_include,
+                options.component_style_exclude,
+            )),
             // In `resolvedResources` (see `convert_resources`)
             processed_styles: None,
             compilation_mode: options.compilation_mode.map_or_else(Default::default, |mode| mode.0),
@@ -1956,6 +1985,8 @@ pub fn encapsulate_style(
 ///
 /// * `css` - The CSS to minify
 /// * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+/// * `include` - The features to lower always, as in `TransformOptions.componentStyleInclude`
+/// * `exclude` - The features to keep, as in `TransformOptions.componentStyleExclude`
 ///
 /// # Returns
 ///
@@ -1966,8 +1997,13 @@ pub fn encapsulate_style(
 /// Throws when the CSS nests too deep to minify on the calling thread and a
 /// thread with a larger stack could not be started.
 #[napi]
-pub fn minify_component_style(css: String, targets: Option<StyleTargets>) -> napi::Result<String> {
-    let targets = targets.map(Into::into);
+pub fn minify_component_style(
+    css: String,
+    targets: Option<StyleTargets>,
+    include: Option<u32>,
+    exclude: Option<u32>,
+) -> napi::Result<String> {
+    let targets = Some(style_targets(targets, include, exclude));
     // Nested CSS rules are minified recursively.
     let minified = compile_guarded(|| rust_minify_component_style(&css, targets))?;
     Ok(minified.unwrap_or(css))
@@ -4584,8 +4620,9 @@ mod tests {
     #[test]
     fn minify_component_style_reports_a_missing_thread() {
         let css = deep_css();
-        assert!(minify_component_style(css.clone(), None).is_ok());
-        let error = without_compile_thread(|| minify_component_style(css, None)).unwrap_err();
+        assert!(minify_component_style(css.clone(), None, None, None).is_ok());
+        let error =
+            without_compile_thread(|| minify_component_style(css, None, None, None)).unwrap_err();
         assert!(error.reason.contains(NO_THREAD), "{}", error.reason);
     }
 

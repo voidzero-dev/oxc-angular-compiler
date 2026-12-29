@@ -1,5 +1,5 @@
 import type { StyleTargets } from '#binding'
-import type { ResolvedConfig } from 'vite'
+import type { CSSOptions, ResolvedConfig } from 'vite'
 
 /** The browsers each ECMAScript version stands for in a target (Vite's `esMap`). */
 const ES_BROWSERS: Record<string, string[]> = {
@@ -27,13 +27,21 @@ const BROWSERS: Record<string, keyof StyleTargets> = {
   safari: 'safari',
 }
 
+/** `Features.LightDark` of Lightning CSS. */
+const LIGHT_DARK = 1 << 20
+
 /**
- * The `cssTarget` of builds outside Vite (plain Rolldown, tsdown), which have no option for it: the
- * first browsers with `light-dark()`. For Vite's default, which has older ones, Lightning CSS
- * replaces it by variables that only have a value below a `color-scheme` of the same stylesheet. A
- * library mostly leaves that to the app, whose components would lose both colours.
+ * What to add to the `css.lightningcss` of the user, so that `light-dark()` stays as it is, as in
+ * the Angular CLI. For older browsers, such as those of Vite's default `build.cssTarget`, Lightning
+ * CSS replaces it by variables that only follow a `color-scheme` of the same stylesheet: a dark mode
+ * that the app switches on stays light, and without a `color-scheme` there, both colours are lost.
  */
-export const ROLLDOWN_CSS_TARGET = ['chrome123', 'edge123', 'firefox120', 'safari17.5']
+export function lightningCssOptions(
+  options?: CSSOptions['lightningcss'],
+): CSSOptions['lightningcss'] {
+  const isSet = options?.include !== undefined || options?.exclude !== undefined
+  return isSet ? undefined : { exclude: LIGHT_DARK }
+}
 
 /**
  * `build.cssTarget` as Lightning CSS targets, the way Vite converts it for the CSS it minifies

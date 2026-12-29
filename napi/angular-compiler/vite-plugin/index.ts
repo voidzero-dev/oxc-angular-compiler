@@ -68,7 +68,7 @@ import { typeCheckPlugin } from './angular-type-check-plugin.js'
 import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
-import { ROLLDOWN_CSS_TARGET, styleTargets } from './utils/css-target.js'
+import { lightningCssOptions, styleTargets } from './utils/css-target.js'
 import {
   combineErrors,
   overlayError,
@@ -1604,14 +1604,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const base = (resolvedConfig ?? config).base ?? '/'
     const isLibrary = pluginOptions.compilationMode === 'partial'
     const importsUrls = !watchMode || imports
-    const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     return {
       errors,
       config,
-      minify:
-        isLibrary && minifyComponentStyles && !pluginOptions.jit
-          ? (css) => minifyComponentStyle(css, componentStyleTargets)
-          : undefined,
+      minify: isLibrary && !pluginOptions.jit ? minifierFor(plugin) : undefined,
       assets: new StyleAssets(
         {
           async resolve(url, importer) {
@@ -2084,9 +2080,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function minifyOptionsFor(context?: {
     environment?: { config?: { build?: ResolvedConfig['build'] } }
     outputOptions?: Rolldown.OutputOptions
-  }): Pick<TransformOptions, 'minifyComponentStyles' | 'componentStyleTargets'> {
-    const build =
-      context?.environment?.config?.build ?? (resolvedConfig ?? rolldownStyles.config)?.build
+  }): Pick<
+    TransformOptions,
+    | 'minifyComponentStyles'
+    | 'componentStyleTargets'
+    | 'componentStyleInclude'
+    | 'componentStyleExclude'
+  > {
+    const config = resolvedConfig ?? rolldownStyles.config
+    const build = context?.environment?.config?.build ?? config?.build
     // ng-packagr minifies the styles of a library, but not its code, which is what the option of
     // Rolldown is about.
     const isLibrary = rolldownBuild && pluginOptions.compilationMode === 'partial'
@@ -2100,12 +2102,26 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       context?.outputOptions ? context.outputOptions.minify : outputMinify,
       build,
     )
+    if (!minifyComponentStyles) return { minifyComponentStyles }
+    // As Vite minifies its own CSS.
+    const { include, exclude } = config?.css?.lightningcss ?? {}
     return {
       minifyComponentStyles,
-      componentStyleTargets: minifyComponentStyles
-        ? styleTargets(rolldownBuild ? ROLLDOWN_CSS_TARGET : build?.cssTarget)
-        : undefined,
+      componentStyleTargets: styleTargets(build?.cssTarget),
+      componentStyleInclude: include,
+      componentStyleExclude: exclude,
     }
+  }
+
+  /** Minifies a style that the compiler doesn't write into a component, if it is to be minified. */
+  function minifierFor(
+    context: Parameters<typeof minifyOptionsFor>[0],
+  ): ((css: string) => string) | undefined {
+    const options = minifyOptionsFor(context)
+    if (!options.minifyComponentStyles) return undefined
+    const { componentStyleTargets, componentStyleInclude, componentStyleExclude } = options
+    return (css) =>
+      minifyComponentStyle(css, componentStyleTargets, componentStyleInclude, componentStyleExclude)
   }
 
   /**
@@ -2372,12 +2388,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         plugin.error(combineErrors([error], errorModule(''))!)
       }
     }
-    const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     const { css, files } = await finishStyle(compiled, stylePath, {
       ...context,
-      minify: minifyComponentStyles
-        ? (code) => minifyComponentStyle(code, componentStyleTargets)
-        : undefined,
+      minify: minifierFor(plugin),
     })
     styleDeps.push(...files)
     for (const file of styleDeps) plugin.addWatchFile(file)
@@ -3352,6 +3365,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // A copy: the hooks of other plugins may add to it.
             exclude: [...OPTIMIZER_EXCLUDE],
           },
+          css: { lightningcss: lightningCssOptions(config.css?.lightningcss) },
           ...(options.tsconfig && {
             // Vite's own option (Vite 8.3+) is what its TypeScript transform
             // reads; without it, each file gets the nearest `tsconfig.json`,

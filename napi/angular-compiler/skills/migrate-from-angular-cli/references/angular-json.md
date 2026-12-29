@@ -42,7 +42,7 @@ add a plugin that the project does not need.
 | `new Worker(new URL('./x.worker', import.meta.url))` | Add `{ type: 'module' }` as the second argument, which the CLI does not need: without it, a worker with imports does not start in dev. See also [web workers](#web-workers) |
 | `preserveSymlinks` | `resolve: { preserveSymlinks: true }` |
 | `aot: false` | `angular({ jit: true })` (not compared) |
-| `.browserslistrc` | Not read. Without the file there is nothing to do, but for `light-dark()` (step 7 of the skill). With one: `npm i -D browserslist-to-esbuild`, `build: { target: browserslistToEsbuild() }` |
+| `.browserslistrc` | Not read. Without the file there is nothing to do. With one: `npm i -D browserslist-to-esbuild`, `build: { target: browserslistToEsbuild() }` |
 | `localize`, `i18nMissingTranslation` | [i18n.md](i18n.md) |
 | `serviceWorker`, `ngswConfigPath` | [service-worker.md](service-worker.md) |
 | `server`, `ssr`, `outputMode`, `prerender` | [ssr.md](ssr.md) |

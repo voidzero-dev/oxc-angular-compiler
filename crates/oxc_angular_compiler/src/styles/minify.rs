@@ -1,11 +1,14 @@
 use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
-use lightningcss::targets::Targets;
 
 use crate::component::AngularVersion;
 use crate::parser::{depth_limit_reached, depth_limits};
 
 /// The oldest browser versions to support, as `major << 16 | minor << 8 | patch`.
-pub type StyleTargets = lightningcss::targets::Browsers;
+pub use lightningcss::targets::Browsers as StyleBrowsers;
+/// The syntax to lower always, or never, whatever the browsers support.
+pub use lightningcss::targets::Features as StyleFeatures;
+/// What minified styles are lowered for.
+pub use lightningcss::targets::Targets as StyleTargets;
 
 const COMPONENT_PLACEHOLDER: &str = "%COMP%";
 const MINIFY_PLACEHOLDER: &str = "OXCANGULARCOMPONENT";
@@ -19,8 +22,8 @@ const NS_MINIFY_PLACEHOLDER: &str = "OXCANGULARCSSNS";
 /// (`None` = latest). Like Angular's `compileComponentFromMetadata`, CSS
 /// variables are namespaced before encapsulation, in every encapsulation mode.
 ///
-/// The minifier lowers syntax `targets` do not support. Without targets it uses the latest one,
-/// also where the CSS has the older equivalent (`max-width: 1px` becomes `width<=1px`).
+/// The minifier lowers syntax `targets` do not support. Without browsers in them it uses the latest
+/// one, also where the CSS has the older equivalent (`max-width: 1px` becomes `width<=1px`).
 pub fn finalize_component_style(
     style: &str,
     encapsulate: bool,
@@ -86,8 +89,8 @@ pub fn minify_component_style(style: &str, targets: Option<StyleTargets>) -> Opt
     let css = style
         .replace(COMPONENT_PLACEHOLDER, MINIFY_PLACEHOLDER)
         .replace(super::CSS_VAR_NAMESPACE_PLACEHOLDER, NS_MINIFY_PLACEHOLDER);
+    let targets = targets.unwrap_or_default();
     let mut stylesheet = StyleSheet::parse(&css, ParserOptions::default()).ok()?;
-    let targets = Targets::from(targets);
     stylesheet.minify(MinifyOptions { targets, ..MinifyOptions::default() }).ok()?;
 
     let code = stylesheet
@@ -103,8 +106,15 @@ pub fn minify_component_style(style: &str, targets: Option<StyleTargets>) -> Opt
 
 #[cfg(test)]
 mod tests {
-    use super::{StyleTargets, finalize_component_style, minify_component_style};
+    use super::{
+        StyleBrowsers, StyleFeatures, StyleTargets, finalize_component_style,
+        minify_component_style,
+    };
     use crate::parser::{DepthLimits, with_depth_limits};
+
+    fn safari(major: u32) -> Option<StyleTargets> {
+        Some(StyleBrowsers { safari: Some(major << 16), ..StyleBrowsers::default() }.into())
+    }
 
     #[test]
     fn minifies_css_with_component_placeholders() {
@@ -172,12 +182,35 @@ mod tests {
             )
         };
         assert_eq!(
-            minify(Some(StyleTargets { safari: Some(15 << 16), ..StyleTargets::default() })),
+            minify(safari(15)),
             "@media (max-width:600px){.a[_ngcontent-%COMP%]{color:#00000080;inset:0}}.b[_ngcontent-%COMP%]{height:100vh;height:100dvh}.c[_ngcontent-%COMP%] .d[_ngcontent-%COMP%]{color:red}"
         );
         assert_eq!(
-            minify(Some(StyleTargets { safari: Some(26 << 16), ..StyleTargets::default() })),
+            minify(safari(26)),
             "@media (width<=600px){.a[_ngcontent-%COMP%]{color:#00000080;inset:0}}.b[_ngcontent-%COMP%]{height:100dvh}.c[_ngcontent-%COMP%]{& .d[_ngcontent-%COMP%]{color:red}}"
+        );
+    }
+
+    /// `css.lightningcss.include` and `exclude` of Vite.
+    #[test]
+    fn lowers_the_features_that_are_named_and_not_the_excluded_ones() {
+        let css = ".a { color: light-dark(red, #0000ff80); inset: 0 } @media (width <= 1px) { .b { top: 0 } }";
+        let minify = |targets: Option<StyleTargets>, include, exclude| {
+            let targets = StyleTargets { include, exclude, ..targets.unwrap_or_default() };
+            minify_component_style(css, Some(targets)).unwrap()
+        };
+        let (none, light_dark) = (StyleFeatures::empty(), StyleFeatures::LightDark);
+        assert_eq!(
+            minify(safari(14), none, none),
+            ".a{color:var(--lightningcss-light,red)var(--lightningcss-dark,#0000ff80);top:0;bottom:0;left:0;right:0}@media (max-width:1px){.b{top:0}}"
+        );
+        assert_eq!(
+            minify(safari(14), none, light_dark),
+            ".a{color:light-dark(red,#0000ff80);top:0;bottom:0;left:0;right:0}@media (max-width:1px){.b{top:0}}"
+        );
+        assert_eq!(
+            minify(None, StyleFeatures::MediaRangeSyntax, none),
+            ".a{color:light-dark(red,#0000ff80);inset:0}@media (max-width:1px){.b{top:0}}"
         );
     }
 

@@ -1119,6 +1119,8 @@ export interface LinkResult {
  *
  * * `css` - The CSS to minify
  * * `targets` - The browsers to support, as in `TransformOptions.componentStyleTargets`
+ * * `include` - The features to lower always, as in `TransformOptions.componentStyleInclude`
+ * * `exclude` - The features to keep, as in `TransformOptions.componentStyleExclude`
  *
  * # Returns
  *
@@ -1132,6 +1134,8 @@ export interface LinkResult {
 export declare function minifyComponentStyle(
   css: string,
   targets?: StyleTargets | undefined | null,
+  include?: number | undefined | null,
+  exclude?: number | undefined | null,
 ): string
 
 /**
@@ -1701,6 +1705,16 @@ export interface TransformOptions {
    * (`max-width: 1px` becomes `width<=1px`).
    */
   componentStyleTargets?: StyleTargets
+  /**
+   * The features of Lightning CSS (its `Features` flags) that minified component styles are
+   * always lowered for, also when the browsers support them, like its option `include`.
+   */
+  componentStyleInclude?: number
+  /**
+   * The features of Lightning CSS (its `Features` flags) that minified component styles are
+   * never lowered for, like its option `exclude`: `1048576` keeps `light-dark()`.
+   */
+  componentStyleExclude?: number
   /**
    * Compilation mode: `"full"` (default) or `"partial"`.
    *
