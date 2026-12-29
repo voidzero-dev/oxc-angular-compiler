@@ -42,6 +42,7 @@ import {
   addPrerendered,
   isPrerenderedPage,
   type OutputMode,
+  type Page,
   PRERENDER_HOOK,
   prerender,
   PRERENDERED,
@@ -831,6 +832,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   let clientOtherPages: string[] = []
   // The CSS files of that client bundle.
   let clientIndexCss: CssFile[] = []
+  // The files that the client environment wrote in this run.
+  const clientFiles: string[] = []
   // What each server environment that is not watched may prerender.
   const serverBuilds = new Map<string, ServerBuild>()
   // The fallback warning of each server environment, emitted once it injects the manifest.
@@ -1315,8 +1318,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
     writeBundle: {
       async handler(output, bundle) {
         const environment = this.environment
-        const serverBuild = environment && serverBuilds.get(environment.name)
-        if (!serverBuild?.manifest || isWatch(environment, this.meta)) return
+        if (!environment) return
+        const serverBuild = serverBuilds.get(environment.name)
+        const isClient = isAppClient(environment)
+        if ((!serverBuild?.manifest && !isClient) || isWatch(environment, this.meta)) return
+        const dir = resolve(environment.config.root, output.dir ?? dirname(output.file ?? ''))
+        const files = Object.keys(bundle).map((fileName) => join(dir, fileName))
+        if (isClient) clientFiles.push(...files)
+        if (!serverBuild?.manifest) return
         const { outputMode } = options
         // The CLI says so for each app with a server, also without such routes.
         const logPages = ({ length }: { length: number }) =>
@@ -1336,62 +1345,79 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
               `no pages for them (set \`prerender: false\` if that is intended): ${reason}`,
           )
         }
-        const clientDir = clientOutDir(environment.config)
-        if (!serverBuild.clientPage || !clientDir) {
-          return giveUp(
-            `it found no page of a client build${clientDir ? ` in ${clientDir}` : ''}. Build the ` +
-              'client first (`vite build --app`, with `client` first in `environments`), or set ' +
-              '`environments.client.build.outDir`.' +
-              manyPages(environment.config, clientOtherPages),
-          )
-        }
-        if (output.format !== 'es') {
-          return giveUp(`the server is built as \`${output.format}\`, not as an ES module.`)
-        }
-        const { entry, manifestChunk } = serverChunks(bundle, serverBuild.manifest)
-        if (!manifestChunk) return
-
-        const dir = resolve(environment.config.root, output.dir ?? '')
-        const page = indexHtmlContent!
-        let result: PrerenderResult
+        const written = [...clientFiles, ...files]
         try {
-          result = await prerender({
-            outputMode: outputMode ?? 'server',
-            entry: join(dir, entry ?? manifestChunk),
-            manifestChunk: join(dir, manifestChunk),
-            clientDir,
-            documentBase: documentBase(page),
-            baseHref: resolvedConfig.base || '/',
-            sourcemap: !!output.sourcemap,
-            needsAllPages: () => {
-              const version = installedAngularVersion(environment.config.root)
-              return !version || version.major > 22 || (version.major === 22 && version.minor >= 2)
-            },
-          })
-        } catch (error) {
-          if (!(error instanceof ServerLoadError)) throw error
-          return giveUp(
-            `Node.js cannot load ${join(dir, entry ?? manifestChunk)}. ${error.message}`,
-          )
-        }
-        if (result.errors.length) this.error(result.errors.join('\n\n'))
-        for (const route of result.missing) {
-          this.warn(`there is no page for the route '${route}': the content returned was empty.`)
-        }
+          const clientDir = clientOutDir(environment.config)
+          if (!serverBuild.clientPage || !clientDir) {
+            return giveUp(
+              `it found no page of a client build${clientDir ? ` in ${clientDir}` : ''}. Build the ` +
+                'client first (`vite build --app`, with `client` first in `environments`), or set ' +
+                '`environments.client.build.outDir`.' +
+                manyPages(environment.config, clientOtherPages),
+            )
+          }
+          if (output.format !== 'es') {
+            return giveUp(`the server is built as \`${output.format}\`, not as an ES module.`)
+          }
+          const { entry, manifestChunk } = serverChunks(bundle, serverBuild.manifest)
+          if (!manifestChunk) return
 
-        await addPrerendered(join(dir, manifestChunk), result)
-        const { pages } = result
-        logPages(pages)
-        if (!pages.length && !outputMode) return
-        // Like the CLI, the client's page is index.csr.html, since a prerendered
-        // `/` takes the place of index.html. An app shell has its place.
-        if (!pages.some(({ file }) => file === 'index.csr.html')) {
-          await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
-        }
-        await writePages(clientDir, pages)
-        // A static host in front of the server would serve the page that is not rendered.
-        if (outputMode === 'server' && !pages.some(({ file }) => file === 'index.html')) {
-          await rm(join(clientDir, 'index.html'), { force: true })
+          const page = indexHtmlContent!
+          let result: PrerenderResult
+          try {
+            result = await prerender({
+              outputMode: outputMode ?? 'server',
+              entry: join(dir, entry ?? manifestChunk),
+              manifestChunk: join(dir, manifestChunk),
+              clientDir,
+              documentBase: documentBase(page),
+              baseHref: resolvedConfig.base || '/',
+              sourcemap: !!output.sourcemap,
+              needsAllPages: () => {
+                const version = installedAngularVersion(environment.config.root)
+                return (
+                  !version || version.major > 22 || (version.major === 22 && version.minor >= 2)
+                )
+              },
+            })
+          } catch (error) {
+            if (!(error instanceof ServerLoadError)) throw error
+            return giveUp(
+              `Node.js cannot load ${join(dir, entry ?? manifestChunk)}. ${error.message}`,
+            )
+          }
+          if (result.errors.length) this.error(result.errors.join('\n\n'))
+          for (const route of result.missing) {
+            this.warn(`there is no page for the route '${route}': the content returned was empty.`)
+          }
+
+          await addPrerendered(join(dir, manifestChunk), result)
+          const { pages } = result
+          logPages(pages)
+          if (!pages.length && !outputMode) return
+          // Like the CLI, the client's page is index.csr.html, since a prerendered
+          // `/` takes the place of index.html. An app shell has its place.
+          const clientPages: Pick<Page, 'file' | 'content'>[] = [...pages]
+          if (!pages.some(({ file }) => file === 'index.csr.html')) {
+            clientPages.push({ file: 'index.csr.html', content: csrPage(page) })
+          }
+          written.push(...clientPages.map(({ file }) => join(clientDir, file)))
+          await writePages(clientDir, clientPages)
+          // A static host in front of the server would serve the page that is not rendered.
+          if (outputMode === 'server' && !pages.some(({ file }) => file === 'index.html')) {
+            await rm(join(clientDir, 'index.html'), { force: true })
+          }
+        } catch (error) {
+          // The CLI writes no files then. A server or a client without the prerendered pages must
+          // not look like a build that can be deployed.
+          await Promise.all(
+            written.map((file) =>
+              rm(file, { force: true, maxRetries: 5 }).catch((reason: unknown) =>
+                this.warn(`could not remove ${file} of the failed build: ${String(reason)}`),
+              ),
+            ),
+          )
+          throw error
         }
       },
     },

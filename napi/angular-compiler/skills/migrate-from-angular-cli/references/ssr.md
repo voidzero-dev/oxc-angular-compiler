@@ -108,7 +108,8 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
 ## Check
 
 1. `npx vite build` says how many routes it prerendered. It has to be the number of the CLI. If a page throws there,
-   the build fails, but the files of that build are in the output folders already: never deploy them.
+   the build fails and removes the files that it wrote. To look at that server, build it with `prerender: false` and
+   without `outputMode`.
 2. `node dist/blog/server/server.mjs`, and for each kind of route (prerendered, server, client, redirect, 404, API)
    compare the status, the headers and the HTML with those of the CLI's server. These differences are fine: names and
    full paths of the assets, `crossorigin`, the module scripts in the `<head>`, no `modulepreload` for lazy routes, no

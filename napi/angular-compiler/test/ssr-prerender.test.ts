@@ -5,7 +5,7 @@
  * (@angular/build src/utils/server-rendering/prerender.ts).
  */
 import { execFileSync } from 'node:child_process'
-import { existsSync, readdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { createBuilder, createLogger } from 'vite'
@@ -26,12 +26,15 @@ interface BuildOptions extends SsrManifestPluginOptions {
   base?: string
   /** Build in watch mode, for one round. */
   watch?: boolean
+  emptyOutDir?: boolean
+  /** The input of the client. */
+  input?: string
 }
 
 /** Builds the environments, as `vite build --app` or a build of each does. */
 async function build(
   root: string,
-  { build = ['client', 'ssr'], base, watch, ...options }: BuildOptions,
+  { build = ['client', 'ssr'], base, watch, emptyOutDir = true, input, ...options }: BuildOptions,
 ) {
   const messages: string[] = []
   const customLogger = createLogger('silent')
@@ -49,11 +52,11 @@ async function build(
     builder: build.length > 1 ? {} : undefined,
     build: { watch: watch ? {} : null },
     environments: {
-      client: { build: { outDir: 'dist/browser' } },
+      client: { build: { outDir: 'dist/browser', emptyOutDir, rolldownOptions: { input } } },
       ssr: {
         build: {
           outDir: 'dist/server',
-          emptyOutDir: true,
+          emptyOutDir,
           sourcemap: true,
           rolldownOptions: {
             input: join(root, 'src/server.ts'),
@@ -91,13 +94,18 @@ function ask(root: string, paths: string[]): Record<string, string | null> {
   return JSON.parse(execFileSync(process.execPath, [join(root, 'ask.mjs')], { encoding: 'utf-8' }))
 }
 
-const html = (root: string) =>
-  existsSync(join(root, 'dist/browser'))
-    ? readdirSync(join(root, 'dist/browser'), { recursive: true, encoding: 'utf-8' })
-        .map((path) => path.replaceAll('\\', '/'))
-        .filter((path) => path.endsWith('.html'))
+/** The files in a directory of `dist`, by their path in `dist`. */
+const filesOf = (root: string, dir: string) =>
+  existsSync(join(root, 'dist', dir))
+    ? readdirSync(join(root, 'dist', dir), { recursive: true, encoding: 'utf-8' })
+        .filter((path) => statSync(join(root, 'dist', dir, path)).isFile())
+        .map((path) => `${dir}/${path.replaceAll('\\', '/')}`)
         .sort()
     : []
+const html = (root: string) =>
+  filesOf(root, 'browser')
+    .filter((path) => path.endsWith('.html'))
+    .map((path) => path.slice('browser/'.length))
 const read = (root: string, path: string) => readFileSync(join(root, 'dist', path), 'utf-8')
 
 describe('prerendering', () => {
@@ -242,7 +250,6 @@ describe('prerendering', () => {
         `An error occurred while prerendering route '${path}'.\n\nError: no ${path}`,
       )
     }
-    expect(html(pages)).toEqual(['index.html'])
 
     // A route that the router cannot show, before and since the CLI's 22.2.
     const files = {
@@ -279,6 +286,42 @@ describe('prerendering', () => {
     await expect(build(crashes, {})).rejects.toThrow(
       /An error occurred while prerendering route '\/a'\.\n\nError: late/,
     )
+  })
+
+  it('leaves nothing of a build that fails', async () => {
+    // The CLI writes its files last.
+    const own = ['browser/own.txt', 'server/own.txt']
+    const ownFiles = { [`dist/${own[0]}`]: 'own', [`dist/${own[1]}`]: 'own' }
+    const throws = app(
+      `{ route: '/a', renderMode: RenderMode.Prerender }`,
+      `render() { throw new Error('boom') }`,
+    )
+    for (const [files, options, message] of [
+      [{ 'src/main.server.ts': throws }, {}, 'boom'],
+      [{ 'src/main.server.ts': throws }, { outputMode: 'server' }, 'boom'],
+      [
+        {
+          'src/main.server.ts': PRERENDER_ALL,
+          'src/server.ts': `${SERVER}\nthrow new Error('no')`,
+        },
+        { outputMode: 'server' },
+        'Node.js cannot load',
+      ],
+    ] as [Record<string, string>, BuildOptions, string][]) {
+      const root = project({ ...files, ...ownFiles })
+      // The files that other tools put there.
+      await expect(build(root, { ...options, emptyOutDir: false })).rejects.toThrow(message)
+      expect([...filesOf(root, 'browser'), ...filesOf(root, 'server')]).toEqual(own)
+    }
+
+    // The client of an earlier build is no part of this one.
+    const root = project({ 'src/main.server.ts': throws })
+    await build(root, { build: ['client'] })
+    const client = filesOf(root, 'browser')
+    expect(client).toContain('browser/index.html')
+    await expect(build(root, { build: ['ssr'] })).rejects.toThrow('boom')
+    expect(filesOf(root, 'server')).toEqual([])
+    expect(filesOf(root, 'browser')).toEqual(client)
   })
 
   it('renders every route with `outputMode: static`', async () => {
@@ -430,6 +473,30 @@ describe('prerendering', () => {
     writeFileSync(join(root, 'dist/browser/index.csr.html'), rendered('/shell'))
     const messages = await build(root, { build: ['ssr'] })
     expect(messages[0]).toContain('built client index.html not found')
+  })
+
+  it('takes the page that the client was built from', async () => {
+    const root = project({
+      'src/main.server.ts': PRERENDER_ALL,
+      'src/app.html': PAGE.replace('class="b"', 'class="own"'),
+    })
+    for (const build_ of [undefined, ['ssr'], ['ssr']] as BuildOptions['build'][]) {
+      const messages = await build(root, {
+        input: 'src/app.html',
+        outputMode: 'server',
+        ...(build_ && { build: build_ }),
+      })
+      expect(messages).toEqual(['Prerendered 2 static routes.'])
+      expect(html(root)).toEqual([
+        'index.csr.html',
+        'index.html',
+        'item/3/index.html',
+        'src/app.html',
+      ])
+      expect(read(root, 'browser/index.csr.html')).toMatch(
+        /<script type="module" crossorigin src="\/assets\/.*<body class="own" ngcm="">/s,
+      )
+    }
   })
 
   it('renders many routes in more than one worker thread', async () => {
