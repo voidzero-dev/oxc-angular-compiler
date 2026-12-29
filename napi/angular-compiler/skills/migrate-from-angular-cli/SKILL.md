@@ -155,7 +155,6 @@ export default defineConfig(({ mode }) => ({
       fileReplacements: mode === 'production' ? production : [],
     }),
   ],
-  resolve: { tsconfigPaths: true }, // `paths` and `baseUrl` of the tsconfig
   server: { port: 4200 }, // As `ng serve`; Vite has 5173
   // `outputPath`: the folder that the CLI writes, so that a deployment finds the files
   build: { outDir: 'dist/shop/browser' },
@@ -262,7 +261,7 @@ For the options of `angular.json`, tests and workspaces there are more in the re
 <!-- prettier-ignore -->
 | Symptom | Cause and fix |
 | --- | --- |
-| `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | Vite does not read `paths` and `baseUrl` by itself: `resolve: { tsconfigPaths: true }` |
+| `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | `angular()` in that config has no `tsconfig`, with which it reads `paths` and `baseUrl` |
 | `Tsconfig not found` | `tsconfig` is relative to the working directory: `join(import.meta.dirname, 'tsconfig.app.json')` |
 | `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
 | `[lightningcss minify] Invalid …` fails the build | The CSS has a rule that is not valid, which the CLI let through. Show the user the place. `css: { lightningcss: { errorRecovery: true } }` makes it a warning |

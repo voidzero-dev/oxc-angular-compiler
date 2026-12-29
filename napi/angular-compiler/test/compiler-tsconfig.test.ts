@@ -4,7 +4,8 @@
  * `tsconfig`, else Vite's `tsconfig`, else the `tsconfig.json` in Vite's
  * root when it exists, as an absolute path. The same lookup as the
  * `strictInjectionParameters` warning (strict-injection-tsconfig.test.ts).
- * Vite's own `tsconfig` is set only from the plugin option.
+ * Vite's own `tsconfig` is set only from the plugin option, which also turns on
+ * its `resolve.tsconfigPaths`.
  *
  * With only the `tsconfig.json` that `ng new` writes (solution style:
  * `files: []` and `references`), an import through a `paths` alias of a
@@ -15,7 +16,7 @@ import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
 
-import { normalizePath, resolveConfig, type InlineConfig, type Plugin } from 'vite'
+import { createServer, normalizePath, resolveConfig, type InlineConfig, type Plugin } from 'vite'
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -193,6 +194,49 @@ describe('the tsconfig the compiler reads', () => {
     // Vite keeps it with `/` separators, also on Windows.
     const viteTsconfig = (await resolvedPlugin(root, { tsconfig: app })).viteTsconfig
     expect(resolve(String(viteTsconfig))).toBe(app)
+  })
+})
+
+describe("Vite's `resolve.tsconfigPaths`", () => {
+  /** Where the client and the server of a dev server find `@lib/util` from `src/app.ts`. */
+  async function resolved(root: string, options: PluginOptions, resolve?: InlineConfig['resolve']) {
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [angular({ workspaceRoot: root, zoneless: true, ...options })],
+      optimizeDeps: { noDiscovery: true, include: [] },
+      server: { middlewareMode: true, ws: false, watch: null },
+      resolve,
+    })
+    try {
+      const { client, ssr } = server.environments
+      const files = [client, ssr].map(async ({ pluginContainer }) => {
+        const found = await pluginContainer.resolveId('@lib/util', join(root, 'src/app.ts'))
+        return found ? relative(root, found.id).replaceAll('\\', '/') : undefined
+      })
+      return await Promise.all(files)
+    } finally {
+      await server.close()
+    }
+  }
+
+  it('is on with the plugin option, unless the config says something else', async () => {
+    const root = tempRoot({
+      'tsconfig.json': { files: [], references: [{ path: './tsconfig.app.json' }] },
+      'tsconfig.app.json': {
+        compilerOptions: { paths: { '@lib/*': ['./src/lib/*'] } },
+        include: ['src'],
+      },
+      'src/app.ts': "import '@lib/util'",
+      'src/lib/util.ts': 'export const x = 1',
+    })
+    const options = { tsconfig: join(root, 'tsconfig.app.json') }
+    const file = 'src/lib/util.ts'
+    expect(await resolved(root, options)).toEqual([file, file])
+    expect(await resolved(root, options, { tsconfigPaths: false })).toEqual([undefined, undefined])
+    expect(await resolved(root, {})).toEqual([undefined, undefined])
+    expect(await resolved(root, {}, { tsconfigPaths: true })).toEqual([file, file])
   })
 })
 

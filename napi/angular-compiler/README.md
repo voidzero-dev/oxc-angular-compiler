@@ -243,8 +243,6 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
          strictInjectionParameters: true,
        }),
      ],
-     // `paths` and `baseUrl` of the tsconfig
-     resolve: { tsconfigPaths: true },
      server: { port: 4200 },
      // The folder of the CLI, so that a deployment finds the files
      build: { outDir: 'dist/shop/browser' },
@@ -670,11 +668,12 @@ interface PluginOptions {
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
   // `customConditions`, from the referenced project that includes the file
-  // when it only lists `references` (as ng new's tsconfig.json). For Vite to
-  // resolve the imports of the app through them, in dev and in Vitest, set
-  // its `resolve.tsconfigPaths: true`. Without
-  // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
-  // it exists (Vite's own tsconfig is then left as it is)
+  // when it only lists `references` (as ng new's tsconfig.json). This option
+  // also turns on Vite's `resolve.tsconfigPaths`, unless the config sets it, so
+  // that the imports of the app are resolved through them in dev and in Vitest,
+  // too (before Vite 8.3, through the nearest tsconfig.json). Without this option:
+  // Vite's `tsconfig`, else tsconfig.json in Vite's root when it exists (Vite's
+  // own options are then left as they are)
   // The dev server restarts when a value that the output depends on changes in
   // that tsconfig, a config it extends or one it references: `paths`,
   // `customConditions`, `target`, `strict`, `angularCompilerOptions`, ...

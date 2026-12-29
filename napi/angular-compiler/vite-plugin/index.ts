@@ -131,7 +131,15 @@ export interface PluginOptions {
    * tsconfig only lists `references` (as the `tsconfig.json` of `ng new`).
    * Without this option it uses Vite's `tsconfig`, else the `tsconfig.json`
    * in Vite's root when there is one. Only this option changes Vite's own
-   * `tsconfig`; the fallbacks leave it as it is.
+   * `tsconfig`; the fallbacks leave it as it is. It also turns on Vite's
+   * `resolve.tsconfigPaths`, unless the config sets that: without it, the dev
+   * server and Vitest do not find what the app imports through the `paths`.
+   *
+   * Its `angularCompilerOptions`, with those of the configs it `extends`, are
+   * used as by `ngc` and `ng build`. The options below that have the same name
+   * win over them, with a warning when the two differ. `compilationMode` is not
+   * read from there. Nor are the options of the projects that a tsconfig only
+   * `references`.
    */
   tsconfig?: string
 
@@ -3404,6 +3412,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // Absolute: Vite resolves a relative path from its `root`, while
             // Rolldown and the compiler read it from the working directory.
             ...(config.tsconfig === undefined && { tsconfig: resolve(options.tsconfig) }),
+            // For its `paths` and `baseUrl`, which a build reads through Rolldown's
+            // own option below. Without this one, the dev server and Vitest do not.
+            ...(config.resolve?.tsconfigPaths === undefined && {
+              resolve: { tsconfigPaths: true },
+            }),
             build: {
               rolldownOptions: {
                 tsconfig: options.tsconfig,
