@@ -411,14 +411,30 @@ import { WORD as LIB_WORD } from '../lib/word';`,
       await expectOneMessage(await start(path, join(linkTo(path), 'app'), { resolve }))
     })
 
-    it('is told to the page once if Vite names the modules by their real path', async () => {
-      const path = project(files)
-      const link = linkTo(path)
-      // As Vite 8.0 and 8.1 have it, whose watcher tells of an edit by both names.
-      const configResolved = (config: object) =>
-        void Object.assign(config, { root: normalizePath(join(link, 'app')) })
-      const plugins = [{ name: 'linked-root', configResolved }]
-      await expectOneMessage(await start(path, join(link, 'app'), { plugins }))
+    // As Vite 8.0 and 8.1 have it, whose watcher tells of an edit by both names.
+    describe('if Vite names the modules by their real path', () => {
+      const startIn = (path: string) => {
+        const root = join(linkTo(path), 'app')
+        const configResolved = (config: object) =>
+          void Object.assign(config, { root: normalizePath(root) })
+        return start(path, root, { plugins: [{ name: 'linked-root', configResolved }] })
+      }
+
+      it('is told to the page once', async () => {
+        await expectOneMessage(await startIn(project(files)))
+      })
+
+      // It only watches a file by that name once it has loaded the module.
+      it('is told to the page if that has not loaded the module', async () => {
+        const lazy = `export const load = () => [import('./word'), import('../lib/word')];`
+        const { edit, load } = await startIn(
+          project({ ...files, 'app/a.ts': `${files['app/a.ts']}${lazy}` }),
+        )
+        for (const file of ['app/word.ts', 'lib/word.ts']) {
+          expect(await edit(file, word(`new-${file}`))).toEqual(['full-reload'])
+          expect(await load()).toContain(`new-${file}`)
+        }
+      })
     })
   })
 })

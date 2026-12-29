@@ -12,7 +12,7 @@ import { existsSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:
 import { readFile, writeFile } from 'node:fs/promises'
 import { ServerResponse } from 'node:http'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
+import { basename, dirname, isAbsolute, join, posix, relative, resolve, sep } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { createDebug } from 'obug'
@@ -4343,7 +4343,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   function isModuleByOtherName({ file, modules, server }: HmrContext): boolean {
     if (modules.length > 0 || !SCRIPT_REGEX.test(file)) return false
     const otherName = rootNames?.other(normalizePath(file))
-    return otherName !== undefined && !!server.moduleGraph.getModulesByFile(otherName)?.size
+    if (!otherName || !server.moduleGraph.getModulesByFile(otherName)?.size) return false
+    // But it only does so once it has loaded the module.
+    const watched = server.watcher.getWatched()[resolve(dirname(otherName))]
+    return !!watched?.includes(basename(otherName))
   }
 
   /**
