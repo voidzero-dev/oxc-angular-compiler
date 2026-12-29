@@ -3256,6 +3256,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // The compiler also takes one imported from `@angular/core` under another
     // name (`@Cmp(...)`, `@ng.Component(...)`); such a file still names
     // `@angular/core` and the decorator.
+    const namesCore = code.includes('@angular/core')
     const hasAngularDecorator =
       code.includes('@Component') ||
       code.includes('@Directive') ||
@@ -3263,8 +3264,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       code.includes('@Injectable') ||
       code.includes('@Pipe') ||
       code.includes('@Service') ||
-      (code.includes('@angular/core') &&
-        /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
+      (namesCore && /\b(?:Component|Directive|NgModule|Injectable|Pipe|Service)\b/.test(code))
     // ngtsc names the signals of every file it emits (its implicit signal
     // debugName transform), so a file without a decorator is still
     // compiled when it calls a signal API from `@angular/core` (or
@@ -3273,15 +3273,22 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const mayNameSignals =
       !hasAngularDecorator &&
       !pluginOptions.jit &&
-      (code.includes('@angular/core') || code.includes('@angular/common')) &&
+      (namesCore || code.includes('@angular/common')) &&
       SIGNAL_API_NAME_REGEX.test(code)
     // It also reports a class that uses Angular features without a
     // decorator (NG2007).
     const mayMissDecorator =
       !hasAngularDecorator &&
       !pluginOptions.jit &&
-      (LIFECYCLE_HOOK_REGEX.test(code) ||
-        (code.includes('@angular/core') && MEMBER_DECORATOR_REGEX.test(code)))
+      (LIFECYCLE_HOOK_REGEX.test(code) || (namesCore && MEMBER_DECORATOR_REGEX.test(code)))
+    // It warns about a list of classes that the components of an app can't
+    // read (`export const Shared = [forwardRef(() => [A, B])]`).
+    const mayForwardClasses =
+      !hasAngularDecorator &&
+      !pluginOptions.jit &&
+      pluginOptions.compilationMode !== 'partial' &&
+      namesCore &&
+      code.includes('forwardRef')
     // It leaves out the export of an interface or type of another file
     // that is not written with `type`. Vite transforms each file on its
     // own and keeps it: "MISSING_EXPORT", or an error in the browser. In
@@ -3306,6 +3313,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       hasAngularDecorator ||
       mayNameSignals ||
       mayMissDecorator ||
+      mayForwardClasses ||
       mayExportTypes ||
       mayInheritConstructor
     return { hasAngularDecorator, mayInheritConstructor, isCompiled }

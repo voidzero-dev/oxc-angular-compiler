@@ -1484,11 +1484,11 @@ In full mode the runtime reads `imports`, and it does not see the classes of a l
 that has a `forwardRef` around it (`[forwardRef(() => [A, B])]`). The compiler writes
 code that resolves such a list first, also when another file exports it. It does not
 read the files of all names for this: it misses the list when `imports` names it like
-a class (`imports: [Shared]`). The template then has none of its classes, and there is
-no warning. Write the `forwardRef` around each class (`[forwardRef(() => A),
-forwardRef(() => B)]`), or give the list another name: `shared`, `SHARED`, or one that
-ends in `Imports`, `Components`, `Directives`, `Pipes`, `Modules` or `Declarations`.
-Partial mode reads all names.
+a class (`imports: [Shared]`). The template then has none of its classes, and there is a
+warning for the file that exports the list. Write the `forwardRef` around each class
+(`[forwardRef(() => A), forwardRef(() => B)]`), or give the list another name: `shared`,
+`SHARED`, or one that ends in `Imports`, `Components`, `Directives`, `Pipes`, `Modules`
+or `Declarations`. Partial mode reads all names.
 
 The runtime also reads what the NgModules in `imports` export. The linker keeps that in
 the files of a library that is compiled in full mode. It cannot if the library is

@@ -5,8 +5,12 @@
 //! only then resolves each entry (`computeStandaloneComponentScope` of `@angular/core`), so it takes
 //! the list for a class, and the component has no dependencies.
 
+#[cfg(feature = "cross_file_elision")]
+use oxc_ast::ast::{BindingPattern, Declaration, Program, Statement};
 use oxc_ast::ast::{CallExpression, Expression, MemberExpression, SpreadElement, TSType};
 use oxc_ast_visit::{Visit, walk};
+#[cfg(feature = "cross_file_elision")]
+use oxc_diagnostics::OxcDiagnostic;
 use rustc_hash::FxHashSet;
 
 use crate::directive::{Evaluator, RefKind, StringConsts, Value, forward_ref_target, member_path};
@@ -35,6 +39,50 @@ pub(super) fn forwarded_lists_of<'a>(
     let mut lists = Lists::new(consts);
     consts.scope().visit_declaration(name, member, &mut lists);
     lists.read_named()
+}
+
+/// Warnings for the lists that `program` exports under a name like that of a class: a component of
+/// another file doesn't read them (see [`is_list_name`]), and has none of their classes. A list
+/// where `has_class` finds no class that a component can import is one of something else, such as
+/// providers.
+#[cfg(feature = "cross_file_elision")]
+pub(super) fn unread_list_warnings<'a>(
+    program: &'a Program<'a>,
+    consts: &StringConsts<'a>,
+    has_class: impl Fn(&Value<'a>) -> bool,
+) -> std::vec::Vec<OxcDiagnostic> {
+    if !consts.scope().imports_from_core("forwardRef") {
+        return std::vec::Vec::new();
+    }
+    let exported = program.body.iter().filter_map(|statement| match statement {
+        Statement::ExportDeclaration(export) => match &export.declaration {
+            Declaration::VariableDeclaration(variables) => Some(&variables.declarations),
+            _ => None,
+        },
+        _ => None,
+    });
+    exported
+        .flatten()
+        .filter_map(|variable| {
+            let BindingPattern::BindingIdentifier(id) = &variable.id else { return None };
+            let init = variable.init.as_ref()?;
+            let name = id.name.as_str();
+            let is_unread = !is_list_name(name)
+                && forwarded_lists(init, consts) > 0
+                && has_class(&Evaluator::with_forward_refs(consts).evaluate(init));
+            is_unread.then(|| {
+                OxcDiagnostic::warn(format!(
+                    "A component that has '{name}' of another file in its 'imports' gets none of \
+                     its classes, since they are in a list with a 'forwardRef' around it."
+                ))
+                .with_help(format!(
+                    "Write the 'forwardRef' around each class, or give the list a name like \
+                     '{name}Imports'."
+                ))
+                .with_label(id.span)
+            })
+        })
+        .collect()
 }
 
 /// A variable or function `name` of the file, or the `member` of a class.
@@ -182,7 +230,8 @@ impl<'a> Visit<'a> for Lists<'_, 'a> {
 
 /// Whether `name` is written like that of a constant (`IMPORTS`, `sharedImports`), or says itself
 /// that it is more than one class (`SharedImports`). Most components import nothing but classes of
-/// other files, which are not read for this.
+/// other files, which are not read for this. [`unread_list_warnings`] finds the lists that this
+/// misses.
 fn is_list_name(name: &str) -> bool {
     // `_MatInternalFormField`, `ɵNgNoValidate`
     let name = name.trim_start_matches(['_', 'ɵ']);

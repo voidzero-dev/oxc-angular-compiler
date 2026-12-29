@@ -36,7 +36,7 @@ use super::class_errors::{
     run_time_error, standalone_import_errors,
 };
 #[cfg(feature = "cross_file_elision")]
-use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
+use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer, ImportedKind};
 use super::decorator::{
     MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
     find_component_decorator, resource_not_found_errors,
@@ -54,6 +54,8 @@ use super::deferred_imports::{
     DeferredFile, DeferredScope, DeferredUses, UseCheck, deferred_scope, eager_uses,
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
+#[cfg(feature = "cross_file_elision")]
+use super::forwarded_lists::unread_list_warnings;
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
 use super::host_directive_errors::{FileInfo, host_directive_errors};
 use super::import_elision::{ImportElisionAnalyzer, import_elision_edits};
@@ -6400,6 +6402,24 @@ fn transform_angular_file_aot(
             &string_consts,
             &semantic,
             options.angular_version,
+        ));
+    }
+
+    // Partial mode reads the lists of any name.
+    #[cfg(feature = "cross_file_elision")]
+    if update.is_none()
+        && options.compilation_mode == crate::CompilationMode::Full
+        && let Some(analyzer) = &cross_file_analyzer
+    {
+        let has_class = |list: &crate::directive::Value<'_>| {
+            let standalone = options.implicit_standalone();
+            let classes = analyzer.imported_classes(Path::new(path), source, list, standalone);
+            classes.iter().any(|class| !matches!(class.kind, ImportedKind::Undecorated))
+        };
+        result.diagnostics.extend(unread_list_warnings(
+            &parser_ret.program,
+            &string_consts,
+            has_class,
         ));
     }
 
