@@ -1,0 +1,4 @@
+{
+  "extends": "../tsconfig.base.json",
+  "files": ["src/main.ts", "src/errors.ts", "src/kinds.ts", "src/alone.ts", "src/named.ts", "src/ambient.ts", "src/whole.ts", "src/unknown.ts", "src/passed.ts"]
+}

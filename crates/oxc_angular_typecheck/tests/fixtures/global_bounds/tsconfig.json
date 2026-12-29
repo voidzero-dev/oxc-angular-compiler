@@ -1,0 +1,5 @@
+{
+  "extends": "../../../../oxc_angular_project/tests/fixtures/tsconfig.base.json",
+  "angularCompilerOptions": { "strictTemplates": true },
+  "files": ["src/table.ts", "src/main.ts", "src/copied.ts", "src/own_name.ts"]
+}

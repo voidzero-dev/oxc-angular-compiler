@@ -1,0 +1,1 @@
+const inScript = 'a';

@@ -1,0 +1,6 @@
+{
+  "extends": "../../../../oxc_angular_project/tests/fixtures/tsconfig.base.json",
+  "compilerOptions": { "allowJs": true },
+  "angularCompilerOptions": { "strictTemplates": true },
+  "files": ["src/main.ts"]
+}

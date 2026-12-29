@@ -1,0 +1,9 @@
+{
+  "extends": "./tsconfig.json",
+  "compilerOptions": {
+    "paths": {
+      "@angular/*": ["../../../../../napi/angular-compiler/e2e/compare/node_modules/@angular/*"]
+    }
+  },
+  "files": ["src/cases.ts"]
+}

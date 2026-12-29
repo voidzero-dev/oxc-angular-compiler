@@ -123,10 +123,37 @@ fn an_import_the_file_also_uses_eagerly_is_an_error() {
         "export {A};",
         "interface X extends A {}",
         "class X {constructor(a: A) {}}",
+        "let a = {A};",
     ] {
         let source = format!("{}{used}\n", app(import, config, template));
         assert_eq!(errors(&source), Vec::<String>::new(), "{used}");
     }
+}
+
+/// The class has a namespace too: without one, TypeScript has an error for `import C = A.b`.
+#[test]
+fn an_alias_of_a_member_uses_the_import() {
+    let import = "import {A} from './a';";
+    for used in ["import C = A.b;", "export import C = A.b.c;", "import C = A;"] {
+        let source =
+            format!("{}{used}\n", app(import, "deferredImports: [A]", "@defer {<a-cmp/>}"));
+        assert_eq!(errors_with(&source, &version("21.2.0")), [stays(import)], "{used}");
+    }
+}
+
+/// The names of the module come before those of the file.
+#[test]
+fn a_declare_module_has_the_class_of_its_module() {
+    let import = "import {A} from './a';";
+    let source = app(import, "deferredImports: {b: [A]}", "@defer (name b) {<a-cmp/>}");
+    let augments = |module: &str| {
+        let used = format!("declare module '{module}' {{ interface I {{ [A.key]: 1 }} }}\n");
+        errors(&format!("{source}{used}"))
+    };
+    for module in ["./a", "./a.js", "././a"] {
+        assert_eq!(augments(module), Vec::<String>::new(), "{module}");
+    }
+    assert_eq!(augments("./other"), [stays(import)]);
 }
 
 #[test]
@@ -136,6 +163,16 @@ fn every_name_of_the_import_has_to_be_deferred() {
     assert_eq!(errors(&source), [stays(import)]);
     let source = app(import, "deferredImports: {b: [A], c: [B]}", "@defer (name b) {<a-cmp/>}");
     assert_eq!(errors(&source), Vec::<String>::new());
+}
+
+/// ngtsc knows a block by an identifier or a string.
+#[test]
+fn a_block_can_have_a_name_in_quotes() {
+    let import = "import {A} from './a';";
+    let template = "@defer (name b) {<a-cmp/>}";
+    let used = |blocks: &str| app(import, &format!("deferredImports: {blocks}"), template) + "A;\n";
+    assert_eq!(errors(&used("{'b': [A]}")), [stays(import)]);
+    assert_eq!(errors(&used("{['b']: [A]}")), Vec::<String>::new());
 }
 
 #[test]

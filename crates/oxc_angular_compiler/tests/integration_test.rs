@@ -8844,6 +8844,13 @@ fn test_for_loop_multiple_index_aliases_in_track() {
 /// Transforms an Angular template to R3 AST and returns the nodes + error messages.
 /// Unlike `compile_template_to_js`, this does NOT panic on parse/transform errors.
 fn transform_to_r3(template: &str) -> (std::vec::Vec<String>, bool) {
+    transform_to_r3_with(template, TransformOptions::default())
+}
+
+fn transform_to_r3_with(
+    template: &str,
+    options: TransformOptions,
+) -> (std::vec::Vec<String>, bool) {
     let allocator = Allocator::default();
 
     let parser = HtmlParser::with_expansion_forms(&allocator, template, "test.html");
@@ -8852,7 +8859,7 @@ fn transform_to_r3(template: &str) -> (std::vec::Vec<String>, bool) {
     let mut errors: std::vec::Vec<String> =
         html_result.errors.iter().map(|e| e.msg.clone()).collect();
 
-    let transformer = HtmlToR3Transform::new(&allocator, template, TransformOptions::default());
+    let transformer = HtmlToR3Transform::new(&allocator, template, options);
     let r3_result = transformer.transform(&html_result.nodes);
 
     errors.extend(r3_result.errors.iter().map(|e| e.msg.clone()));
@@ -8907,18 +8914,18 @@ fn test_for_block_no_expression_returns_none() {
 }
 
 #[test]
-fn test_for_block_missing_track_returns_none() {
-    // @for with valid expression but missing track should return None,
-    // matching Angular's behavior (params.trackBy === null → node stays null).
-    let (errors, has_for_block) = transform_to_r3("@for (item of items) { <div></div> }");
-    assert!(
-        !has_for_block,
-        "Angular returns null node when @for has no track expression, but Rust emitted a ForLoopBlock"
-    );
-    assert!(
-        errors.iter().any(|e| e.contains("track")),
-        "Should report an error about missing track expression. Errors: {errors:?}"
-    );
+fn test_for_block_missing_track() {
+    // Angular 22 makes a block whose `trackBy` is null; before, the node stays null.
+    for (major, has_block) in [(21, false), (22, true)] {
+        let options = TransformOptions {
+            angular_version: Some(AngularVersion::new(major, 0, 0)),
+            ..Default::default()
+        };
+        let (errors, has_for_block) =
+            transform_to_r3_with("@for (item of items) { <div></div> }", options);
+        assert_eq!(has_for_block, has_block, "Angular {major}");
+        assert_eq!(errors, ["@for loop must have a \"track\" expression"], "Angular {major}");
+    }
 }
 
 #[test]

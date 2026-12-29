@@ -1,0 +1,12 @@
+{
+  "extends": ["./tsconfig.cases.json", "./tsconfig.loose.json"],
+  "compilerOptions": {
+    "paths": {
+      "@angular/*": ["../../../../../napi/angular-compiler/e2e/compare/node_modules/@angular/*"]
+    }
+  },
+  "angularCompilerOptions": {
+    "extendedDiagnostics": { "checks": { "controlFlowPreventingContentProjection": "error" } }
+  },
+  "files": ["src/cases.ts"]
+}

@@ -58,6 +58,29 @@ export class App { a = 1; b = 2; }
     assert_eq!(codes, ["NG5002"]);
 }
 
+#[test]
+fn a_syntax_error_in_host_is_where_its_angular_version_has_it() {
+    let host = "{ '[title]': 'a b', '(click)': 'go()' }";
+    let source = format!(
+        "import {{ Directive }} from '@angular/core';\n\
+         @Directive({{ selector: '[a]', host: {host} }}) export class A {{}}\n"
+    );
+    for (version, place) in [
+        (AngularVersion::new(19, 0, 0), host),
+        (AngularVersion::new(19, 0, 1), "'a b'"),
+        (AngularVersion::new(22, 3, 4), "'a b'"),
+    ] {
+        let allocator = Allocator::default();
+        let options = TransformOptions { angular_version: Some(version), ..Default::default() };
+        let result = transform_angular_file(&allocator, "app.ts", &source, Some(&options), None);
+        let labels = result.diagnostics.iter().flat_map(|error| error.labels.iter());
+        let places: Vec<_> = labels
+            .map(|label| &source[label.offset() as usize..][..label.len() as usize])
+            .collect();
+        assert_eq!(places, [place], "{version:?}");
+    }
+}
+
 /// Each error of `body`, compiled after `HEADER`: its code, message (without the
 /// link to a guide) and what each label covers.
 fn errors_of(body: &str) -> Vec<(String, String, Vec<(String, Option<String>)>)> {

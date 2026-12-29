@@ -1,0 +1,5 @@
+### diagnostics: template diagnostics should treat unary operators as literal types
+@@ -1,2 +1,2 @@
+-Error TS2345 at TestComponent.html:31+1: Argument of type '-2' is not assignable to parameter of type '1 | -1'.
++Error TS2345 at TestComponent.html:31+1: Argument of type '-2' is not assignable to parameter of type '-1 | 1'.
+   - Message TS0 at /main.ts:13+13: Error occurs in the template of component TestComponent.

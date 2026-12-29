@@ -12,7 +12,8 @@
     "rootDir": "./vite-plugin",
     "allowJs": true,
     "composite": true,
-    "resolveJsonModule": true
+    "resolveJsonModule": true,
+    "rewriteRelativeImportExtensions": true
   },
   "include": ["vite-plugin/**/*"],
   "exclude": ["node_modules", "dist", "test", "playground"],

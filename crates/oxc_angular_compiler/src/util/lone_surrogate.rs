@@ -134,11 +134,6 @@ pub fn push_joined(out: &mut String, text: &str) {
     }
 }
 
-/// Whether [`push_joined`] makes one character of the end of `before` and the start of `after`.
-pub fn is_joined(before: &str, after: &str) -> bool {
-    joined(before, after).is_some()
-}
-
 /// The character a high surrogate at the end of `before` and a low one at the start of `after` make, and the rest
 /// of `after`.
 fn joined<'s>(before: &str, after: &'s str) -> Option<(char, &'s str)> {
@@ -194,7 +189,6 @@ mod tests {
         let join = |a: &str, b: &str| {
             let mut out = a.to_string();
             push_joined(&mut out, b);
-            assert_eq!(is_joined(a, b), out.len() != a.len() + b.len());
             out
         };
         let (high, low) = (stored(0xD83D), stored(0xDE00));

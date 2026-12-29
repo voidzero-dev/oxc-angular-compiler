@@ -16,7 +16,11 @@
     "url": "git+https://github.com/voidzero-dev/oxc-angular-compiler.git",
     "directory": "napi/angular-compiler"
   },
+  "bin": {
+    "oxc-ngc": "./bin/oxc-ngc.js"
+  },
   "files": [
+    "bin/**/*",
     "index.d.ts",
     "index.js",
     "dist/**/*"
@@ -29,6 +33,9 @@
       ],
       "dts": [
         "./dist/dts-augment.d.ts"
+      ],
+      "type-check": [
+        "./dist/utils/type-check-process.d.ts"
       ],
       "vite-plugin": [
         "./dist/index.d.ts"
@@ -50,6 +57,10 @@
       "types": "./dist/dts-augment.d.ts",
       "default": "./dist/dts-augment.js"
     },
+    "./type-check": {
+      "types": "./dist/utils/type-check-process.d.ts",
+      "default": "./dist/utils/type-check-process.js"
+    },
     "./api": {
       "types": "./index.d.ts",
       "default": "./index.js"
@@ -60,7 +71,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "artifacts": "napi artifacts",
+    "artifacts": "napi artifacts && oxnode add-licenses.ts",
     "build-dev": "oxnode build.ts --esm --platform --features allocator,cross_file_elision",
     "build-test": "oxnode build.ts --esm --platform --features allocator,cross_file_elision && pnpm run build:ts",
     "build": "pnpm run build:native && pnpm run build:ts",

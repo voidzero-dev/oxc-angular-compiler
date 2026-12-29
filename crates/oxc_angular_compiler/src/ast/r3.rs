@@ -798,10 +798,10 @@ pub struct R3ForLoopBlock<'a> {
     pub item: R3Variable<'a>,
     /// The iterable expression.
     pub expression: ASTWithSource<'a>,
-    /// The track expression.
-    pub track_by: ASTWithSource<'a>,
+    /// The track expression. A block without one is an error, but it is still in the tree.
+    pub track_by: Option<ASTWithSource<'a>>,
     /// Track keyword span.
-    pub track_keyword_span: Span,
+    pub track_keyword_span: Option<Span>,
     /// Context variables ($index, $first, etc.).
     pub context_variables: Vec<'a, R3Variable<'a>>,
     /// Child nodes.

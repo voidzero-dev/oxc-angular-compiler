@@ -6,6 +6,9 @@ extend-exclude = [
   "crates/oxc_angular_compiler/src/parser/html/entities.rs",
   # E2E comparison fixtures contain CSS/HTML test strings
   "napi/angular-compiler/e2e/",
+  # Recorded from Angular's specs, which misspell names on purpose
+  "crates/oxc_angular_binder/tests/golden/",
+  "crates/oxc_angular_tcb/tests/golden/",
 ]
 
 [default.extend-words]
@@ -30,5 +33,8 @@ ot = "ot"
 mergable = "mergable"
 
 [default.extend-identifiers]
+# Event of media elements and a spelling of Angular's own DOM schema
+seeked = "seeked"
+HTMLELement = "HTMLELement"
 # HTML entity names (spec-defined)
 becaus = "becaus"

@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.base.json",
+  "angularCompilerOptions": { "strictTemplates": true, "_enableSelectorless": true },
+  "files": ["src/main.ts"]
+}

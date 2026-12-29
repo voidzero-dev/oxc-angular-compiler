@@ -509,12 +509,16 @@ pub(super) fn outside_call<'a>(
     if !is_no_reference(value) {
         return None;
     }
-    let Expression::CallExpression(call) = self::source(source, consts) else { return None };
-    // `forwardRef(() => f())`
-    if let Some(target) = forward_ref_target(call, consts) {
-        return outside_call(value, target, modules, consts);
+    let mut source = source;
+    // `forwardRef(() => f())`. The function can lead back to it.
+    for _ in 0..SOURCE_LIMIT {
+        let Expression::CallExpression(call) = self::source(source, consts) else { return None };
+        match forward_ref_target(call, consts) {
+            Some(target) => source = target,
+            None => return Some((call, OutsideCall::read(call, modules, consts)?)),
+        }
     }
-    Some((call, OutsideCall::read(call, modules, consts)?))
+    None
 }
 
 /// Adds an error for each class that has a value that needs itself, as in `const A = [...A]`, in a
@@ -993,17 +997,36 @@ pub fn schemas_error<'a>(
     context: &str,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    let evaluator = Evaluator::this_file(consts).without_forward_refs();
+    if consts.is_local() {
+        return None;
+    }
+    // It isn't given the resolver of `forwardRef`.
+    let evaluator = Evaluator::new(consts);
     let value = evaluator.evaluate(expr);
     let whole = &value;
     let error = |message: &str, value: &Value<'a>| {
         let error = value.wrong_type_error(message, expr.span(), consts.scope());
         Some(if std::ptr::eq(value, whole) { error.traced(value, expr, &evaluator) } else { error })
     };
+    let invalid = |index: usize, name: &str, schema: &Value<'a>| {
+        let message = format!("'{name}' is not a valid {context} schema");
+        let error = schema.wrong_type_error(&message, expr.span(), consts.scope());
+        Some(error.traced_part(schema, expr, &[&index.to_string()], &evaluator))
+    };
     let is_angular = |local: Option<&str>| {
         local
             .and_then(|name| consts.scope().import(name))
             .is_some_and(|import| import.module == crate::r3::CORE)
+    };
+    // The index has read the other files, and what has no value here has none for ngtsc. Before, it
+    // waits for them.
+    let is_final = consts.knows_all();
+    let unknown = |value: &Value<'a>| {
+        let subject = format!("@{context}.schemas");
+        consts
+            .checks_only()
+            .then(|| value_error(&subject, String::new, value, expr.span(), consts))
+            .flatten()
     };
     let Value::Array(schemas) = &value else {
         let is_known = match &value {
@@ -1012,23 +1035,38 @@ pub fn schemas_error<'a>(
             }
             value => value.is_known(),
         };
-        return is_known
-            .then(|| error(&format!("{context}.schemas must be an array"), &value))
-            .flatten();
+        if !is_final && !is_known {
+            return unknown(&value);
+        }
+        return error(&format!("{context}.schemas must be an array"), &value);
     };
-    for schema in schemas {
+    for (index, schema) in schemas.iter().enumerate() {
         match schema {
-            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } } => {
-                // Another file may export one of Angular's.
-                if !is_angular(local.or(*namespace)) {
-                    return None;
+            // ngtsc also looks at the module by which it's known, not only at its name.
+            Value::Reference { name, kind: RefKind::Import { target: Some(target), .. } } => {
+                let name = target.declared_name().unwrap_or(name);
+                if target.owner.as_deref() != Some(crate::r3::CORE) {
+                    return error(
+                        &format!("{context}.schemas must be an array of schemas"),
+                        &value,
+                    );
                 }
-                if !matches!(name.as_str(), "CUSTOM_ELEMENTS_SCHEMA" | "NO_ERRORS_SCHEMA") {
-                    let message = format!("'{name}' is not a valid {context} schema");
-                    return error(&message, schema);
+                if !matches!(name, "CUSTOM_ELEMENTS_SCHEMA" | "NO_ERRORS_SCHEMA") {
+                    return invalid(index, name, schema);
                 }
             }
-            schema if !schema.is_known() => return None,
+            Value::Reference { name, kind: RefKind::Import { local, namespace, .. } }
+                if !is_final =>
+            {
+                // Another file may export one of Angular's.
+                if !is_angular(local.or(*namespace)) {
+                    return unknown(schema);
+                }
+                if !matches!(name.as_str(), "CUSTOM_ELEMENTS_SCHEMA" | "NO_ERRORS_SCHEMA") {
+                    return invalid(index, name, schema);
+                }
+            }
+            schema if !is_final && !schema.is_known() => return unknown(schema),
             _ => return error(&format!("{context}.schemas must be an array of schemas"), &value),
         }
     }

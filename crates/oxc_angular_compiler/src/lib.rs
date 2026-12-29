@@ -25,7 +25,6 @@
 #![warn(missing_docs)]
 
 mod util;
-mod validation;
 
 pub mod ast;
 pub mod browser;
@@ -56,6 +55,7 @@ pub mod schema;
 pub mod service;
 pub mod styles;
 pub mod transform;
+pub mod validation;
 
 // Re-export key types
 pub use ast::expression::AngularExpression;
@@ -66,6 +66,9 @@ pub use transform::{HtmlToR3Transform, html_to_r3::html_ast_to_r3_ast};
 // The NAPI binding uses it to print code frame headers in the same line and
 // column units as `helpMessage` and `ngc`.
 pub use util::{LineIndex, file_line_and_column, line_and_column};
+
+// The target binder uses it to split class attributes and trim as JavaScript does.
+pub use util::chars::is_js_whitespace;
 
 // The NAPI binding uses it to hand a string with a stored lone surrogate
 // (an inline template written with `\uD83D`) to JavaScript as it is.
@@ -86,7 +89,7 @@ pub use component::{
 
 // Re-export cross-file elision types when feature is enabled
 #[cfg(feature = "cross_file_elision")]
-pub use component::{CrossFileAnalyzer, ModuleCache};
+pub use component::{CrossFileAnalyzer, ModuleCache, TypesResolver};
 
 // Re-export HMR types
 pub use hmr::{

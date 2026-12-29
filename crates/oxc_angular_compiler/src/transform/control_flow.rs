@@ -11,9 +11,10 @@ use oxc_allocator::{Allocator, Vec};
 use oxc_span::Span;
 use oxc_str::Ident;
 
-use crate::ast::expression::{ASTWithSource, AngularExpression};
+use crate::ast::expression::{ASTWithSource, AbsoluteSourceSpan, AngularExpression};
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
+use crate::parser::TemplateSyntax;
 use crate::parser::expression::BindingParser;
 use crate::util::chars::{is_js_whitespace, js_trim};
 use crate::util::parse_deferred_time;
@@ -26,20 +27,28 @@ pub const ALLOWED_FOR_LOOP_LET_VARIABLES: &[&str] =
 // Pattern matching helpers (replacing regex)
 // =============================================================================
 
-/// Parse "as" alias pattern: `^as\s+(.*)`
-/// Returns the captured value after "as " if matched. Like the regex's `.`, the
-/// value stops at the first line terminator.
-fn parse_as_alias(s: &str) -> Option<&str> {
-    if !s.starts_with("as") {
+/// Matches `CONDITIONAL_ALIAS_PATTERN` (`/^(as\s+)(.*)/`). Returns the length of the first group,
+/// where Angular has the alias begin, and the second one, which stops at the first line terminator.
+fn parse_as_alias(s: &str, syntax: TemplateSyntax) -> Option<(usize, &str)> {
+    let mut prefix_len = 0;
+    let mut value = s;
+    if syntax.checks_alias_names {
+        value = s.strip_prefix("as")?.trim_start_matches(is_js_whitespace);
+        prefix_len = s.len() - value.len();
+    } else {
+        // It was `/^(as\s)+(.*)/`: the group is the last `as ` then, whatever is around it.
+        while let Some(rest) = value.strip_prefix("as")
+            && let Some(rest) = rest.strip_prefix(is_js_whitespace)
+        {
+            prefix_len = value.len() - rest.len();
+            value = rest;
+        }
+    }
+    if prefix_len < "as ".len() {
         return None;
     }
-    let after_as = &s[2..];
-    if after_as.is_empty() || !after_as.chars().next().is_some_and(is_js_whitespace) {
-        return None;
-    }
-    let value = after_as.trim_start_matches(is_js_whitespace);
     let end = value.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(value.len());
-    Some(&value[..end])
+    Some((prefix_len, &value[..end]))
 }
 
 /// Check if string matches Angular's `ELSE_IF_PATTERN`: `/^else[^\S\r\n]+if/`.
@@ -221,9 +230,9 @@ pub fn parse_conditional_params<'a>(
         let param_str = param.expression.as_str();
 
         // Check for "as" pattern: ^as\s+(.*)
-        if let Some(alias_value) = parse_as_alias(param_str) {
+        let syntax = binding_parser.syntax();
+        if let Some((as_prefix_len, alias_value)) = parse_as_alias(param_str, syntax) {
             // Validate that "as" is only allowed on @if and @else if blocks
-            let syntax = binding_parser.syntax();
             if block_name != "if" && !(syntax.else_if_alias && is_else_if_pattern(block_name)) {
                 errors.push(BlockParamError::new(
                     param.span,
@@ -247,14 +256,14 @@ pub fn parse_conditional_params<'a>(
 
             let name_str = js_trim(alias_value);
 
-            if is_valid_js_identifier(name_str) {
+            if is_valid_js_identifier(name_str) || !syntax.checks_alias_names {
                 // Create the alias variable
-                // Calculate span for just the variable name (not including "as ")
-                let as_prefix_len = param_str.find(name_str).unwrap_or(0) as u32;
-                let name_span = Span::new(
-                    param.span.start + as_prefix_len,
-                    param.span.start + as_prefix_len + name_str.len() as u32,
-                );
+                // Calculate span for just the variable name (not including "as "). There can be more
+                // spaces before it in older versions, which do not count for its length.
+                let covered = alias_value.chars().zip(name_str.chars());
+                let name_len: usize = covered.map(|(c, _)| c.len_utf8()).sum();
+                let name_span =
+                    Span::sized(param.span.start + as_prefix_len as u32, name_len as u32);
                 let name_alloc = allocator.alloc_str(name_str);
                 expression_alias = Some(R3Variable {
                     name: Ident::from(name_alloc),
@@ -373,11 +382,13 @@ pub fn parse_for_loop_parameters<'a>(
     }
 
     // Create item variable - use the allocator to intern the string
-    // Calculate a span that only covers the item name (not "of items.foo.bar")
+    // Calculate a span that only covers the item name (not "of items.foo.bar"). Angular takes the
+    // text up to the first space, which includes an opening parenthesis (`(item of items)`).
     let item_name_atom = Ident::from(allocator.alloc_str(&item_name_owned));
+    let declaration = expr_str.split(' ').next().unwrap_or_default();
     let item_name_span = Span::new(
         expression_param.span.start,
-        expression_param.span.start + item_name_str.len() as u32,
+        expression_param.span.start + declaration.len() as u32,
     );
     let item = R3Variable {
         name: item_name_atom,
@@ -453,7 +464,7 @@ pub fn parse_for_loop_parameters<'a>(
         // Check for "let x = $index, y = $odd"
         if let Some(let_assignments) = parse_let_expression(param_str) {
             // Calculate span offset - skip "let " prefix
-            let let_prefix = param_str.find(let_assignments).unwrap_or(0) as u32;
+            let let_prefix = (param_str.len() - let_assignments.len()) as u32;
             let assignments_span = Span::new(
                 param.span.start + let_prefix,
                 param.span.start + let_prefix + let_assignments.len() as u32,
@@ -464,6 +475,7 @@ pub fn parse_for_loop_parameters<'a>(
                 assignments_span,
                 param.span,
                 &item_name_owned,
+                binding_parser.syntax(),
                 &mut context_variables,
                 &mut errors,
             );
@@ -499,6 +511,7 @@ fn parse_let_parameter<'a>(
     span: Span,
     param_span: Span,
     loop_item_name: &str,
+    syntax: TemplateSyntax,
     context_variables: &mut Vec<'a, R3Variable<'a>>,
     errors: &mut std::vec::Vec<BlockParamError>,
 ) {
@@ -539,7 +552,7 @@ fn parse_let_parameter<'a>(
             continue;
         }
 
-        if !is_valid_js_identifier(name) {
+        if syntax.checks_let_names && !is_valid_js_identifier(name) {
             errors.push(BlockParamError::new(
                 param_span,
                 "\"let\" parameter must be a valid JavaScript identifier",
@@ -549,7 +562,9 @@ fn parse_let_parameter<'a>(
         }
 
         // Angular reports the errors below but still declares the variable, so a
-        // later assignment to the same name is reported as a duplicate.
+        // later assignment to the same name is reported as a duplicate. It did not
+        // before 22.2.0-next.6.
+        let known_errors = errors.len();
         if !ALLOWED_FOR_LOOP_LET_VARIABLES.contains(&variable_name) {
             errors.push(BlockParamError::new(
                 param_span,
@@ -573,6 +588,10 @@ fn parse_let_parameter<'a>(
                 param_span,
                 format!("Duplicate \"let\" parameter variable \"{}\"", variable_name),
             ));
+        }
+        if errors.len() > known_errors && !syntax.checks_let_names {
+            current_offset += part.len() as u32 + 1;
+            continue;
         }
 
         // Calculate individual spans for this variable assignment
@@ -649,7 +668,7 @@ fn create_empty_variable<'a>(_allocator: &'a Allocator, span: Span) -> R3Variabl
 
 /// Creates an empty ASTWithSource for error recovery.
 fn create_empty_ast_with_source<'a>(allocator: &'a Allocator, span: Span) -> ASTWithSource<'a> {
-    use crate::ast::expression::{AbsoluteSourceSpan, EmptyExpr, ParseSpan};
+    use crate::ast::expression::{EmptyExpr, ParseSpan};
 
     ASTWithSource {
         ast: AngularExpression::Empty(oxc_allocator::Box::new_in(
@@ -662,6 +681,7 @@ fn create_empty_ast_with_source<'a>(allocator: &'a Allocator, span: Span) -> AST
         source: None,
         location: Ident::from(""),
         absolute_offset: span.start,
+        source_span: AbsoluteSourceSpan::new(span.start, span.start),
     }
 }
 
@@ -683,11 +703,13 @@ fn parse_expression_to_ast_with_source<'a>(
     let result = binding_parser.parse_binding(expr_str, expr_span);
     errors.extend(result.errors.into_iter().map(|error| BlockParamError::new(span, error.msg)));
 
+    let start = expr_span.start;
     ASTWithSource {
         ast: result.ast,
         source: Some(Ident::from(expr_str)),
         location: Ident::from(""),
-        absolute_offset: span.start + expression_start_offset,
+        absolute_offset: start,
+        source_span: AbsoluteSourceSpan::new(start, start + expr_str.len() as u32),
     }
 }
 
@@ -1184,11 +1206,12 @@ fn parse_when_trigger<'a>(
     // Angular slices from index -1 and parses the trailing whitespace into an empty
     // `when` trigger, which it then fails to compile ("Unsupported reification of
     // ir.Expression kind: EmptyExpr").
-    let start = get_trigger_parameters_start(param.expression, when_index + 1)
-        .unwrap_or(param.expression.len());
-    let condition = &param.expression[start..];
-    let parsed = binding_parser
-        .parse_binding(condition, Span::new(param.span.start + start as u32, param.span.end));
+    // It takes the whitespace to be before the parameter.
+    let (condition, start) = match get_trigger_parameters_start(param.expression, when_index + 1) {
+        Some(start) => (&param.expression[start..], param.span.start + start as u32),
+        None => (" ", param.span.start.saturating_sub(1)),
+    };
+    let parsed = binding_parser.parse_binding(condition, Span::new(start, param.span.end));
     // Angular reports the condition's errors at the whole parameter (`when cond`).
     expression_errors
         .extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));
@@ -1561,14 +1584,21 @@ impl<'a> OnTriggerParser<'_, 'a> {
     }
 
     /// Creates a parameter from the source text covered by a range of tokens.
+    ///
+    /// The text of a version without options for `viewport` has nothing between the tokens.
     fn token_range_parameter(&self, (first, last): (usize, usize)) -> ParsedParameter<'a> {
-        let first = &self.tokens[first];
-        let last = &self.tokens[last];
-        ParsedParameter {
-            expression: &self.expression
-                [self.start + first.index as usize..self.start + last.end as usize],
-            start: first.index,
-        }
+        let text = |from: &Token<'_>, to: &Token<'_>| {
+            &self.expression[self.start + from.index as usize..self.start + to.end as usize]
+        };
+        let tokens = &self.tokens[first..=last];
+        let (first, last) = (&self.tokens[first], &self.tokens[last]);
+        let expression = if tokens.len() == 1 || self.binding_parser.syntax().viewport_options {
+            text(first, last)
+        } else {
+            let joined = tokens.iter().map(|token| text(token, token)).collect::<String>();
+            self.allocator.alloc_str(&joined)
+        };
+        ParsedParameter { expression, start: first.index }
     }
 
     fn error(&mut self, token: &Token<'_>, msg: impl Into<String>) {

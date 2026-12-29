@@ -1,0 +1,7 @@
+{
+  "version": "1.0",
+  "alias": "other",
+  "a-b": "ä",
+  "nested": { "deep": ["x"] },
+  "list": ["a", "b"]
+}

@@ -345,7 +345,7 @@ pub struct StringConsts<'a> {
     /// ngtsc's program-wide checker (`None`: imports stay opaque references).
     /// `Rc`-shared so it can borrow the analyzer that produced it.
     #[cfg(feature = "cross_file_elision")]
-    resolver: Option<std::rc::Rc<dyn super::evaluator::ImportValueResolver>>,
+    resolver: Option<std::rc::Rc<dyn super::evaluator::ImportValueResolver + 'a>>,
     /// The constructor parameter types, as written (`k.KeyCodes` is
     /// `["k", "KeyCodes"]`), whose import the cross-file analysis followed
     /// to a `const enum` (see [`Self::is_imported_const_enum`]).
@@ -370,6 +370,8 @@ pub struct StringConsts<'a> {
     pub(crate) angular_version: Option<AngularVersion>,
     /// Whether the `.d.ts` of the classes is written, not only their JavaScript.
     writes_dts: bool,
+    /// Whether it is ngtsc's local compilation mode (see [`Self::is_local`]).
+    is_local: bool,
     /// `host:` expressions already run through [`parse_host_metadata`],
     /// keyed by the expression's address and the decorator's name: the
     /// diagnostic pass (`decorator_io_errors`) and the metadata extraction
@@ -430,23 +432,38 @@ impl<'a> StringConsts<'a> {
 
     /// The import value resolver attached to these consts, if any.
     #[cfg(feature = "cross_file_elision")]
-    pub(crate) fn resolver(&self) -> Option<&dyn super::evaluator::ImportValueResolver> {
+    pub(crate) fn resolver(&self) -> Option<&(dyn super::evaluator::ImportValueResolver + 'a)> {
         self.resolver.as_deref()
     }
 
     /// Whether the values of other files are read.
     pub(crate) fn reads_imports(&self) -> bool {
         #[cfg(feature = "cross_file_elision")]
-        return self.resolver.is_some();
+        return self.resolver.as_deref().is_some_and(|resolver| resolver.is_final());
         #[cfg(not(feature = "cross_file_elision"))]
         false
+    }
+
+    /// Whether the classes are checked for the index of a project, and not compiled (see
+    /// [`ImportValueResolver::checks_only`](super::evaluator::ImportValueResolver::checks_only)).
+    pub(crate) fn checks_only(&self) -> bool {
+        #[cfg(feature = "cross_file_elision")]
+        return self.resolver.as_deref().is_some_and(|resolver| resolver.checks_only());
+        #[cfg(not(feature = "cross_file_elision"))]
+        false
+    }
+
+    /// Whether the index of a project has read the other files. What has no value then has none for
+    /// ngtsc either.
+    pub(crate) fn knows_all(&self) -> bool {
+        self.checks_only() && self.reads_imports()
     }
 
     /// Attach an import value resolver (see [`Self::resolver`]).
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn with_resolver(
         mut self,
-        resolver: std::rc::Rc<dyn super::evaluator::ImportValueResolver>,
+        resolver: std::rc::Rc<dyn super::evaluator::ImportValueResolver + 'a>,
     ) -> Self {
         self.resolver = Some(resolver);
         self
@@ -474,6 +491,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: false,
             angular_version: None,
             writes_dts: true,
+            is_local: false,
             host_values: std::cell::RefCell::new(HashMap::default()),
             failed_classes: std::rc::Rc::default(),
             circular: std::rc::Rc::default(),
@@ -579,6 +597,7 @@ impl<'a> StringConsts<'a> {
             iterator_value_known: self.iterator_value_known,
             angular_version: self.angular_version,
             writes_dts: self.writes_dts,
+            is_local: self.is_local,
             host_values: std::cell::RefCell::default(),
             failed_classes: std::rc::Rc::clone(&self.failed_classes),
             circular: std::rc::Rc::clone(&self.circular),
@@ -732,6 +751,18 @@ impl<'a> StringConsts<'a> {
         self
     }
 
+    /// Set whether it is ngtsc's local compilation mode.
+    pub(crate) fn with_local_compilation(mut self, is_local: bool) -> Self {
+        self.is_local = is_local;
+        self
+    }
+
+    /// Whether it is ngtsc's local compilation mode, in which nobody looks at `schemas`, at the
+    /// members of enums or at the function of a `transform`.
+    pub(crate) fn is_local(&self) -> bool {
+        self.is_local
+    }
+
     /// Set the path of the file.
     pub(crate) fn with_path(mut self, path: &'a str) -> Self {
         self.path = path;
@@ -857,6 +888,7 @@ pub fn collect_string_consts<'a>(
         iterator_value_known: false,
         angular_version: None,
         writes_dts: true,
+        is_local: false,
         host_values: std::cell::RefCell::new(HashMap::default()),
         failed_classes: std::rc::Rc::default(),
         circular: std::rc::Rc::default(),
@@ -1095,9 +1127,8 @@ pub fn value_error(
     if consts.is_json(value) {
         return Some(Value::Dynamic.wrong_type_error(&message(), span, consts.scope()));
     }
-    if !value.is_known() {
-        warn_unread(subject, value, span, consts);
-        return None;
+    if !value.is_known() && !consts.knows_all() {
+        return unread_error(subject, value, span, consts);
     }
     Some(value.wrong_type_error(&message(), span, consts.scope()))
 }
@@ -1113,7 +1144,7 @@ pub fn binding_error(
     span: Span,
     consts: &StringConsts<'_>,
 ) -> Option<FatalError> {
-    if value.is_unread() && !consts.is_json(value) {
+    if value.is_unread() && !consts.is_json(value) && !consts.knows_all() {
         return unread_binding_error(subject, value, span, consts);
     }
     value_error(subject, message, value, span, consts)
@@ -1128,7 +1159,25 @@ fn unread_binding_error(
     span: Span,
     consts: &StringConsts<'_>,
 ) -> Option<FatalError> {
+    // Once the index has the other files, ngtsc does without the value too.
+    if consts.knows_all() {
+        return None;
+    }
     if value.is_import() && !consts.reads_imports() {
+        return Some(FatalError::without_code(unread_message(subject, value, consts), span));
+    }
+    unread_error(subject, value, span, consts)
+}
+
+/// Adds a warning that `subject`, which depends on `value`, is left out. For the index it is an
+/// error: that waits for the other files.
+fn unread_error(
+    subject: &str,
+    value: &Value<'_>,
+    span: Span,
+    consts: &StringConsts<'_>,
+) -> Option<FatalError> {
+    if consts.checks_only() {
         return Some(FatalError::without_code(unread_message(subject, value, consts), span));
     }
     warn_unread(subject, value, span, consts);
@@ -1229,8 +1278,18 @@ fn scoped_transform_error(
 /// that isn't known: ngtsc evaluates it, oxc can't (see
 /// [`unread_binding_error`]). An imported function named directly
 /// (`transform: fn`) needs no evaluating: it's assumed to be a function.
-fn is_unread_transform(transform: &Prop<'_>) -> bool {
-    transform.value.is_computed_unread()
+fn is_unread_transform(transform: &Prop<'_>, consts: &StringConsts<'_>) -> bool {
+    // The index waits for the other files with a member of a namespace too.
+    let is_waiting = || {
+        let import = &transform.value;
+        consts.checks_only()
+            && !consts.reads_imports()
+            && matches!(
+                import,
+                Value::Reference { kind: RefKind::Import { local: None, target: None, .. }, .. }
+            )
+    };
+    transform.value.is_computed_unread() || is_waiting()
 }
 
 /// The error when [`transform_expression`] has no expression to emit for a
@@ -1244,7 +1303,9 @@ fn unwritable_transform_error<'a>(
     span: Span,
     consts: &StringConsts<'a>,
 ) -> Option<FatalError> {
-    if transform.origin.is_some()
+    // The index has nothing to write.
+    if consts.checks_only()
+        || transform.origin.is_some()
         || reference_identity(transform, consts).is_some()
         || namespace_member(&transform.value).is_some()
         || transform.value.is_computed_unread()
@@ -1445,6 +1506,9 @@ fn parse_input_object<'a>(
             let value = other.unwrap_or(&Value::Undefined);
             let error = io_error("inputs", message, value, span, consts)?;
             return Some(match prop.and_then(|prop| prop.expr) {
+                _ if consts.checks_only() => {
+                    error.about(span, &[&position.to_string(), "name"], false)
+                }
                 Some(expr) => error.traced(value, expr, &Evaluator::new(consts)),
                 None => error,
             });
@@ -1462,7 +1526,7 @@ fn parse_input_object<'a>(
     let (transform_function, error) = match item.prop("transform") {
         Some(transform) => {
             let expr = transform_expression(allocator, transform, source_text, consts);
-            let error = if is_unread_transform(transform) {
+            let error = if is_unread_transform(transform, consts) {
                 unread_binding_error("@Directive.inputs", &transform.value, span, consts)
             } else {
                 transform_error(transform, Some(position), name, class, consts, span)
@@ -1509,7 +1573,7 @@ pub(crate) fn transform_expression<'a>(
     consts: &StringConsts<'a>,
 ) -> Option<OutputExpression<'a>> {
     match reference_identity(transform, consts) {
-        _ if is_unread_transform(transform) => None,
+        _ if is_unread_transform(transform, consts) => None,
         Some(name) => {
             Some(OutputAstBuilder::variable(allocator, Ident::from(allocator.alloc_str(name))))
         }
@@ -1576,6 +1640,32 @@ pub fn declared_bindings<'a>(
         .iter()
         .map(|input| (input.class_property_name, input.binding_property_name, input.required));
     Some((inputs.collect(), outputs.into_iter().collect()))
+}
+
+/// The inputs and outputs that a directive or component declares itself. What
+/// cannot be read is left out: see [`decorator_io_errors`].
+#[cfg(feature = "cross_file_elision")]
+pub fn class_bindings<'a>(
+    allocator: &'a Allocator,
+    class: &'a Class<'a>,
+    config: Option<&'a ObjectExpression<'a>>,
+    source_text: &'a str,
+    consts: &StringConsts<'a>,
+) -> (Vec<'a, R3InputMetadata<'a>>, Vec<'a, (Ident<'a>, Ident<'a>)>) {
+    let source_text = Some(source_text);
+    let inputs = super::extract_input_metadata_in(allocator, class, source_text, Some(consts));
+    let outputs = super::extract_output_metadata_in(allocator, class, Some(consts));
+    let (from_inputs, from_outputs) = match config {
+        Some(config) => {
+            let io = parse_decorator_io(allocator, config, class, source_text, consts);
+            (io.inputs, io.outputs)
+        }
+        None => (Vec::new_in(&allocator), Vec::new_in(&allocator)),
+    };
+    (
+        merge_by_class_property(from_inputs, inputs, |input| input.class_property_name),
+        merge_by_class_property(from_outputs, outputs, |output| output.0),
+    )
 }
 
 /// Whether it isn't known here which inputs or outputs `value` lists, or how one is called: of the
@@ -2376,7 +2466,7 @@ pub fn injectable_param_token_error<'a>(
 /// rejects it before reading the constructor, else whether the metadata
 /// needs a valid constructor (`requiresValidCtor`: no `useValue`,
 /// `useExisting`, `useClass` or `useFactory` key).
-fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
+pub fn injectable_requires_valid_ctor(decorator: &Decorator<'_>) -> Option<bool> {
     // `@Injectable` without a call is its own error.
     let Expression::CallExpression(call) = &decorator.expression else { return None };
     match call.arguments.as_slice() {
@@ -2615,10 +2705,7 @@ pub fn first_ctor<'a>(
     } else if !registers_injectable(current, consts) {
         CtorKind::Undecorated
     } else if let Some((import_map, scope)) = scope.full
-        && registers_invalid_ctor(current, consts)
-        // Parameter decorator errors fail the class's analysis.
-        && param_decorator_errors(current, consts).is_empty()
-        && first_missing_token(current, import_map, consts, Some(scope)).is_some()
+        && has_invalid_ctor(current, import_map, consts, scope)
     {
         CtorKind::Invalid
     } else {
@@ -2854,6 +2941,20 @@ fn imported_member_path<'a>(written: BaseRef<'a>, file: &FileScope<'a>) -> Optio
         }
     }
     None
+}
+
+/// Whether ngtsc has `class` as an injectable whose constructor cannot be
+/// injected: `injectableMeta.ctorDeps` is `'invalid'`.
+pub fn has_invalid_ctor<'a>(
+    class: &'a Class<'a>,
+    import_map: &crate::component::ImportMap<'a>,
+    consts: &StringConsts<'a>,
+    scope: StrictScope<'_, 'a>,
+) -> bool {
+    registers_invalid_ctor(class, consts)
+        // Parameter decorator errors fail the class's analysis.
+        && param_decorator_errors(class, consts).is_empty()
+        && first_missing_token(class, import_map, consts, Some(scope)).is_some()
 }
 
 /// Whether ngtsc registers `class`, whose constructor has a parameter with
@@ -3198,6 +3299,13 @@ fn first_declaration(stmts: &[Statement<'_>], path: &[Ident<'_>]) -> Option<Span
     })
 }
 
+/// The first declaration of a type among the statements of a file, with the names of the namespaces
+/// that it is in before its own: ngtsc's "The type is declared here." for a type of another file.
+pub fn type_declaration(statements: &[Statement<'_>], path: &[&str]) -> Option<Span> {
+    let path: std::vec::Vec<Ident<'_>> = path.iter().map(|name| Ident::from(*name)).collect();
+    first_declaration(statements, &path)
+}
+
 /// [`first_declaration`] inside a namespace body.
 fn namespace_declaration(
     body: &oxc_ast::ast::TSNamespaceDeclarationBody<'_>,
@@ -3267,7 +3375,7 @@ fn input_decorator_error<'a>(
         return Some(error.traced(&options, written, evaluator));
     }
     let transform = options.prop("transform")?;
-    let error = if is_unread_transform(transform) {
+    let error = if is_unread_transform(transform, consts) {
         unread_binding_error(&subject, &transform.value, span, consts)
     } else {
         transform_error(transform, None, name, class, consts, span)
@@ -3572,17 +3680,20 @@ fn evaluate_host_metadata_uncached<'a>(
         // A plain attribute's value that isn't known (`foo.bar()`) is emitted like
         // ngtsc's `DynamicValue`. An import named itself (`SHARED`, `ns.SHARED`)
         // may be a `Reference` ngtsc rejects ("found unparseable value"), and is
-        // reported as imported below when other files are not read.
+        // reported as imported below when other files are not read. The index
+        // waits for them with any other too.
         let is_unread = value.is_unread() || value.is_ambient();
+        let is_waiting = is_unread && consts.checks_only();
         let is_named_import = value.is_unread()
             && !consts.reads_imports()
             && last.origin.is_some_and(|origin| consts.scope().names_import(origin));
-        let dynamic = value.is_dynamic() || matches!(value, Value::Function(_));
+        let dynamic = value.is_dynamic() && !is_waiting
+            || matches!(value, Value::Function(_) | Value::ForeignFunction(_));
         match value {
             Value::String(s) => entries.push((alloc(&prop.key), HostValue::String(alloc(s)))),
             // A plain attribute's dynamic value is emitted as it is written
             // (`hostAttrs: ["role", make()]`).
-            _ if (dynamic || is_unread && !is_named_import)
+            _ if (dynamic || is_unread && !is_named_import && !is_waiting)
                 && matches!(
                     HostKey::of(&prop.key, consts.angular_version).0,
                     HostKey::Attribute
@@ -3591,6 +3702,13 @@ fn evaluate_host_metadata_uncached<'a>(
             {
                 entries.push((alloc(&prop.key), HostValue::Expression(origin)));
             }
+            // The index has nothing to emit, and nothing to check in an attribute.
+            _ if dynamic
+                && consts.checks_only()
+                && matches!(
+                    HostKey::of(&prop.key, consts.angular_version).0,
+                    HostKey::Attribute
+                ) => {}
             // `parseHostBindings` rejects a dynamic value for everything but a
             // plain attribute, on the host expression.
             _ if dynamic && !is_unread => {
@@ -3632,7 +3750,11 @@ fn evaluate_host_metadata_uncached<'a>(
                     consts,
                 );
                 if let Some(error) = error {
-                    return Err(error);
+                    // Of a member of an enum it is about the value that this has.
+                    return Err(match &last.value {
+                        Value::Enum { .. } => error,
+                        value => error.traced_part(value, expr, &[&prop.key], &evaluator),
+                    });
                 }
             }
         }
@@ -3739,6 +3861,9 @@ enum HostExpression {
     Animation,
 }
 
+/// Starts the error for a pipe in the expression of a `host` property.
+const FORBIDDEN_IN_HOST_BINDINGS: &str = "Host binding expression cannot contain ";
+
 /// The errors Angular's `BindingParser` has for the expression of a `host`
 /// binding, without the ` in file@line:column` at the end (see [`with_parser_position`]).
 fn host_expression_errors(
@@ -3768,10 +3893,8 @@ fn host_expression_errors(
         HostExpression::Property => {
             let forbidden = SimpleExpressionChecker::check(&result.ast);
             if !forbidden.is_empty() {
-                // (Before v20.1.0-next.3 the position was in the place of the location in the
-                // expression, and `undefined` in its place.)
                 errors.push(format!(
-                    "{PARSER_ERROR}Host binding expression cannot contain {}[{expression}]",
+                    "{PARSER_ERROR}{FORBIDDEN_IN_HOST_BINDINGS}{}[{expression}]",
                     forbidden.join(" ")
                 ));
             }
@@ -3888,11 +4011,24 @@ fn host_metadata_error<'a>(
     };
     let errors = host_binding_errors(allocator, &entries, angular_version);
     let first = errors.first()?;
-    let span = host_error_span(first, expr);
+    let is_at_string = angular_version.is_none_or(|v| v.reports_host_errors_at_strings());
+    let span = if is_at_string { host_error_span(first, expr) } else { expr.span() };
     // The parser is told that the text is at the start of the `host` value.
     let (line, column) = consts.lines().line_and_column(expr.span().start);
-    let errors: std::vec::Vec<String> =
-        errors.iter().map(|error| with_parser_position(error, consts.path, line, column)).collect();
+    let misplaces_position = angular_version.is_some_and(|v| v.misplaces_host_binding_positions());
+    let errors = errors.iter().map(|error| {
+        let forbidden = error.strip_prefix(PARSER_ERROR).filter(|_| misplaces_position);
+        match forbidden.and_then(|it| it.strip_prefix(FORBIDDEN_IN_HOST_BINDINGS)?.split_once('['))
+        {
+            Some((kinds, expression)) => format!(
+                "{PARSER_ERROR}{FORBIDDEN_IN_HOST_BINDINGS}{kinds} {}@{line}:{column} \
+                 [{expression} in undefined",
+                consts.path
+            ),
+            None => with_parser_position(error, consts.path, line, column),
+        }
+    });
+    let errors: std::vec::Vec<String> = errors.collect();
     Some(FatalError::new(ErrorCode::HostBindingParseError, errors.join("\n"), span))
 }
 

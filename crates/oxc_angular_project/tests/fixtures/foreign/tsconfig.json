@@ -1,0 +1,5 @@
+{
+  "extends": "../tsconfig.base.json",
+  "compilerOptions": { "resolveJsonModule": true, "noImplicitAny": false, "allowJs": false },
+  "files": ["src/json.ts", "src/none.ts"]
+}

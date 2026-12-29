@@ -46,6 +46,7 @@ pub use modules::ModuleCache;
 use modules::{FileFacts, FileId, FileSet, Modules, ReadValue, StarredExport};
 use name_guess::NameGuess;
 use ng_module_scope::in_node_modules;
+pub use types_resolver::TypesResolver;
 
 mod const_enums;
 mod inherited_ctor;
@@ -54,6 +55,7 @@ mod modules;
 mod name_guess;
 mod ng_module_scope;
 mod project_tsconfig;
+mod types_resolver;
 
 pub(crate) use ng_module_scope::{CompiledFile, ImportedClass, ImportedKind};
 
@@ -498,7 +500,13 @@ impl ImportValueResolver for CrossFileResolver {
 
 /// A reference to what `path` names in `file` (see [`ForeignRef`]).
 fn reference(file: String, path: Vec<String>) -> StaticValue {
-    StaticValue::Reference(Arc::new(ForeignRef { file, path, owner: None }))
+    StaticValue::Reference(Arc::new(ForeignRef {
+        file,
+        path,
+        owner: None,
+        is_named: false,
+        argument: None,
+    }))
 }
 
 /// `value`, read through an import of `module`, which is the owner of its
@@ -919,6 +927,15 @@ impl CrossFileAnalyzer {
         from_file: &Path,
     ) -> Option<String> {
         self.inner.resolve_import_source_path(import_source, import_name, from_file)
+    }
+
+    /// Whether two specifiers in `from_file` lead to the same module.
+    pub(crate) fn is_same_module(&self, one: &str, other: &str, from_file: &Path) -> bool {
+        one == other
+            || from_file.parent().is_some_and(|dir| {
+                let path = |specifier| self.inner.resolve_module_spec(dir, specifier);
+                path(one).is_some_and(|one| path(other) == Some(one))
+            })
     }
 
     /// The static value `import_name` is exported with from `import_source`,
@@ -1884,7 +1901,7 @@ impl Inner {
         let file = self.value_module(&path_text(from_file), module)?;
         self.value_facts(&file)?;
         let owner = (!ng_module_scope::is_relative(module)).then(|| module.to_string());
-        Some(ForeignRef { file, path: Vec::new(), owner })
+        Some(ForeignRef { file, path: Vec::new(), owner, is_named: false, argument: None })
     }
 
     /// [`Self::eval_export`] without the memo: evaluate the named binding in

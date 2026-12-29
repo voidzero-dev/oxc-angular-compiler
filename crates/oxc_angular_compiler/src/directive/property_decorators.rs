@@ -2508,7 +2508,10 @@ fn decorator_query<'a>(
         // evaluated is wrapped in a `WrappedNodeExpr` and emitted as written,
         // so the source text is the fallback for nodes the output AST can't
         // represent (`class Foo {}`, an import, ...).
-        Value::Reference { .. } | Value::Dynamic | Value::Function(_) => {
+        Value::Reference { .. }
+        | Value::Dynamic
+        | Value::Function(_)
+        | Value::ForeignFunction(_) => {
             let expr = convert_oxc_expression(allocator, node, source_text)
                 .or_else(|| make_raw_source(allocator, source_text, node.span()))
                 .ok_or_else(|| {
@@ -2547,7 +2550,7 @@ fn decorator_query<'a>(
             let subject = format!("@{name} predicate");
             let message = || format!("{subject} cannot be interpreted");
             if let Some(error) = binding_error(&subject, message, &other, node.span(), consts) {
-                return Err(error);
+                return Err(error.traced(&other, node, evaluator));
             }
             is_left_out = true;
             QueryPredicate::Selectors(Vec::new_in(&allocator))
@@ -2565,7 +2568,12 @@ fn decorator_query<'a>(
                 span,
             ));
         };
-        for (key, value) in reflect_object_literal(options) {
+        let options = reflect_object_literal(options);
+        // The order in which ngtsc reads them, and stops at an error.
+        for key in ["read", "descendants", "emitDistinctChangesOnly", "static"] {
+            let Some((_, value)) = options.iter().find(|(known, _)| known == key) else {
+                continue;
+            };
             // ngtsc reports a bad `static` on the predicate, the others on their value.
             let read_flag =
                 |flag: &mut bool, option: &str, span: Span| match evaluator.evaluate(value) {
@@ -2582,7 +2590,7 @@ fn decorator_query<'a>(
                     )
                     .map_or(Ok(()), |error| Err(error.traced(&other, value, evaluator))),
                 };
-            match key.as_str() {
+            match key {
                 "read" => config.read = convert_oxc_expression(allocator, value, source_text),
                 "descendants" => {
                     read_flag(&mut config.descendants, "descendants", value.span())?;

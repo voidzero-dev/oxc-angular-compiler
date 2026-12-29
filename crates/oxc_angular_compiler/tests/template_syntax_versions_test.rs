@@ -205,6 +205,30 @@ fn an_error_before_a_template_literal() {
     }
 }
 
+/// A template literal with an error before or in it still has its other parts. Expected values from
+/// `parseTemplate` of the versions named here.
+#[test]
+fn a_template_literal_with_an_error() {
+    let key = "{{ {`a${b}c`} }}";
+    const COLON: &str = "Missing expected : at column 5";
+    for version in ["19.2.17", "20.3.0"] {
+        assert_errors(key, version, &[COLON, "Unexpected token } at column 11"]);
+    }
+    for version in ["21.0.0", "21.2.0", "22.0.0", "22.2.0", "22.3.4"] {
+        let rest = ["Unexpected token } at column 8", "Unexpected token '}' at column 11"];
+        assert_errors(key, version, &[COLON, rest[0], rest[1]]);
+    }
+    // Before v20 a template literal had no tag: what comes after the inner one is skipped. A `${`
+    // without its `}` is an error since v22.2.4.
+    let nested = "{{ `a${`b${c}``d${`e${c}}f` }}";
+    assert_code(nested, "19.2.17", "ɵɵtextInterpolate(`a${`b${ctx.c}`}d`)");
+    for version in ["20.3.0", "21.2.0", "22.2.0"] {
+        assert_code(nested, version, "ɵɵtextInterpolate(`a`)");
+    }
+    const BRACE: &str = "Missing expected } at the end of the expression";
+    assert_errors(nested, "22.3.4", &[BRACE, BRACE]);
+}
+
 /// Before 20.0.0-next.2 `()` is an empty expression after its error too. Expected values from
 /// ngtsc of the versions named here.
 #[test]
@@ -452,6 +476,19 @@ fn alias_of_else_if_since_20_2() {
     }
 }
 
+#[test]
+fn names_of_aliases_are_checked_since_19_2_5() {
+    let template = "@if (a; as b.c) { x }";
+    assert_code(template, "19.2.4", "ɵɵconditional(");
+    for version in ["19.2.5", "20.0.0", "22.0.0"] {
+        assert_errors(
+            template,
+            version,
+            &[r#""as" expression must be a valid JavaScript identifier"#],
+        );
+    }
+}
+
 /// Before 21.0.0-next.8 the parameter of a trigger was the name of an element, which is not
 /// found here.
 #[test]
@@ -543,5 +580,44 @@ export class C {}";
             ],
             "{version}"
         );
+    }
+}
+
+#[test]
+fn entities_with_digits_in_their_names_since_21_2_5() {
+    for version in ["19.0.0", "21.2.4", "22.0.0-next.3"] {
+        assert_code("&sup2; &x1;", version, r#"ɵɵtext(0,"&sup2;&x1;")"#);
+    }
+    for version in ["21.2.5", "22.0.0-next.4", "22.3.4"] {
+        assert_code("&sup2;", version, r#"ɵɵtext(0,"\u00B2")"#);
+        assert_errors("&x1;", version, &["Unknown entity \"x1\""]);
+    }
+}
+
+#[test]
+fn numbers_of_entities_are_checked_since_20_3_7() {
+    for version in ["19.0.0", "20.3.6", "21.0.0-next.8"] {
+        assert_code("&#x110041;", version, r#"ɵɵtext(0,"A")"#);
+    }
+    for version in ["20.3.7", "21.0.0-next.9", "22.3.4"] {
+        assert_errors("&#x110041;", version, &["Unknown entity \"&#x110041;\""]);
+        assert_errors("&#;", version, &["Unknown entity \"&#;\""]);
+    }
+}
+
+#[test]
+fn names_of_loop_variables_are_checked_since_22_2() {
+    let name = "@for (a of b; track a; let c-d = $index) {x}";
+    let twice = "@for (a of b; track a; let i = $foo, i = $index) {x}";
+    let unknown = "Unknown \"let\" parameter variable \"$foo\"";
+    for version in ["19.0.0", "22.2.0-next.5"] {
+        assert_code(name, version, "ɵɵrepeaterCreate(");
+        assert_errors(twice, version, &[unknown]);
+    }
+    for version in ["22.2.0-next.6", "22.3.4"] {
+        assert_errors(name, version, &["\"let\" parameter must be a valid JavaScript identifier"]);
+        // A variable with an error is there too.
+        let errors = [unknown, "Duplicate \"let\" parameter variable \"$index\""];
+        assert_errors(twice, version, &errors);
     }
 }

@@ -2320,6 +2320,28 @@ mod escaped_line_continuations {
     }
 
     #[test]
+    fn should_preserve_the_line_endings_of_an_escaped_string() {
+        // ngtsc reads the template of a diagnostic with `escapedString` and `preserveLineEndings`. An ICU's switch
+        // value keeps them even with `i18nNormalizeLineEndingsInICUs`. Expected values are from Angular 22.3.0.
+        let input = "a\\r\\nb\r\nc {{ d\\r\\n+ e\r\n }}<i t=\"f\\r\\ng\"></i><textarea>h\\r\\ni\r\n</textarea>\
+                     {j\\r\\nk, plural, =1 {l}}";
+        let lines = |preserve: bool, normalize_icus: bool| {
+            let lexer = HtmlLexer::new(input)
+                .with_escaped_string(true)
+                .with_expansion_forms(true)
+                .with_preserved_line_endings(preserve)
+                .with_normalized_icu_line_endings(normalize_icus);
+            let parts = lexer.tokenize().tokens.into_iter().flat_map(|token| token.parts);
+            parts.filter(|part| part.contains(['\r', '\n'])).collect::<Vec<_>>()
+        };
+        let preserved = ["a\r\nb\r\nc ", " d\r\n+ e\r\n ", "f\r\ng", "h\r\ni\r\n", "j\r\nk"];
+        assert_eq!(lines(true, false), preserved);
+        assert_eq!(lines(true, true), preserved);
+        assert_eq!(lines(false, false), ["a\nb\nc ", " d\n+ e\n ", "f\ng", "h\ni\n", "j\r\nk"]);
+        assert_eq!(lines(false, true), ["a\nb\nc ", " d\n+ e\n ", "f\ng", "h\ni\n", "j\nk"]);
+    }
+
+    #[test]
     fn should_report_nothing_after_an_escaped_nul_in_text() {
         // Angular's text ends at the NUL, which ends the input: the open tag after it is not read.
         assert_eq!(lex_escaped("a\\0<a b=\""), (vec![text("a", 0, 1), eof(1)], vec![]));

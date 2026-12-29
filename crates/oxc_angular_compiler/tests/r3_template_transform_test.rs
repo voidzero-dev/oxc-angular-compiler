@@ -80,7 +80,7 @@ enum R3NodeRef {
     },
     ForLoopBlock {
         expression: String,
-        track_by: String,
+        track_by: Option<String>,
         item: (String, String),
         context_variables: Vec<(String, String)>,
         children: Vec<R3NodeRef>,
@@ -285,7 +285,7 @@ fn convert_node(node: &R3Node<'_>) -> R3NodeRef {
         },
         R3Node::ForLoopBlock(b) => R3NodeRef::ForLoopBlock {
             expression: unparse(&b.expression.ast),
-            track_by: unparse(&b.track_by.ast),
+            track_by: b.track_by.as_ref().map(|track_by| unparse(&track_by.ast)),
             item: (b.item.name.to_string(), b.item.value.to_string()),
             context_variables: b
                 .context_variables
@@ -628,7 +628,9 @@ impl R3AstHumanizer {
                 children,
                 empty,
             } => {
-                self.result.push(h!["ForLoopBlock", expression.as_str(), track_by.as_str()]);
+                let mut row = h!["ForLoopBlock", expression.as_str()];
+                row.extend(track_by.as_deref().map(HumanValue::from));
+                self.result.push(row);
                 self.result.push(h!["Variable", item.0.as_str(), item.1.as_str()]);
                 for (n, v) in context_variables {
                     self.result.push(h!["Variable", n.as_str(), v.as_str()]);
@@ -1219,6 +1221,26 @@ mod events {
         let next = |major, minor, n| {
             AngularVersion::new(major, minor, 0).with_prerelease(Prerelease::Next(n))
         };
+        // No target is checked once an expression has an error: before 20.1.0-next.0.
+        for (version, count) in
+            [(AngularVersion::new(20, 0, 7), 1), (next(20, 1, 0), 2), (next(22, 3, 0), 2)]
+        {
+            for html in [
+                r#"<div [(prop)]="a; b"></div>"#,
+                r#"<div [id]="a; b"></div><div [(prop)]="a + b"></div>"#,
+                r#"<div *id="a +"></div><div [(prop)]="a + b"></div>"#,
+                r#"@if (a b) { <div [(prop)]="a + b"></div> }"#,
+                r#"@if (a) {} @else if (a b) {} <div [(prop)]="a + b"></div>"#,
+                r#"@for (x of a b; track x) {} <div [(prop)]="a + b"></div>"#,
+                r#"@for (x of a; track a b) {} <div [(prop)]="a + b"></div>"#,
+                r#"@switch (a b) { @case (1) {} } <div [(prop)]="a + b"></div>"#,
+                r#"@switch (a) { @case (a b) {} } <div [(prop)]="a + b"></div>"#,
+                r#"@defer (when a b) {} <div [(prop)]="a + b"></div>"#,
+            ] {
+                let errors = get_transform_errors_with_version(html, version);
+                assert_eq!(errors.len(), count, "{html} in {version:?}: {errors:?}");
+            }
+        }
         // `?.` anywhere on the target: from 20.1.4 and 20.2.0-next.3 (angular/angular#62852).
         for version in
             [AngularVersion::new(20, 0, 7), AngularVersion::new(20, 1, 3), next(20, 2, 2)]
@@ -3478,6 +3500,23 @@ mod nodes_with_errors {
     }
 
     #[test]
+    fn keeps_a_loop_without_a_tracking_expression() {
+        let template = "@for (v of a) {<b></b>}";
+        with_nodes(template, None, |nodes, errors| {
+            assert_eq!(errors, ["@for loop must have a \"track\" expression"]);
+            let [R3Node::ForLoopBlock(node)] = nodes else { panic!("{nodes:?}") };
+            assert!(node.track_by.is_none() && node.track_keyword_span.is_none());
+            assert_eq!(node.item.name, "v");
+            assert_eq!(node.children.len(), 1);
+        });
+        // Before v22 its `visitForLoopBlock` returned no block.
+        with_nodes(template, Some(AngularVersion::new(21, 2, 0)), |nodes, errors| {
+            assert_eq!(errors, ["@for loop must have a \"track\" expression"]);
+            assert!(nodes.is_empty(), "{nodes:?}");
+        });
+    }
+
+    #[test]
     fn reads_every_structural_directive() {
         let template = r#"<p *a="x" *b *c="let d = e"></p>"#;
         with_nodes(template, None, |nodes, errors| {
@@ -3512,6 +3551,77 @@ mod nodes_with_errors {
     }
 
     #[test]
+    fn has_the_spans_of_blocks() {
+        with_nodes("@if (a) {b} @else {c}", None, |nodes, _| {
+            let [R3Node::IfBlock(node)] = nodes else { panic!("{nodes:?}") };
+            assert_eq!(node.source_span, Span::new(0, 21));
+        });
+        with_nodes("@for (v of a; track v) {b} @empty {c}", None, |nodes, _| {
+            let [R3Node::ForLoopBlock(node)] = nodes else { panic!("{nodes:?}") };
+            assert_eq!(node.source_span, Span::new(0, 37));
+        });
+    }
+
+    /// Where the names of variables start, also if they are in the words before them.
+    #[test]
+    fn has_the_spans_of_names() {
+        let keys = |template: &str, version: Option<AngularVersion>| {
+            let mut keys = Vec::new();
+            with_nodes(template, version, |nodes, errors| {
+                assert!(errors.is_empty(), "{template}: {errors:?}");
+                let names = nodes.iter().flat_map(|node| match node {
+                    R3Node::IfBlock(node) => {
+                        let aliases =
+                            node.branches.iter().filter_map(|it| it.expression_alias.as_ref());
+                        aliases.map(|it| (it.name, it.key_span)).collect::<Vec<_>>()
+                    }
+                    R3Node::ForLoopBlock(node) => {
+                        let own = node.context_variables.iter().filter(|it| it.name != it.value);
+                        let all = std::iter::once(&node.item).chain(own);
+                        all.map(|it| (it.name, it.key_span)).collect()
+                    }
+                    R3Node::Template(node) => {
+                        node.variables.iter().map(|it| (it.name, it.key_span)).collect()
+                    }
+                    R3Node::LetDeclaration(node) => vec![(node.name, node.name_span)],
+                    node => panic!("{node:?}"),
+                });
+                keys = names.map(|(name, key)| (name.to_string(), key.start)).collect();
+            });
+            keys
+        };
+        for (template, expected) in [
+            ("@if ([]; as a) {}", &[("a", 12)][..]),
+            ("@if (b; as   s ) {}", &[("s", 13)]),
+            ("@if (b; as as) {}", &[("as", 11)]),
+            ("@if (b) {} @else if (b; as a) {}", &[("a", 27)]),
+            (
+                "@for (o of o; track o; let l = $index, e=$odd, t = $even) {}",
+                &[("o", 6), ("l", 27), ("e", 39), ("t", 47)],
+            ),
+            ("@for ( f  of of; track  t; let   let = $index) {}", &[("f", 7), ("let", 33)]),
+            ("@let l = l;@let   let = 2;", &[("l", 5), ("let", 18)]),
+            ("<b *ngIf=\"a as a\"></b>", &[("a", 15)]),
+            (
+                "<b *ngFor=\"let l of l as f; let e = index; index as i\"></b>",
+                &[("l", 15), ("f", 25), ("e", 32), ("i", 52)],
+            ),
+        ] {
+            let expected = expected.iter().map(|&(name, start)| (name.to_string(), start));
+            assert_eq!(keys(template, None), expected.collect::<Vec<_>>(), "{template}");
+        }
+        // Before 19.2.5 only one space was counted, but any number of `as`.
+        let version = Some(AngularVersion::new(19, 2, 4));
+        for (template, name, start) in [
+            ("@if ([]; as a) {}", "a", 12),
+            ("@if (b; as   s ) {}", "s", 11),
+            ("@if (b; as as a) {}", "a", 11),
+        ] {
+            assert_eq!(keys(template, version), [(name.to_string(), start)], "{template}");
+        }
+    }
+
+    #[test]
     fn has_a_text_for_an_ampersand_in_raw_text() {
         with_nodes("<textarea>a & b &amp; c</textarea>", None, |nodes, _| {
             let [R3Node::Element(node)] = nodes else { panic!("{nodes:?}") };
@@ -3530,6 +3640,17 @@ mod nodes_with_errors {
         with_nodes("@let = 1;", None, |nodes, _| {
             let [R3Node::LetDeclaration(node)] = nodes else { panic!("{nodes:?}") };
             assert_eq!((node.name.as_str(), node.source_span), ("", Span::new(0, 9)));
+        });
+    }
+
+    #[test]
+    fn has_no_nodes_when_an_attribute_cannot_be_translated() {
+        with_nodes(r#"<p i18n-innerHTML="m" innerHTML="b">{{ d }}</p>"#, None, |nodes, errors| {
+            assert_eq!(
+                errors,
+                ["Translating attribute 'innerHTML' is disallowed for security reasons."]
+            );
+            assert!(nodes.is_empty(), "{nodes:?}");
         });
     }
 

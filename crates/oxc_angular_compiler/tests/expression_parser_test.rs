@@ -2889,10 +2889,9 @@ mod interpolation_comment_and_no_tokens {
     }
 
     /// Angular: `Interpolation expression cannot only contain a comment`, then the
-    /// next expression's error. The comment-only expression stays (empty) in the AST so
-    /// that later expressions keep their `{{ }}` spans.
+    /// next expression's error. There is no comment-only expression in the AST.
     #[test]
-    fn a_comment_only_expression_is_reported_and_kept() {
+    fn a_comment_only_expression_is_reported_and_skipped() {
         let (errors, count) = errors_and_count("{{ // c }}{{a +}}");
         assert_eq!(
             errors,
@@ -2901,7 +2900,7 @@ mod interpolation_comment_and_no_tokens {
                 "Unexpected end of expression: a + at the end of the expression [a +]",
             ]
         );
-        assert_eq!(count, 2);
+        assert_eq!(count, 1);
     }
 
     /// Columns count UTF-16 units, as in JavaScript.

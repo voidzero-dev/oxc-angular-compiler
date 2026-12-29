@@ -1,0 +1,5 @@
+{
+  "name": "@angular/core",
+  "version": "22.3.0",
+  "types": "./types/core.d.ts"
+}

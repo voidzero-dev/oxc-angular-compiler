@@ -695,12 +695,12 @@ impl<'a> R3Visitor<'a> for R3Humanizer<'_> {
                 block.end_source_span.map_or_else(|| "}".to_string(), |s| self.span_text(&s));
             vec!["ForLoopBlock".to_string(), source_span, start_span, end_span]
         } else {
-            // [ForLoopBlock, expression, trackBy]
-            vec![
-                "ForLoopBlock".to_string(),
-                unparse_expression_r3(&block.expression.ast),
-                unparse_expression_r3(&block.track_by.ast),
-            ]
+            // [ForLoopBlock, expression, trackBy?]
+            let track_by = block.track_by.as_ref();
+            ["ForLoopBlock".to_string(), unparse_expression_r3(&block.expression.ast)]
+                .into_iter()
+                .chain(track_by.map(|track_by| unparse_expression_r3(&track_by.ast)))
+                .collect()
         };
         self.result.push(row);
         // Visit item variable, context variables, then children
