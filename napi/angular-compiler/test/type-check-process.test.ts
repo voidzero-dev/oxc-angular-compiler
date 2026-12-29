@@ -222,6 +222,7 @@ describe('TypeCheckProcess', () => {
         ['', () => checker.update({ changed: [''] })],
         ['a.html', () => checker.update({ files: { [html]: '', 'a.html': wrong } })],
         ['app.ts', () => new TypeCheckProcess({ ...options, files: { 'app.ts': '' } })],
+        ['a.ts', () => new TypeCheckProcess({ ...options, fileReplacements: { [html]: 'a.ts' } })],
       ] as const) {
         expect(run).toThrow(`The path ${JSON.stringify(name)} is not absolute.`)
       }

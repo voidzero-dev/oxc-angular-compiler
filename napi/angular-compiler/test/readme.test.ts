@@ -2,7 +2,7 @@
  * The code examples of the READMEs against the package: its entry points, what
  * they export, the options and the parameters of the functions.
  */
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
@@ -136,4 +136,20 @@ describe('the option lists of README.md', () => {
       members(find(statementsOf([source], ts.isInterfaceDeclaration))),
     )
   })
+})
+
+it('README.md lists the plugins that `angular()` returns', () => {
+  const sources = readdirSync(join(packageDir, 'vite-plugin')).filter((file) =>
+    file.endsWith('.ts'),
+  )
+  const names = sources.flatMap((file) =>
+    [...read(`vite-plugin/${file}`).matchAll(/name: '@oxc-angular\/(vite[\w-]*)'/g)].map(
+      (m) => m[1],
+    ),
+  )
+  const [list] = read('README.md')
+    .split('The Vite plugin consists of these sub-plugins')[1]
+    .split('\n### ')
+  const listed = [...list.matchAll(/^- \*\*`(.+)`\*\*/gm)].map((m) => m[1])
+  expect(listed.sort()).toEqual(names.sort())
 })

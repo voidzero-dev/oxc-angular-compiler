@@ -1,6 +1,7 @@
 //! Compares this crate with Angular's own compiler, on golden files that `tools/oracle/main.cjs`
 //! wrote.
 
+mod angular_cli;
 mod cases;
 mod compilations;
 mod configs;
@@ -15,4 +16,5 @@ mod spellings;
 mod support;
 mod template_diagnostics;
 mod updates;
+mod used_files;
 mod versions;

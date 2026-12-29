@@ -23,7 +23,11 @@ use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::cases;
 
-/// All that a program reports, and the type-check files, which show more than the errors in them.
+/// What [`describe`] has before the files that a program depends on.
+const FILES: &str = "## Files\n";
+
+/// All that a program reports, the type-check files, which show more than the errors in them, and the
+/// files that it depends on.
 pub fn describe(program: &NgProgram) -> String {
     let mut out = String::new();
     if !program.config_errors().is_empty() {
@@ -52,7 +56,15 @@ pub fn describe(program: &NgProgram) -> String {
     for file in &program.compilation().check_files {
         write!(out, "## {}\n{}", file.path, file.text).unwrap();
     }
+    out.push_str(FILES);
+    out.extend(program.used_files().into_iter().map(|name| name + "\n"));
     out
+}
+
+/// What [`describe`] says without the files that the program depends on.
+pub fn without_files(mut description: String) -> String {
+    description.truncate(description.find(FILES).unwrap_or(description.len()));
+    description
 }
 
 fn open(overlay: &Arc<Overlay>, project: &str, options: &DriverOptions) -> NgProgram {
@@ -826,39 +838,50 @@ fn project() {
 }
 
 /// A project on the disk, whose program is compared with a new one after each change.
-struct Watched {
+pub struct Watched {
     directory: String,
     overlay: Arc<Overlay>,
+    options: DriverOptions,
     program: Option<NgProgram>,
 }
 
 impl Watched {
-    fn new(name: &str, files: &[(&str, &str)]) -> Self {
+    pub fn new(name: &str, files: &[(&str, &str)]) -> Self {
+        Self::with(name, files, |_| cases::one_checker())
+    }
+
+    /// The options can need the directory of the project.
+    pub fn with(
+        name: &str,
+        files: &[(&str, &str)],
+        options: impl FnOnce(&str) -> DriverOptions,
+    ) -> Self {
         let directory = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
         let _ = std::fs::remove_dir_all(&directory);
         std::fs::create_dir_all(&directory).unwrap();
         let directory = cases::real_path(&directory);
-        let mut watched = Self { directory, overlay: Overlay::on_disk(), program: None };
+        let options = options(&directory);
+        let mut watched = Self { directory, overlay: Overlay::on_disk(), options, program: None };
         for (path, text) in files {
             watched.write(path, text);
         }
-        let program = open(&watched.overlay, &watched.directory, &cases::one_checker());
+        let program = open(&watched.overlay, &watched.directory, &watched.options);
         watched.program = Some(program);
         watched.compare("the first program", &Changes::default());
         watched
     }
 
-    fn path(&self, name: &str) -> String {
+    pub fn path(&self, name: &str) -> String {
         format!("{}/{name}", self.directory)
     }
 
-    fn write(&self, name: &str, text: impl AsRef<[u8]>) {
+    pub fn write(&self, name: &str, text: impl AsRef<[u8]>) {
         let path = self.path(name);
         std::fs::create_dir_all(Path::new(&path).parent().unwrap()).unwrap();
         std::fs::write(path, text).unwrap();
     }
 
-    fn remove(&self, name: &str) {
+    pub fn remove(&self, name: &str) {
         std::fs::remove_file(self.path(name)).unwrap();
     }
 
@@ -867,21 +890,30 @@ impl Watched {
         let program = self.program.take().unwrap().update(changes);
         let actual = describe(&program);
         self.program = Some(program);
-        let (tsconfig, options) = (self.directory.as_str(), cases::one_checker());
-        let config = read_configuration(tsconfig, "/", &self.overlay);
+        let config = read_configuration(&self.directory, "/", &self.overlay);
         let expected = if config.errors.is_empty() {
-            describe(&NgProgram::open(config, &self.overlay, options))
+            describe(&NgProgram::open(config, &self.overlay, self.options.clone()))
         } else {
             config.errors.iter().map(cases::lines).collect()
         };
         assert!(actual == expected, "{step} (- new, + updated)\n{}", diff(&expected, &actual));
-        actual
+        without_files(actual)
     }
 
     /// Tells the program of files that have changed.
-    fn follow(&mut self, step: &str, files: &[&str]) -> String {
+    pub fn follow(&mut self, step: &str, files: &[&str]) -> String {
         let files = files.iter().map(|name| self.path(name)).collect();
         self.compare(step, &Changes { files, ..Changes::default() })
+    }
+
+    /// The files of the project that the reports depend on.
+    pub fn used_files(&self) -> Vec<String> {
+        let files = self.program.as_ref().unwrap().used_files();
+        let start = self.path("");
+        let mut files: Vec<_> =
+            files.iter().filter_map(|name| name.strip_prefix(&start)).map(str::to_string).collect();
+        files.sort_unstable();
+        files
     }
 }
 
@@ -1019,7 +1051,7 @@ export class Main { name: string = some; count: number = later; }
 }
 
 /// The packages of these tests, and a tsconfig that uses them for all files in `src`.
-fn tsconfig_with_packages() -> String {
+pub fn tsconfig_with_packages() -> String {
     let packages = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../oxc_angular_project/tests/fixtures/packages");
     format!(

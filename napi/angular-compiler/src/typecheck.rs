@@ -42,6 +42,13 @@ pub struct TypeCheckOptions {
     pub checkers: Option<u32>,
     /// Texts to use instead of those on the disk, by the absolute path of the file.
     pub files: Option<IndexMap<String, String>>,
+    /// The `fileReplacements` of the Angular CLI: absolute paths of files by those of the ones that
+    /// they replace. An import that leads to the one leads to the other. A file that is replaced is
+    /// still checked if the tsconfig has it.
+    pub file_replacements: Option<IndexMap<String, String>>,
+    /// Whether templates are compiled in the browser. Then there are only the errors of TypeScript, as
+    /// in the Angular CLI with `aot: false`. Default: `false`.
+    pub jit: Option<bool>,
 }
 
 /// What changed since the last check. All paths are absolute.
@@ -68,6 +75,8 @@ pub struct TypeCheckOutput {
     /// the colors. Default: no text.
     #[napi(ts_type = "'color' | 'plain'")]
     pub text: Option<String>,
+    /// Whether to return the files that the result depends on. Default: `true`.
+    pub files: Option<bool>,
 }
 
 /// What is wrong with a project.
@@ -85,6 +94,16 @@ pub struct TypeCheckResult {
     pub warning_count: u32,
     /// The exit code of `ngc`: 0 without errors, 1 with errors, 2 if the compiler itself failed.
     pub exit_code: i32,
+    /// The files that the result depends on: tsconfigs, sources, templates, styles, and each
+    /// `package.json` that says what kind of module a source is. Empty if they were not asked for.
+    ///
+    /// All of them are there, and their absolute paths are those that diagnostics have. The libraries
+    /// of TypeScript are left out, and so is `node_modules`, but for packages of the workspace, which
+    /// have their real paths.
+    ///
+    /// If the tsconfig could not be read, these are the tsconfigs, and the files of the last check that
+    /// could read it.
+    pub files: Vec<String>,
 }
 
 /// An error or a warning.
@@ -174,7 +193,12 @@ impl From<&Diagnostic> for TypeCheckDiagnostic {
 }
 
 impl TypeCheckResult {
-    fn new(diagnostics: &[Diagnostic], host: &FormatHost, output: &TypeCheckOutput) -> Self {
+    fn new(
+        diagnostics: &[Diagnostic],
+        host: &FormatHost,
+        files: impl FnOnce() -> Vec<String>,
+        output: &TypeCheckOutput,
+    ) -> Self {
         let count = |category| {
             let diagnostics = diagnostics.iter().filter(|it| it.category == category);
             u32::try_from(diagnostics.count()).unwrap_or(u32::MAX)
@@ -195,6 +219,7 @@ impl TypeCheckResult {
             } else {
                 diagnostics.iter().map(TypeCheckDiagnostic::from).collect()
             },
+            files: if output.files == Some(false) { Vec::new() } else { files() },
         }
     }
 }
@@ -222,6 +247,8 @@ struct Settings {
     current_directory: String,
     checkers: Option<usize>,
     angular_version: Option<oxc_angular_compiler::AngularVersion>,
+    file_replacements: Vec<(String, String)>,
+    is_jit: bool,
 }
 
 /// The project as it was at the last check.
@@ -259,9 +286,9 @@ impl Project {
                 }
                 match settings.open(files) {
                     Ok(program) => program,
-                    Err(errors) => {
+                    Err(Unreadable { errors, files }) => {
                         let host = FormatHost::without_options(settings.current_directory.as_str());
-                        let result = TypeCheckResult::new(&errors, &host, output);
+                        let result = TypeCheckResult::new(&errors, &host, || files, output);
                         return TypeCheckResult { is_configured: false, ..result };
                     }
                 }
@@ -271,31 +298,45 @@ impl Project {
         let Compiled { diagnostics, format_host } = program.compile();
         TypeCheckResult {
             is_configured: program.config_errors().is_empty(),
-            ..TypeCheckResult::new(&diagnostics, &format_host, output)
+            ..TypeCheckResult::new(&diagnostics, &format_host, || program.used_files(), output)
         }
     }
 }
 
+/// What is wrong with the arguments or the tsconfig.
+struct Unreadable {
+    errors: Vec<Diagnostic>,
+    /// The files that this was read from.
+    files: Vec<String>,
+}
+
+impl From<Vec<Diagnostic>> for Unreadable {
+    fn from(errors: Vec<Diagnostic>) -> Self {
+        Self { errors, files: Vec::new() }
+    }
+}
+
 impl Settings {
-    /// `readCommandLineAndConfiguration` and the first program, or what is wrong with the
-    /// arguments or the tsconfig.
-    fn open(&self, files: &Arc<Overlay>) -> Result<NgProgram, Vec<Diagnostic>> {
+    /// `readCommandLineAndConfiguration` and the first program.
+    fn open(&self, files: &Arc<Overlay>) -> Result<NgProgram, Unreadable> {
         check_limits(self.checkers, &self.arguments).map_err(|error| vec![error])?;
         let current_directory = self.current_directory.as_str();
         let CommandLine { project, options: command_line, errors } =
             CommandLine::parse(&self.arguments, current_directory, files);
         if !errors.is_empty() {
-            return Err(errors);
+            return Err(errors.into());
         }
         let project = self.tsconfig.as_ref().unwrap_or(&project);
         let config = Config::read(project, current_directory, Some(&command_line), files);
         if !config.errors.is_empty() {
-            return Err(config.errors);
+            return Err(Unreadable { files: config.used_files(), errors: config.errors });
         }
         let checkers = command_line.checkers.and_then(|count| usize::try_from(count).ok());
         let options = DriverOptions {
             checkers: self.checkers.or(checkers),
             angular_version: self.angular_version,
+            file_replacements: self.file_replacements.clone(),
+            is_jit: self.is_jit,
             command_line,
             ..DriverOptions::default()
         };
@@ -351,10 +392,12 @@ impl Task for CheckTask {
 #[napi]
 impl TypeChecker {
     /// Remembers what to check. Nothing is read before the first check. Throws if a path of `files`
-    /// is not absolute.
+    /// or `fileReplacements` is not absolute.
     #[napi(constructor)]
     pub fn new(options: Option<TypeCheckOptions>) -> napi::Result<Self> {
         let options = options.unwrap_or_default();
+        let replacements = options.file_replacements.into_iter().flatten();
+        let replacements = replacements.map(|(from, to)| Ok((absolute(from)?, absolute(to)?)));
         let settings = Settings {
             tsconfig: options.tsconfig,
             arguments: options.args.unwrap_or_default(),
@@ -363,6 +406,8 @@ impl TypeChecker {
                 .map_or_else(current_directory, with_slashes),
             checkers: options.checkers.map(|count| count as usize),
             angular_version: options.angular_version.map(Into::into),
+            file_replacements: replacements.collect::<napi::Result<_>>()?,
+            is_jit: options.jit == Some(true),
         };
         let changes = Changes { texts: texts(options.files)?, ..Changes::default() };
         let changes = Mutex::new(changes);

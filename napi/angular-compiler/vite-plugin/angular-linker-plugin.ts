@@ -21,6 +21,10 @@ import { readsSourcemap } from './utils/sourcemap.js'
  * Without this plugin, Angular falls back to JIT compilation which requires
  * @angular/compiler at runtime.
  *
+ * In a library that is compiled in full mode, it keeps what each NgModule exports.
+ * ngtsc sets that only if `ngJitMode` isn't `false`, as the plugin defines it, and
+ * the components of the app read it at runtime.
+ *
  * Uses OXC's native Rust-based linker for fast, zero-dependency linking of all
  * declaration types including ɵɵngDeclareComponent (with full template compilation).
  *
@@ -45,8 +49,9 @@ import { readsSourcemap } from './utils/sourcemap.js'
  * with `ssr.optimizeDeps.include`) are linked by phase 2, as other files.
  */
 
-// No `ɵɵ` prefix: minifiers may write it as `\u0275` escapes.
-const LINKER_DECLARATION_PREFIX = 'ngDeclare'
+// What a file for the linker has one of: a partial declaration, or the scope of an NgModule in
+// full mode. No `ɵɵ` prefix: minifiers may write it as `\u0275` escapes.
+const LINKER_TOKENS = ['ngDeclare', 'setNgModuleScope']
 
 // Skip these packages - they don't need linking
 const SKIP_REGEX = /[\\/]@angular[\\/](?:compiler|core)[\\/]/
@@ -501,7 +506,7 @@ export function angularLinkerPlugin({
                 transform: {
                   filter: {
                     id: /\.[cm]?js$/,
-                    code: LINKER_DECLARATION_PREFIX,
+                    code: LINKER_TOKENS,
                   },
                   async handler(code: string, id: string) {
                     // Skip @angular/compiler and @angular/core
@@ -509,8 +514,8 @@ export function angularLinkerPlugin({
                       return
                     }
 
-                    // Quick check: skip files without partial declarations
-                    if (!code.includes(LINKER_DECLARATION_PREFIX)) {
+                    // Quick check: skip files with nothing to link
+                    if (!LINKER_TOKENS.some((token) => code.includes(token))) {
                       return
                     }
 
@@ -571,11 +576,11 @@ export function angularLinkerPlugin({
     transform: {
       filter: {
         id: JS_EXT_REGEX,
-        code: LINKER_DECLARATION_PREFIX,
+        code: LINKER_TOKENS,
       },
       async handler(code, id) {
-        // Quick check: skip files without partial declarations
-        if (!code.includes(LINKER_DECLARATION_PREFIX)) {
+        // Quick check: skip files with nothing to link
+        if (!LINKER_TOKENS.some((token) => code.includes(token))) {
           return
         }
 

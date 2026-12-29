@@ -4,7 +4,7 @@
  * (@angular/build src/tools/vite/middlewares/ssr-middleware.ts).
  */
 import { readFileSync, writeFileSync } from 'node:fs'
-import { createServer as createHttpServer } from 'node:http'
+import { createServer as createHttpServer, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -16,6 +16,7 @@ import {
   type InlineConfig,
   normalizePath,
   type Plugin,
+  type RunnableDevEnvironment,
 } from 'vite'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
@@ -37,6 +38,12 @@ const SERVER = `
       .then((response) => (response ? writeResponseToNodeResponse(response, res) : next()))
       .catch(next)
   })
+`
+
+const WEB_SERVER = `
+  import { AngularAppEngine, createRequestHandler } from '@angular/ssr'
+  const engine = new AngularAppEngine()
+  export const reqHandler = createRequestHandler((request) => engine.handle(request))
 `
 
 /** main.server.ts whose pages are the page of the server with their path in the root. */
@@ -257,20 +264,80 @@ describe('src/server.ts in the dev server', () => {
   })
 
   it('renders with a web request handler', async () => {
-    const root = project({
-      'src/main.server.ts': MAIN,
-      'src/server.ts': `
-        import { AngularAppEngine, createRequestHandler } from '@angular/ssr'
-        const engine = new AngularAppEngine()
-        export const reqHandler = createRequestHandler((request) => engine.handle(request))
-      `,
-    })
-    const { url } = await start(root)
+    const { url, vite } = await start(project({ ...FILES, 'src/server.ts': WEB_SERVER }))
     const created = await get(`${url}/created`)
     expect(created.status).toBe(201)
     expect(created.text).toContain('<app-root>server /created</app-root>')
     expect(created.text).toContain('/@vite/client')
     expect((await get(`${url}/unknown`)).status).toBe(404)
+
+    // Vite loads the server anew, with all that was loaded for it.
+    const ssr = vite.environments.ssr as RunnableDevEnvironment
+    const loaded = vi.spyOn(ssr.runner, 'import')
+    const logged = vi.spyOn(vite.config.logger, 'error')
+    ssr.hot.send({ type: 'full-reload' })
+    await vi.waitFor(() => expect(loaded).toHaveBeenCalledTimes(2), 10_000)
+    await Promise.allSettled(loaded.mock.results.map(({ value }) => value))
+    expect((await get(`${url}/created`)).status).toBe(201)
+    expect(logged).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['node', SERVER],
+    ['web', WEB_SERVER],
+  ])('renders again what fails because files changed meanwhile: %s', async (_, server) => {
+    // What the old server loads after the change comes with a second copy of Angular.
+    let fail = (_error: Error) => {}
+    const failure = new Promise<never>((_resolve, reject) => (fail = reject))
+    const [render, load] = [vi.fn(() => failure), vi.fn()]
+    vi.stubGlobal('__test', { render, load })
+    onTestFinished(() => void vi.unstubAllGlobals())
+    const root = project({
+      'src/server.ts': `${server}\n__test.load()`,
+      'src/main.server.ts': app(
+        "{ route: '/', renderMode: RenderMode.Server }",
+        'render: () => __test.render()',
+      ),
+    })
+    const { url, vite } = await start(root)
+    const page = get(url)
+    const posted = get(url, { method: 'POST' })
+    await vi.waitFor(() => expect(render).toHaveBeenCalledTimes(2), 10_000)
+
+    const file = join(root, 'src/main.server.ts')
+    writeFileSync(file, MAIN)
+    vite.watcher.emit('change', normalizePath(file))
+    await vi.waitFor(() => expect(load).toHaveBeenCalledTimes(2), 10_000)
+    fail(new Error('No provider found'))
+    expect(await page).toMatchObject({
+      status: 200,
+      text: expect.stringContaining('<app-root>server /</app-root>'),
+    })
+    // Its body has been read.
+    expect((await posted).status).toBe(500)
+  })
+
+  it('shows no error of a request that the browser aborted', async () => {
+    const handle = vi.fn((res: ServerResponse, next: (error: Error) => void) => {
+      res.once('close', () => next(new Error('This operation was aborted')))
+    })
+    vi.stubGlobal('__handle', handle)
+    onTestFinished(() => void vi.unstubAllGlobals())
+    const server = SERVER.replace(
+      'engine.handle',
+      "if (req.url === '/slow') return __handle(res, next)\n    engine.handle",
+    )
+    const { url, vite } = await start(project({ ...FILES, 'src/server.ts': server }))
+    const shown = vi.spyOn(vite.environments.client.hot, 'send')
+    const abort = new AbortController()
+    const slow = get(`${url}/slow`, { signal: abort.signal })
+    await vi.waitFor(() => expect(handle).toHaveBeenCalled(), 10_000)
+    const closed = new Promise((resolve) => handle.mock.calls[0]![0].once('close', resolve))
+    abort.abort()
+    await expect(slow).rejects.toThrow()
+    await closed
+    expect((await get(url)).status).toBe(200)
+    expect(shown).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'error' }))
   })
 
   it('serves the app at the base', async () => {
@@ -281,6 +348,25 @@ describe('src/server.ts in the dev server', () => {
     expect(page.text).toContain('src="/app/@vite/client"')
     // As in `ng serve`: without the base, like the other middleware of Vite.
     expect((await get(`${url}/app/api/a`)).text).toBe('api /api/a')
+  })
+
+  it('fills in the variables of index.html', async () => {
+    const root = project({
+      ...FILES,
+      '.env': 'VITE_TITLE=a title',
+      'index.html': PAGE.replace(
+        '<base href="/">',
+        '<base href="%BASE_URL%"><meta content="%MODE%, %VITE_TITLE%, %DEFINED%, %OTHER%, 10%">',
+      ),
+    })
+    const { url } = await start(root, {
+      base: '/app/',
+      define: { 'import.meta.env.DEFINED': '"defined"' },
+    })
+    const page = await get(`${url}/app/sub`)
+    expect(page.status).toBe(200)
+    expect(page.text).toContain('<base href="/app/">')
+    expect(page.text).toContain('content="development, a title, defined, %OTHER%, 10%"')
   })
 
   it('answers requests outside the base with the server', async () => {

@@ -124,8 +124,10 @@ impl<'s> Stages<'s> {
     /// `getTsOptionDiagnostics` and `getNgOptionDiagnostics`.
     pub fn options(&self) -> Vec<Diagnostic> {
         let mut diagnostics = self.session.options_diagnostics();
-        let shims: Vec<_> = diagnostics.iter().filter_map(missing_shim).collect();
-        diagnostics.extend(shims);
+        if !self.session.is_jit() {
+            let shims: Vec<_> = diagnostics.iter().filter_map(missing_shim).collect();
+            diagnostics.extend(shims);
+        }
         diagnostics.extend_from_slice(self.removed_options);
         crate::diagnostic::sort_and_deduplicate(&mut diagnostics);
         diagnostics.extend_from_slice(&self.compilation.construction_diagnostics);

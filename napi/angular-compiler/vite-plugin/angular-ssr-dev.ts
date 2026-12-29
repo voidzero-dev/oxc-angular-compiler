@@ -50,6 +50,89 @@ __oxc_hooks.__oxc_transform = async ({ html, url }) =>
 }
 
 /**
+ * Runs in the dev server right after zone.js, whose `Promise` takes the place of the native one in
+ * the whole process. Rolldown 1.3 (Vite 8.4) and later hands what `then` of the global `Promise`
+ * returns to its native code, which takes no object there that the native `Promise` did not make:
+ * its builds, such as the one of a new dependency, would fail with "Missing field `id`".
+ *
+ * So outside of zones, where Rolldown calls the hooks of plugins, the promises that `then`, `catch`
+ * and `finally` of zone.js return are also native ones. It makes them with the `Symbol.species`,
+ * and settles them by two fields.
+ *
+ * And native promises, as those of `async` functions, are an `instanceof Promise` there: Sass asks
+ * that about what the importers of Vite return, and would take a promise for the URL.
+ */
+function makeZonePromisesNative(): void {
+  const { Promise: ZonePromise, Zone } = globalThis as unknown as {
+    Promise: PromiseConstructor
+    Zone: { current: { parent: unknown }; __symbol__: (name: string) => string }
+  }
+  if (Object.hasOwn(ZonePromise, Symbol.species)) return
+  const symbol = Zone.__symbol__
+  const NativePromise = (globalThis as any)[symbol('Promise')] as PromiseConstructor
+  const nativeThen = (NativePromise.prototype as any)[symbol('then')] as Promise<unknown>['then']
+  const settled = NativePromise.resolve()
+  const state = symbol('state')
+
+  function ChainedPromise(executor: (resolve: unknown, reject: unknown) => void) {
+    // The native `then` asks for it, too, and settles the promise with the executor.
+    if (executor.length) return new ZonePromise(executor)
+    let settle!: [resolve: (value: unknown) => void, reject: (reason: unknown) => void]
+    const promise = new NativePromise((...functions) => {
+      settle = functions
+    })
+    // zone.js itself reports a rejection that nothing handles.
+    void nativeThen.call(promise, undefined, () => {})
+    let value: unknown = []
+    return Object.defineProperties(Object.setPrototypeOf(promise, ZonePromise.prototype), {
+      [state]: { value: null, writable: true },
+      [symbol('value')]: {
+        get: () => value,
+        set(result) {
+          value = result
+          // `finally` sets both fields again.
+          void nativeThen.call(settled, () => settle[(promise as any)[state] ? 0 : 1](value))
+        },
+      },
+    })
+  }
+  Object.defineProperty(ZonePromise, Symbol.species, {
+    configurable: true,
+    get(this: unknown) {
+      return this === ZonePromise && !Zone.current.parent ? ChainedPromise : undefined
+    },
+  })
+  const isInstance = Function.prototype[Symbol.hasInstance]
+  Object.defineProperty(ZonePromise, Symbol.hasInstance, {
+    configurable: true,
+    value(this: unknown, value: unknown) {
+      return (
+        isInstance.call(this, value) ||
+        (this === ZonePromise && !Zone.current.parent && value instanceof NativePromise)
+      )
+    },
+  })
+  // `resolve` of zone.js asks for that alone, and would return them for a class that extends it.
+  const resolve = (ZonePromise as any).resolve as (this: unknown, value: unknown) => unknown
+  ZonePromise.resolve = function (this: PromiseConstructor, value: unknown) {
+    return this !== ZonePromise && value instanceof NativePromise && !(value instanceof this)
+      ? new this((settle) => settle(value))
+      : resolve.call(this, value)
+  } as PromiseConstructor['resolve']
+}
+
+/** The JavaScript that loads what the server needs before the app, in this order, in the dev server. */
+export function devPolyfillsCode(files: string[]): string {
+  // Nothing else may run between zone.js and the function, so it is no module of its own.
+  return files
+    .map((file) => {
+      const load = `await import(${JSON.stringify(file)});\n`
+      return /^zone\.js\b/.test(file) ? `${load}(${makeZonePromisesNative.toString()})();\n` : load
+    })
+    .join('')
+}
+
+/**
  * The hosts that the engine answers: those of Vite's `server.allowedHosts`, and
  * the ones of the dev server, as in `ng serve`. Vite checks the host before that.
  */
@@ -72,6 +155,12 @@ export function devAllowedHosts({ config, resolvedUrls }: ViteDevServer): string
 interface ServerEntry {
   environment: RunnableDevEnvironment
   file: string
+}
+
+/** The export of the server entry, and how to call it. */
+interface Handler {
+  reqHandler: unknown
+  handle: NodeHandler
 }
 
 /** The entry files of the servers that Vite can run in this process. */
@@ -121,21 +210,26 @@ export async function ssrMiddleware(
   }
 
   /** What answers a request, if the server entry has a request handler. */
-  async function loadHandler() {
+  async function loadHandler(): Promise<Handler | undefined> {
     const entry = await findEntry(entries)
     if (!entry) return undefined
-    const { runner } = entry.environment
+    const { pluginContainer, runner } = entry.environment
     const { reqHandler } = await runner.import<{ reqHandler?: unknown }>(entry.file)
     const has = (mark: string) => typeof reqHandler === 'function' && mark in reqHandler
-    if (has('__ng_node_request_handler__')) return reqHandler as NodeHandler
+    if (has('__ng_node_request_handler__')) {
+      return { reqHandler, handle: reqHandler as NodeHandler }
+    }
     if (has('__ng_request_handler__')) {
-      return async (req: Connect.IncomingMessage, res: ServerResponse, next: Next) => {
+      const handle: NodeHandler = async (req, res, next) => {
+        // By its file: Vite loads it again by the URL that it had, which is no name of an export.
+        const node = await pluginContainer.resolveId('@angular/ssr/node', entry.file)
         const { createWebRequestFromNodeRequest, writeResponseToNodeResponse } =
-          await runner.import<AngularSsrNode>('@angular/ssr/node')
+          await runner.import<AngularSsrNode>(node!.id)
         const response = await (reqHandler as WebHandler)(createWebRequestFromNodeRequest(req))
         if (!response) return next()
         await writeResponseToNodeResponse(response, res)
       }
+      return { reqHandler, handle }
     }
     if (!warned) {
       warned = true
@@ -153,6 +247,11 @@ export async function ssrMiddleware(
     // page of the project, or index.html.
     const page = config.appType !== 'custom' && /^[^?#]*\.html(?:[?#]|$)/.test(req.url ?? '')
     if (res.writableEnded || (page && !/^\/index\.html(?:[?#]|$)/.test(req.url!))) return next()
+    await render(req, res, next)
+  }
+
+  /** Has the server answer, once more if it was loaded again meanwhile. */
+  async function render(req: Connect.IncomingMessage, res: ServerResponse, next: Next) {
     const handler = await loadHandler()
     if (!handler) return next()
 
@@ -163,7 +262,22 @@ export async function ssrMiddleware(
     for (const [name, value] of Object.entries(config.server.headers ?? {})) {
       if (value !== undefined) res.setHeader(name, value)
     }
-    await handler(req, res, next)
+
+    // When files change, Vite unloads the server. A page that it still renders then loads the rest of
+    // the app anew, with a second copy of Angular, and fails. That error would stay in the browser,
+    // which Vite has told to reload before.
+    const fail = async (error: unknown): Promise<void> => {
+      if (!res.headersSent && !res.destroyed && /^(?:GET|HEAD)$/.test(req.method ?? '')) {
+        const current = await loadHandler()
+        if (current && current.reqHandler !== handler.reqHandler) return render(req, res, next)
+      }
+      next(error)
+    }
+    try {
+      await handler.handle(req, res, (error) => (error ? void fail(error).catch(next) : next()))
+    } catch (error) {
+      await fail(error)
+    }
   }
 
   /**
@@ -190,7 +304,12 @@ export async function ssrMiddleware(
   return () => {
     leaveBaseToServer()
     middlewares.use(function angularSsrMiddleware(req, res, next) {
-      handle(req, res, next).catch(next)
+      const done: Next = (error) => {
+        // Of a request that the browser aborted, Vite would show the error over all open pages.
+        if (error && res.destroyed && !res.writableFinished) return
+        next(error)
+      }
+      handle(req, res, done).catch(done)
     })
   }
 }

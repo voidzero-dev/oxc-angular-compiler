@@ -1,4 +1,4 @@
-//! The files that a component names and that are not there.
+//! The files that a component names, and which of them are not there.
 //!
 //! Owner: sources. Ported from `@angular/compiler-cli`,
 //! `src/ngtsc/annotations/component/src/{handler,resources}.ts` (`makeResourceNotFoundError`) and
@@ -91,6 +91,24 @@ pub fn is_template_missing(project: &Project, class: ClassId) -> bool {
         matches!(component.template.0, Some(TemplateSource::External { .. }))
             && project.template_file(class).is_none_or(|file| project.template(file).is_none())
     })
+}
+
+/// The files that a component names, whether or not they are there: its template, and then its
+/// styles.
+pub fn resources(project: &Project, class: ClassId) -> Vec<String> {
+    let Some(directive) = project.class(class).directive.as_deref() else { return Vec::new() };
+    if directive.component.is_none() {
+        return Vec::new();
+    }
+    let template = project.template_file(class);
+    let linked = template.and_then(|file| project.template(file));
+    let linked = linked.into_iter().flat_map(|template| &template.style_urls);
+    let own = directive.styles.0.iter().filter_map(|style| match style {
+        StyleSource::External { url, .. } | StyleSource::Linked { url, .. } => Some(url),
+        _ => None,
+    });
+    let styles = own.chain(linked).map(|url| project.resource(class.file, url));
+    template.map(|file| project.path(file).to_owned()).into_iter().chain(styles).collect()
 }
 
 /// The errors for the files of a component that are not there: its template, and then its styles.

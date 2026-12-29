@@ -30,16 +30,19 @@ pub struct PipeCompileResult<'a> {
 /// ɵpipe = ɵɵdefinePipe({
 ///   name: "pipeName",
 ///   type: PipeClass,
-///   pure: true,
-///   standalone: true
+///   pure: true
 /// })
 /// ```
+///
+/// `implicit_standalone` is whether the runtime takes a pipe without `standalone` as standalone
+/// (Angular v19+).
 pub fn compile_pipe<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
     metadata: &R3PipeMetadata<'a>,
+    implicit_standalone: bool,
 ) -> PipeCompileResult<'a> {
-    compile_pipe_from_metadata(allocator, core_namespace, metadata)
+    compile_pipe_from_metadata(allocator, core_namespace, metadata, implicit_standalone)
 }
 
 /// Internal implementation of pipe compilation.
@@ -47,9 +50,10 @@ pub fn compile_pipe_from_metadata<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
     metadata: &R3PipeMetadata<'a>,
+    implicit_standalone: bool,
 ) -> PipeCompileResult<'a> {
     // Build the definition map
-    let definition_map = build_definition_map(allocator, metadata);
+    let definition_map = build_definition_map(allocator, metadata, implicit_standalone);
 
     // Create the expression: ɵɵdefinePipe(definitionMap)
     let expression = create_define_pipe_call(allocator, core_namespace, definition_map);
@@ -61,6 +65,7 @@ pub fn compile_pipe_from_metadata<'a>(
 fn build_definition_map<'a>(
     allocator: &'a Allocator,
     metadata: &R3PipeMetadata<'a>,
+    implicit_standalone: bool,
 ) -> Vec<'a, LiteralMapEntry<'a>> {
     let mut entries = Vec::new_in(&allocator);
 
@@ -92,12 +97,15 @@ fn build_definition_map<'a>(
         false,
     ));
 
-    // standalone: only included if false (Angular's runtime defaults standalone to true)
-    if !metadata.is_standalone {
+    // standalone: only if it isn't the runtime's default (true from v19, false before)
+    if metadata.is_standalone != implicit_standalone {
         entries.push(LiteralMapEntry::new(
             Ident::from("standalone"),
             OutputExpression::Literal(Box::new_in(
-                LiteralExpr { value: LiteralValue::Boolean(false), source_span: None },
+                LiteralExpr {
+                    value: LiteralValue::Boolean(metadata.is_standalone),
+                    source_span: None,
+                },
                 &allocator,
             )),
             false,
@@ -176,7 +184,7 @@ mod tests {
             is_standalone: false,
         };
 
-        let result = compile_pipe(&allocator, "i0", &metadata);
+        let result = compile_pipe(&allocator, "i0", &metadata, true);
 
         // Emit to string to verify output
         let emitter = JsEmitter::new();
@@ -206,7 +214,7 @@ mod tests {
             is_standalone: false,
         };
 
-        let result = compile_pipe(&allocator, "i0", &metadata);
+        let result = compile_pipe(&allocator, "i0", &metadata, true);
         let emitter = JsEmitter::new();
         let output = emitter.emit_expression(&result.expression);
 
@@ -234,7 +242,7 @@ mod tests {
             is_standalone: true,
         };
 
-        let result = compile_pipe(&allocator, "i0", &metadata);
+        let result = compile_pipe(&allocator, "i0", &metadata, true);
         let emitter = JsEmitter::new();
         let output = emitter.emit_expression(&result.expression);
 
@@ -262,7 +270,7 @@ mod tests {
             is_standalone: false,
         };
 
-        let result = compile_pipe(&allocator, "i0", &metadata);
+        let result = compile_pipe(&allocator, "i0", &metadata, true);
         let emitter = JsEmitter::new();
         let output = emitter.emit_expression(&result.expression);
 

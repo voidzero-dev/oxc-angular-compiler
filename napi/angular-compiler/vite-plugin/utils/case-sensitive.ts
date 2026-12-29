@@ -33,6 +33,22 @@ export function swapCase(path: string): string {
   })
 }
 
+let isCaseSensitive: boolean | undefined
+
+/**
+ * The same for each way to write the path of a file, as the type checker compares paths: Windows
+ * has two separators, and there and mostly on macOS the case does not count.
+ */
+export function pathKey(path: string): string {
+  const isWindows = process.platform === 'win32'
+  // The type checker looks for its executable too.
+  isCaseSensitive ??= !existsSync(swapCase(process.execPath))
+  if (isCaseSensitive && !isWindows) return path
+  // Each character for itself, or the last `Σ` of a word becomes another letter than the others.
+  const key = path.replace(/[A-Z]|[^\0-\x7f\u0130]/gu, (character) => character.toLowerCase())
+  return isWindows ? key.replaceAll('\\', '/') : key
+}
+
 /** `typescript/lib/typescript.js` in the `node_modules` of `root` or above. */
 function findTypeScript(root: string): string | undefined {
   if (process.versions['pnp']) {

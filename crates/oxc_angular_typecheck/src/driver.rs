@@ -20,6 +20,7 @@ use oxc_angular_project::options::Options as ProjectOptions;
 use oxc_angular_project::project::{FileChanges, Project};
 use oxc_angular_project::registry::Registry;
 use oxc_angular_project::scope::TypeCheckScopes;
+use oxc_angular_project::sources::resources::resources;
 use oxc_angular_tcb::ngtsc::context::InliningMode;
 use oxc_angular_tcb::ngtsc::project::CheckOptions;
 use rayon::prelude::*;
@@ -41,6 +42,7 @@ use crate::links::Links;
 use crate::overlay::{Overlay, split, trimmed};
 use crate::project::{Affected, CheckFileChanges, Checks};
 use crate::session::{ProgramChanges, Session, on_workers};
+use crate::used_files::UsedFiles;
 
 /// What decides how a project is checked, besides its tsconfig.
 #[derive(Clone, Debug, Default)]
@@ -52,9 +54,35 @@ pub struct DriverOptions {
     pub angular_version: Option<AngularVersion>,
     /// Takes a stylesheet that is not there as an empty one, for a project whose build makes them.
     pub allow_missing_styles: bool,
+    /// Pairs of a file and one that takes its place wherever something imports it, as with the
+    /// `fileReplacements` of the Angular CLI. Both have absolute paths. The first one is still checked
+    /// if the tsconfig has it.
+    pub file_replacements: Vec<(String, String)>,
+    /// Whether the templates are compiled in the browser. Then only the errors of TypeScript are
+    /// reported, as the Angular CLI does with `aot: false`.
+    pub is_jit: bool,
     /// Options of TypeScript that win over those of the tsconfig when [`NgProgram::update`] reads it
     /// again. The [`Config`] that is given to [`NgProgram::open`] has to be read with them too.
     pub command_line: CompilerOptions,
+}
+
+impl DriverOptions {
+    /// Adds to a configuration what its tsconfig does not say.
+    fn complete(&self, config: &mut Config) {
+        config.set_angular_version(self.angular_version);
+        config.file_replacements.clone_from(&self.file_replacements);
+        config.is_jit = self.is_jit;
+        if self.is_jit {
+            // Nobody reads the others.
+            let NgCompilerOptions { version, changes, .. } = config.angular;
+            config.angular = NgCompilerOptions { version, changes, ..NgCompilerOptions::default() };
+        }
+    }
+
+    /// The files whose classes are compiled.
+    fn sources(&self, all: impl FnOnce() -> Vec<String>) -> Vec<String> {
+        if self.is_jit { Vec::new() } else { all() }
+    }
 }
 
 /// What happened to files since a program was made.
@@ -372,7 +400,7 @@ impl NgProgram {
     /// Makes the programs and the type-check files of a tsconfig. The files are read from
     /// `overlay`, from which the configuration has to be read too.
     pub fn open(mut config: Config, overlay: &Arc<Overlay>, options: DriverOptions) -> Self {
-        config.set_angular_version(options.angular_version);
+        options.complete(&mut config);
         let parts = Parts::new(&config);
         let started = Instant::now();
         let session = Session::open(config, Arc::clone(overlay), options.checkers);
@@ -412,9 +440,10 @@ impl NgProgram {
             let mut new = Config::read(project, current_directory, Some(&options), &overlay);
             self.config_errors = std::mem::take(&mut new.errors);
             if !self.config_errors.is_empty() {
+                self.config_files = new.config_files;
                 return self;
             }
-            new.set_angular_version(self.options.angular_version);
+            self.options.complete(&mut new);
             let parts = Parts::new(&new);
             let is_same = *new.compiler_options() == *self.session.options_of_config()
                 && new.installed_typescript == self.session.file_system().typescript
@@ -610,7 +639,8 @@ impl NgProgram {
         self.times.program = lap();
 
         // Each import leads where it leads in the new program.
-        let sources = is_rebuilt.then(|| self.session.sources_without_check_files());
+        let sources =
+            is_rebuilt.then(|| self.options.sources(|| self.session.sources_without_check_files()));
         let known = |name: &&str| self.project.has_file(name).is_some();
         let paths: Vec<&str> = names.into_iter().filter(known).collect();
         let changes = FileChanges {
@@ -641,7 +671,7 @@ impl NgProgram {
     #[must_use]
     pub fn reconfigure(self, mut config: Config) -> Self {
         let Self { mut session, options, .. } = self;
-        config.set_angular_version(options.angular_version);
+        options.complete(&mut config);
         let parts = Parts::new(&config);
         let started = Instant::now();
         session.forget_all_files();
@@ -668,7 +698,7 @@ impl NgProgram {
             compilation,
         } = parts;
         let started = Instant::now();
-        let sources: Vec<String> = session.source_files().map(str::to_string).collect();
+        let sources = options.sources(|| session.source_files().map(str::to_string).collect());
         let asked = Arc::<AskedFiles>::default();
         let host = ProjectHost {
             program: session.host(),
@@ -733,6 +763,48 @@ impl NgProgram {
             additions: Some(&additions),
             ..ProgramChanges::default()
         });
+    }
+
+    /// The files that the reports depend on: tsconfigs, sources, templates and styles, and each
+    /// `package.json` that says what kind of module a source is. All of them are there, and have
+    /// the names that diagnostics have for them.
+    ///
+    /// Those in `node_modules` are not among them, unless a link leads to their package, as in a
+    /// workspace. These have their real path. The libraries of TypeScript are left out too.
+    ///
+    /// If there is something wrong with the tsconfig, the others are those of the last one that was
+    /// right: what happens to them counts as soon as it is right again.
+    pub fn used_files(&self) -> Vec<String> {
+        let Self { session, project, .. } = self;
+        let mut files = UsedFiles::new(session.overlay(), &self.configuration.0);
+        self.config_files.names().for_each(|name| {
+            files.add(name);
+        });
+        let program = session.program();
+        let mut packages = FxHashSet::default();
+        for &file in program.get_source_files() {
+            let is_left_out =
+                session.is_check_file(file) || program.is_source_file_default_library(file.path());
+            if is_left_out || !files.add(file.file_name()) {
+                continue;
+            }
+            let package = &program.get_source_file_meta_data(file.path()).package_json_directory;
+            if !package.is_empty() && packages.insert(package) {
+                files.add_package(package);
+            }
+        }
+        // The project has read more: what a class has named before.
+        let resources = on_workers(|| {
+            let sources = project.sources().par_iter();
+            let classes = sources.flat_map_iter(|&source| project.classes(source));
+            classes.flat_map_iter(|class| resources(project, class)).collect::<Vec<_>>()
+        });
+        for name in &resources {
+            if project.has_file(name) == Some(true) || self.asked.load(name) == Some(true) {
+                files.add(name);
+            }
+        }
+        files.into_names()
     }
 
     /// What is wrong with the tsconfig. `ngc` stops here if there is anything.

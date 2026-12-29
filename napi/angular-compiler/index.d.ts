@@ -45,7 +45,7 @@ export declare class ModuleCache {
 export declare class TypeChecker {
   /**
    * Remembers what to check. Nothing is read before the first check. Throws if a path of `files`
-   * is not absolute.
+   * or `fileReplacements` is not absolute.
    */
   constructor(options?: TypeCheckOptions | undefined | null)
   /**
@@ -1035,6 +1035,10 @@ export declare function linkAngularPackage(
  * (Angular 12+). Without linking, Angular falls back to JIT compilation
  * which requires `@angular/compiler` at runtime.
  *
+ * In a library that is compiled in full mode, it keeps what the NgModules
+ * export. ngtsc sets that only if `ngJitMode` isn't `false`, and components
+ * compiled by Oxc read it at runtime.
+ *
  * # Arguments
  *
  * * `code` - The JavaScript source code to link
@@ -1043,8 +1047,8 @@ export declare function linkAngularPackage(
  *
  * # Returns
  *
- * A `LinkResult` containing the linked code. If no partial declarations
- * were found, the original code is returned with `linked: false`. A
+ * A `LinkResult` containing the linked code. If there is nothing to link,
+ * the original code is returned with `linked: false`. A
  * declaration that can't be linked is left as it is and reported in
  * `errors`.
  */
@@ -1091,7 +1095,7 @@ export interface LinkResult {
   code: string
   /** Source map (if enabled). */
   map?: string
-  /** Whether any declarations were linked. */
+  /** Whether any declarations were linked, or the exports of an NgModule kept. */
   linked: boolean
   /**
    * The error of each declaration that can't be linked, such as a component
@@ -1566,7 +1570,9 @@ export interface TransformOptions {
    * AOT output is TypeScript: the transform that strips the types lowers its
    * fields. For it, a derived class with fields gets the constructor `tsc`
    * writes, by which Angular knows that the dependencies are those of the
-   * base class. Defaults to the value in the tsconfig (`tsconfigPath`, with
+   * base class. With `emitDecoratorMetadata`, a class that is only for
+   * another package's decorator gets none: it would have a
+   * `design:paramtypes` of its own. Defaults to the value in the tsconfig (`tsconfigPath`, with
    * `crossFileElision` or `resolveImportedValues`; without it there, whether
    * its `target` is ES2022 or newer), else `true`.
    */
@@ -1877,6 +1883,17 @@ export interface TypeCheckOptions {
   checkers?: number
   /** Texts to use instead of those on the disk, by the absolute path of the file. */
   files?: Record<string, string>
+  /**
+   * The `fileReplacements` of the Angular CLI: absolute paths of files by those of the ones that
+   * they replace. An import that leads to the one leads to the other. A file that is replaced is
+   * still checked if the tsconfig has it.
+   */
+  fileReplacements?: Record<string, string>
+  /**
+   * Whether templates are compiled in the browser. Then there are only the errors of TypeScript, as
+   * in the Angular CLI with `aot: false`. Default: `false`.
+   */
+  jit?: boolean
 }
 
 /** What a check returns. */
@@ -1888,6 +1905,8 @@ export interface TypeCheckOutput {
    * the colors. Default: no text.
    */
   text?: 'color' | 'plain'
+  /** Whether to return the files that the result depends on. Default: `true`. */
+  files?: boolean
 }
 
 /** The path of the tsconfig that is checked with these options. There may be no such file. */
@@ -1913,6 +1932,18 @@ export interface TypeCheckResult {
   warningCount: number
   /** The exit code of `ngc`: 0 without errors, 1 with errors, 2 if the compiler itself failed. */
   exitCode: number
+  /**
+   * The files that the result depends on: tsconfigs, sources, templates, styles, and each
+   * `package.json` that says what kind of module a source is. Empty if they were not asked for.
+   *
+   * All of them are there, and their absolute paths are those that diagnostics have. The libraries
+   * of TypeScript are left out, and so is `node_modules`, but for packages of the workspace, which
+   * have their real paths.
+   *
+   * If the tsconfig could not be read, these are the tsconfigs, and the files of the last check that
+   * could read it.
+   */
+  files: Array<string>
 }
 
 export interface Comment {

@@ -2,7 +2,14 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'nod
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
-import { normalizePath } from 'vite'
+import {
+  createBuilder,
+  createLogger,
+  createServer,
+  type InlineConfig,
+  normalizePath,
+  preview,
+} from 'vite'
 import { afterEach, describe, expect, it } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -172,5 +179,61 @@ describe('angularVersion default', () => {
     expect(config.optimizeDeps.rolldownOptions.plugins[0].name).toBe(
       'angular-linker@22.1.0+map-local',
     )
+  })
+})
+
+describe('an Angular that is not supported', () => {
+  /** The warnings of `run`, with a config of Vite for a project with `version`. */
+  async function warnings(
+    version: string | undefined,
+    run: (config: InlineConfig) => Promise<unknown>,
+    options: PluginOptions = {},
+  ): Promise<string[]> {
+    const messages: string[] = []
+    const customLogger = createLogger('silent')
+    customLogger.warn = (message) => void messages.push(message)
+    const root = project(version)
+    writeFileSync(join(root, 'main.js'), 'export const main = 1')
+    const input = join(root, 'main.js')
+    await run({
+      root,
+      configFile: false,
+      customLogger,
+      logLevel: 'silent',
+      plugins: [angular({ ...options, workspaceRoot: root })],
+      builder: {},
+      environments: {
+        client: { build: { outDir: 'dist/client', rolldownOptions: { input } } },
+        ssr: { build: { outDir: 'dist/server', rolldownOptions: { input } } },
+      },
+      server: { middlewareMode: true, ws: false, watch: null },
+      preview: { port: 0 },
+    })
+    return messages.filter((message) => message.includes('is not supported'))
+  }
+  const build = async (config: InlineConfig) => (await createBuilder(config)).buildApp()
+  const serve = async (config: InlineConfig) => {
+    const server = await createServer(config)
+    await server.restart()
+    await server.close()
+  }
+  const OLD = [
+    '[@oxc-angular/vite] Angular 18.2.1 is not supported: the plugin is for Angular 19 and later. ' +
+      'With an older version, the app may show nothing.',
+  ]
+
+  it('is warned of once in each build and server', async () => {
+    expect(await warnings('18.2.1', build)).toEqual(OLD)
+    expect(await warnings('18.2.1', serve)).toEqual(OLD)
+    const angularVersion = { major: 18, minor: 2, patch: 1 }
+    expect(await warnings('19.0.0', serve, { angularVersion })).toEqual(OLD)
+  })
+
+  it('is not warned of when it is supported or not known, or nothing is compiled', async () => {
+    expect(await warnings('19.0.0', build)).toEqual([])
+    expect(await warnings('0.0.0-PLACEHOLDER', serve)).toEqual([])
+    expect(await warnings(undefined, serve)).toEqual([])
+    const show = async (config: InlineConfig) => (await preview(config)).close()
+    expect(await warnings('18.2.1', show)).toEqual([])
   })
 })

@@ -4,14 +4,14 @@
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 
-use oxc_angular_typecheck::driver::read_configuration;
+use oxc_angular_typecheck::driver::{DriverOptions, read_configuration};
 use oxc_angular_typecheck::{Changes, NgProgram, Overlay};
 use tsrs_vfs::iovfs::IoVFS;
 use tsrs_vfs::vfstest::{MapFS, MapFile, from_map, symlink};
 use tsrs_vfs::{Entries, FS, FileInfo};
 
 use crate::cases;
-use crate::updates::{describe, diff, expect_codes};
+use crate::updates::{describe, diff, expect_codes, without_files};
 
 /// A disk in memory. Its files have the names that they were written with, and are found by all others
 /// that only differ in their case.
@@ -210,7 +210,7 @@ impl Project {
             self.disk.system,
             diff(&expected, &actual)
         );
-        actual
+        without_files(actual)
     }
 
     /// Tells the program of files that have changed.
@@ -229,6 +229,34 @@ fn open(project: &str, overlay: &Arc<Overlay>) -> NgProgram {
     let config = read_configuration(project, "/", overlay);
     assert!(config.errors.is_empty(), "{:?}", config.errors);
     NgProgram::open(config, overlay, cases::one_checker())
+}
+
+/// Whoever reads `angular.json` can have the names that the disk has for the files, and the program
+/// others. That does not give a file two names in the program.
+#[test]
+fn replaces_files_by_their_names_in_another_case() {
+    let files = [
+        ("tsconfig.json", TSCONFIG),
+        ("src/main.ts", "import { env } from './env';\nexport const main: string = env;\n"),
+        ("src/env.ts", "export const env = 'dev';\n"),
+        ("src/env.prod.ts", "export const env = 1;\n"),
+    ];
+    for system in SYSTEMS {
+        let project = Project::new(system, &files, &[]);
+        let directory = project.directory.to_lowercase();
+        let config = read_configuration(&directory, "/", &project.overlay);
+        let options = DriverOptions {
+            file_replacements: vec![(project.path("src/env.ts"), project.path("src/env.prod.ts"))],
+            ..cases::one_checker()
+        };
+        let program = NgProgram::open(config, &project.overlay, options);
+        let found = describe(&program);
+        expect_codes(&found, &["TS2322"], &["TS1149", "TS1261", "TS2307"]);
+        let names = ["src/env.prod.ts", "src/env.ts", "src/main.ts", "tsconfig.json"];
+        let mut used = program.used_files();
+        used.sort_unstable();
+        assert_eq!(used, names.map(|name| format!("{directory}/{name}")));
+    }
 }
 
 /// A shell on Windows can start in `c:\`, but the real path of a linked package has `C:/`.

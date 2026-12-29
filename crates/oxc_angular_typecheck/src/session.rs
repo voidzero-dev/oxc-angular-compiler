@@ -356,6 +356,9 @@ struct ProgramConfig {
     reference_options: Option<CompilerOptions>,
     /// See [`Config::typescript_version`].
     typescript_version: TypeScriptVersion,
+    /// See [`DriverOptions`](crate::driver::DriverOptions), as the next one.
+    file_replacements: Vec<(String, String)>,
+    is_jit: bool,
     /// What `command_line` points to.
     _region: Region,
 }
@@ -374,6 +377,8 @@ impl ProgramConfig {
             given_root_dir,
             installed_typescript: typescript,
             reference_options,
+            file_replacements,
+            is_jit,
             ..
         } = config;
         let original_options = options.clone();
@@ -398,6 +403,8 @@ impl ProgramConfig {
             typescript,
             reference_options,
             typescript_version,
+            file_replacements,
+            is_jit,
             _region: region,
         }
     }
@@ -587,6 +594,11 @@ impl Session {
         &self.config.given_root_dir
     }
 
+    /// Whether there are no type-check files, as nothing is compiled ahead of time.
+    pub(crate) fn is_jit(&self) -> bool {
+        self.config.is_jit
+    }
+
     /// The options of the program.
     pub fn options(&self) -> &CompilerOptions {
         &self.config.options
@@ -638,8 +650,8 @@ impl Session {
             return self.source_files().map(str::to_string).collect();
         }
         let graph = self.graph.get_or_init(|| FileGraph::new(self.program));
-        let files = self.program.get_source_files();
-        let kept = graph.without(|&file| self.is_check_file(file), &self.root_paths(), files);
+        let is_check_file = |file: &P<SourceFile>| self.is_check_file(*file);
+        let kept = graph.without(is_check_file, &self.root_paths(), self.program);
         let sources = self.source_files().filter(|name| kept.contains(&self.path(name)));
         sources.map(str::to_string).collect()
     }
@@ -883,7 +895,8 @@ impl Session {
             files.iter().filter(is_unknown).copied().filter(is_asked).collect()
         };
         if self.kept().misplaced.is_none() {
-            let found = self.explain(|| self.misplaced_check_files());
+            let find = || self.misplaced_check_files();
+            let found = if self.is_jit() { FxHashMap::default() } else { self.explain(find) };
             self.kept().misplaced = Some(Found::new(None, found, |name| self.path(name)));
         }
         if self.kept().inclusion.is_none() {
@@ -1018,7 +1031,7 @@ impl Build {
             options: options.clone(),
             current_directory: config.current_directory.clone(),
         });
-        let ProgramConfig { command_line, options, interop, .. } = config;
+        let ProgramConfig { command_line, options, interop, file_replacements, .. } = config;
         // Not a scratch region: the command line fills parts of itself when they are asked for.
         let command_line_region = Region::new(64 << 10);
         let config = {
@@ -1036,7 +1049,8 @@ impl Build {
         options.checker_regions = true;
         // All that is kept of a diagnostic is copied.
         options.checker_diagnostic_regions = true;
-        options.create_module_resolver = Some(create_module_resolver(references));
+        options.create_module_resolver =
+            Some(create_module_resolver(references, file_replacements.clone(), Arc::clone(files)));
         let regions = Arc::new(ProgramRegions::default());
         options.regions = Some(Arc::clone(&regions));
         let program = tsrs_compiler::new_program(&Context::default(), options)

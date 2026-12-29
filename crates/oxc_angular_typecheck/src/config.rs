@@ -37,6 +37,7 @@ use crate::namespace_imports::Interop;
 use crate::overlay::{Overlay, OverlayFs};
 use crate::own_parsing::{ExtendedFile, OwnParsing};
 use crate::source_text::SourceText;
+use crate::used_files::UsedFiles;
 
 /// Reads the tsconfig and the files that it extends.
 pub(crate) struct ConfigHost {
@@ -131,6 +132,9 @@ pub struct Config {
     package_directory: Option<String>,
     /// See [`Self::toggle_change`].
     toggled: Vec<Change>,
+    /// See [`DriverOptions`](crate::driver::DriverOptions), as the next one.
+    pub(crate) file_replacements: Vec<(String, String)>,
+    pub(crate) is_jit: bool,
     /// The directory that relative paths start at.
     pub(crate) current_directory: String,
     /// Holds the parsed files and what `command_line` points to.
@@ -258,6 +262,8 @@ impl Config {
             given_root_dir,
             package_directory,
             toggled: Vec::new(),
+            file_replacements: Vec::new(),
+            is_jit: false,
             current_directory: host.current_directory,
             region,
         };
@@ -298,6 +304,16 @@ impl Config {
     /// The root files.
     pub fn file_names(&self) -> &[String] {
         self.command_line.file_names()
+    }
+
+    /// The files that all this was read from, as [`NgProgram::used_files`](crate::NgProgram::used_files)
+    /// has them. That is also known if there is something wrong with the tsconfig.
+    pub fn used_files(&self) -> Vec<String> {
+        let mut files = UsedFiles::new(&self.files, &self.project);
+        self.config_files.names().for_each(|name| {
+            files.add(name);
+        });
+        files.into_names()
     }
 
     /// The directory of the tsconfig (`basePath`): what file names are printed relative to.

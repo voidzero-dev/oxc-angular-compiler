@@ -104,7 +104,7 @@ export function overlayError(errors: ReportedError[], plugin: string): ErrorPayl
 }
 
 /** The lines around `loc`, in the format Vite's code frames have. */
-function codeFrame(loc: Rolldown.RollupError['loc']): string | undefined {
+export function codeFrame(loc: Rolldown.RollupError['loc']): string | undefined {
   if (!loc?.file) return undefined
   let lines: string[]
   try {
