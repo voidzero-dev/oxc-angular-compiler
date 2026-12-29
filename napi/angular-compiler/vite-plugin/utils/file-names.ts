@@ -34,6 +34,8 @@ function keyOf(file: string): string {
 export class FileNames {
   /** The names in the code, by their key. */
   readonly #names = new Map<string, Set<string>>()
+  /** What `add` returned. */
+  readonly #added = new Map<string, string>()
   /** For each directory, its name on the disk and those in it, by their keys. */
   readonly #directories = new Map<string, { path: string; names: Map<string, string> }>()
   #ignoresCase: boolean | undefined
@@ -72,13 +74,17 @@ export class FileNames {
    * are repeated for its name. Returns that for a watcher, see `onDisk`. A script is left alone.
    */
   add(file: string): string {
+    const known = this.#added.get(file)
+    if (known !== undefined) return known
     if (SCRIPT_REGEX.test(file) || !this.#isCaseIgnored()) return file
     const path = normalizePath(file)
     const key = keyOf(path)
     const names = this.#names.get(key)
     if (names) names.add(path)
     else this.#names.set(key, new Set([path]))
-    return this.onDisk(file)
+    const name = this.onDisk(file)
+    this.#added.set(file, name)
+    return name
   }
 
   /**
@@ -104,6 +110,7 @@ export class FileNames {
    * renamed only in its case as of an edit, and tells nothing of a new one next to the root.
    */
   forgetDirectories(): void {
+    this.#added.clear()
     this.#directories.clear()
   }
 
