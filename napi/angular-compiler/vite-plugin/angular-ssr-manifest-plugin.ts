@@ -10,7 +10,8 @@
  *    includes the `ssr` environment `vite build --ssr` builds)
  * 2. Appends an import of the manifest setup to files that use AngularNodeAppEngine/AngularAppEngine
  * 3. Provides the client's built index.html as a server asset for SSR rendering
- * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts)
+ * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts), and the
+ *    files of its lazy routes to preload (see angular-lazy-routes-plugin.ts)
  * 5. Adds the event dispatch contract to the server's page, for event replay (see contractCode)
  * 6. Prerenders the `RenderMode.Prerender` routes of a build (see angular-ssr-prerender.ts)
  * 7. Renders the pages of the dev server (see angular-ssr-dev.ts)
@@ -30,6 +31,7 @@ import { isRunnableDevEnvironment, normalizePath } from 'vite'
 
 import { usesZoneJs } from './angular-async-downlevel-plugin.js'
 import { escapeAttribute } from './angular-csp-nonce-plugin.js'
+import { type LazyEntryPoints, lazyEntryPoints } from './angular-lazy-routes-plugin.js'
 import { hasVitestPlugin } from './angular-server-plugin.js'
 import {
   devAllowedHosts,
@@ -132,6 +134,8 @@ export function generateAppManifestCode(options: {
   criticalCss?: CriticalCssCode
   /** The text of `@angular/core/event-dispatch-contract.min.js` (see contractCode); default: none. */
   eventDispatchContract?: string
+  /** The files of the client for its lazy routes (see lazyEntryPoints); default: none. */
+  entryPoints?: LazyEntryPoints
 }): string {
   const { ssrEntryImport, baseHref, indexHtmlContent, criticalCss = NO_CRITICAL_CSS } = options
   return appManifestCode(ssrEntryImport, baseHref, {
@@ -140,10 +144,11 @@ export function generateAppManifestCode(options: {
     ngcmAt: String(ngcmOffset(indexHtmlContent)),
     contract: contractCode(indexHtmlContent, options.eventDispatchContract),
     criticalCss,
+    entryPoints: entryPointsCode(options.entryPoints),
   })
 }
 
-/** What the app manifest takes from the page and its CSS, as JavaScript expressions. */
+/** What the app manifest takes from the client, as JavaScript expressions. */
 interface PageCode {
   page: string
   /** The page's size (see pageSize). */
@@ -153,6 +158,8 @@ interface PageCode {
   /** See contractCode. */
   contract: string
   criticalCss: CriticalCssCode
+  /** See entryPointsCode. */
+  entryPoints: string
 }
 
 /** The critical CSS parts of the app manifest, as object literals of one line. */
@@ -340,6 +347,28 @@ function contractCode(page: string, contract: string | undefined): string {
   return `[${tag.end}, ${guardedJson(script)}, ${Buffer.byteLength(script, 'utf-8')}]`
 }
 
+/**
+ * The files to preload for each lazy route, on one line. @angular/ssr 19.1 to 20.0.3 reads the
+ * `path` of each file, and later versions want a string. It is both, and one object for each file,
+ * as they leave out the duplicates. Older versions preload nothing.
+ */
+function entryPointsCode(entryPoints: LazyEntryPoints = {}): string {
+  const files = new Map<string, number>()
+  const modules: string[] = []
+  for (const [name, paths] of Object.entries(entryPoints)) {
+    const list = paths.map((path) => {
+      if (!files.has(path)) files.set(path, files.size)
+      return `files[${files.get(path)}]`
+    })
+    modules.push(`${guardedJson(name)}: [${list.join(', ')}]`)
+  }
+  if (!modules.length) return 'undefined'
+  return (
+    `((files) => ({ ${modules.join(', ')} }))` +
+    `(${guardedJson([...files.keys()])}.map((path) => Object.assign(new String(path), { path })))`
+  )
+}
+
 /** The app manifest for the page. */
 function appManifestCode(ssrEntryImport: string, baseHref: string, page: PageCode): string {
   // Like the Angular CLI in server output mode, ship the page as both assets.
@@ -382,7 +411,7 @@ const __oxc_appManifest = {
   baseHref: ${quoted(baseHref)},
   locale: undefined,
   routes: __oxc_prerendered?.routes,
-  entryPointToBrowserMapping: undefined,
+  entryPointToBrowserMapping: ${page.entryPoints},
   assets: ${mapAndObject(`{
     'index.csr.html': __oxc_indexCsrHtml,
     'index.server.html': __oxc_indexHtml,
@@ -641,8 +670,8 @@ function serverChunks(
 }
 
 /** What a server embeds from a client round, to compare rounds. */
-function clientKey(page: string, css: readonly CssFile[]): string {
-  return JSON.stringify([page, css])
+function clientKey(page: string, css: readonly CssFile[], entryPoints?: LazyEntryPoints): string {
+  return JSON.stringify([page, css, entryPoints])
 }
 
 function isBuilder(environment: Environment): boolean {
@@ -812,6 +841,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   const CSS_ASSETS_TOKEN = `${PAGE_PREFIX}_css_assets_${nonce}__`
   // The array literal of contractCode.
   const CONTRACT_TOKEN = `${PAGE_PREFIX}_contract_${nonce}__`
+  // The expression of entryPointsCode.
+  const ENTRY_POINTS_TOKEN = `${PAGE_PREFIX}_entry_points_${nonce}__`
   const inlineCriticalCss = options.inlineCriticalCss !== false
 
   let resolvedConfig: ResolvedConfig
@@ -832,6 +863,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   let clientOtherPages: string[] = []
   // The CSS files of that client bundle.
   let clientIndexCss: CssFile[] = []
+  // The files of the lazy routes of the client that was built last in this run.
+  let clientEntryPoints: LazyEntryPoints | undefined
   // The files that the client environment wrote in this run.
   const clientFiles: string[] = []
   // What each server environment that is not watched may prerender.
@@ -1007,13 +1040,17 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         }
         if (!isApp) return
 
+        clientEntryPoints = lazyEntryPoints(bundle, resolvedConfig, asset?.fileName ?? 'index.html')
         if (asset?.type === 'asset') {
           clientPage = sourceText(asset.source)
           clientPageCss = css
         }
         // A watched server that embedded another page or CSS, and is not building
         // now (a build in progress takes this page in renderChunk), must rebuild.
-        const key = clientPage === undefined ? undefined : clientKey(clientPage, clientPageCss)
+        const key =
+          clientPage === undefined
+            ? undefined
+            : clientKey(clientPage, clientPageCss, clientEntryPoints)
         const rebuild =
           key !== undefined &&
           [...servers.values()].some(
@@ -1287,6 +1324,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             ngcmAt: PAGE_NGCM_TOKEN,
             contract: CONTRACT_TOKEN,
             criticalCss: { fields: CSS_FIELDS_TOKEN, assets: CSS_ASSETS_TOKEN },
+            entryPoints: ENTRY_POINTS_TOKEN,
           })
         } else {
           const serverBuild = serverBuilds.get(this.environment.name)
@@ -1304,6 +1342,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
               warn,
             ),
             eventDispatchContract: await eventDispatchContract(entry, warn),
+            entryPoints: clientEntryPoints,
           })
         }
 
@@ -1473,7 +1512,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             'the client build failed, so the embedded index.html (served as index.server.html and ' +
             'index.csr.html) comes from the previous client build and may be stale.'
         }
-        server.page = clientKey(page, css)
+        server.page = clientKey(page, css, clientEntryPoints)
         if (warning && !server.warned) {
           server.warned = true
           this.warn(warning)
@@ -1489,6 +1528,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           entry === undefined ? undefined : await eventDispatchContract(entry, warn),
         )
 
+        const entryPoints = entryPointsCode(clientEntryPoints)
+
         // One line, so the code after it keeps its line in the source map. A
         // template literal reads CRLF and CR as LF, so the text is the same as
         // the multi-line literal outside watch mode.
@@ -1500,6 +1541,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             .replaceAll(CSS_FIELDS_TOKEN, () => criticalCss.fields)
             .replaceAll(CSS_ASSETS_TOKEN, () => criticalCss.assets)
             .replaceAll(CONTRACT_TOKEN, () => contract)
+            .replaceAll(ENTRY_POINTS_TOKEN, () => entryPoints)
             .replaceAll(PAGE_TOKEN, () => literal),
           map: null,
         }

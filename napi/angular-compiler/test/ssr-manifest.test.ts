@@ -1180,6 +1180,37 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(build.warnings).toEqual([])
       })
 
+      it('fills in the files of the lazy routes, and rebuilds the server when they change', async () => {
+        const build = watchApp()
+        await startClientWatcher(build)
+        const lazy = (root: string, name: string) => ({
+          [`assets/${name}.js`]: {
+            type: 'chunk',
+            fileName: `assets/${name}.js`,
+            isEntry: false,
+            isDynamicEntry: true,
+            facadeModuleId: join(root, 'src/lazy.ts'),
+            imports: ['external'],
+          },
+        })
+        const [root] = roots.slice(-1)
+        await build.clientStart()
+        const [code] = await build.server(ENGINE)
+        const rendered = build.render(code!)
+        await build.clientBundle({ ...page(BUILT), ...lazy(root, 'lazy-1') })
+        const { entryPointToBrowserMapping } = readApp((await rendered)!)
+        expect(JSON.parse(JSON.stringify(entryPointToBrowserMapping))).toEqual({
+          'src/lazy.ts': ['/assets/lazy-1.js'],
+        })
+        const [stamp] = build.watched
+        await build.clientStart()
+        await build.clientBundle({ ...page(BUILT), ...lazy(root, 'lazy-1') })
+        expect(readFileSync(stamp, 'utf-8')).toBe('')
+        await build.clientStart()
+        await build.clientBundle({ ...page(BUILT), ...lazy(root, 'lazy-2') })
+        expect(readFileSync(stamp, 'utf-8')).not.toBe('')
+      })
+
       it('waits for the first client round once the client watcher exists', async () => {
         for (const how of ['build', 'isBuilt']) {
           const build = watchApp()

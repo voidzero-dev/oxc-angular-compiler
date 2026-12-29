@@ -56,6 +56,7 @@ import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { cspNoncePlugin } from './angular-csp-nonce-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { JIT_STYLE_REGEX, jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
+import { lazyRoutesPlugin } from './angular-lazy-routes-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import {
   mayHaveDecorator,
@@ -4771,6 +4772,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       }),
     cspNoncePlugin(),
+    pluginOptions.compilationMode !== 'partial' && lazyRoutesPlugin(),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,

@@ -918,6 +918,15 @@ from the page when the app uses neither. It gets the page's `ngCspNonce` as
 `nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
 neither has a page whose `index.html` has no `<body>` tag.
 
+### Module preloads of lazy routes
+
+Like the Angular CLI, a page of the server or a prerendered one has a
+`<link rel="modulepreload">` for each file that the browser needs for the lazy
+routes it shows, since Angular 19.1 and up to ten. `loadComponent` and
+`loadChildren` have to return `import('…')` or `import('…').then(…)` for that. The
+server gets the names of the files from the client build of the same run, such as
+`vite build --app`: after a `vite build --ssr` alone, the pages have no such links.
+
 ### Content Security Policy
 
 With `ngCspNonce` on an element of `index.html` (usually the app root), the page
@@ -1456,6 +1465,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-server`** - Sets up server environments (SSR)
 - **`vite-optimizer`** - Applies the Angular build optimizer to production builds
 - **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
+- **`vite-lazy-routes`** - Names the module of each lazy route in the build of a server
 - **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
 - **`vite-downlevel-async`** - Downlevels `async` for zone.js
 - **`vite-type-check`** - Reports type errors with `typeCheck`

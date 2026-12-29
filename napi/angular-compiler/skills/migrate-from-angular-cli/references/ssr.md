@@ -112,9 +112,9 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
    without `outputMode`.
 2. `node dist/blog/server/server.mjs`, and for each kind of route (prerendered, server, client, redirect, 404, API)
    compare the status, the headers and the HTML with those of the CLI's server. These differences are fine: names and
-   full paths of the assets, `crossorigin`, the module scripts in the `<head>`, no `modulepreload` for lazy routes, no
-   inlined CSS on pages that only the client renders, and other numbers in the IDs of `ng-state`. `vite preview` is no
-   check: it shows the home page for a prerendered `/about`.
+   full paths of the assets, `crossorigin`, the module scripts in the `<head>`, no inlined CSS on pages that only the
+   client renders, and other numbers in the IDs of `ng-state`. `vite preview` is no check: it shows the home page for a
+   prerendered `/about`.
 3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first). Its lines
    `Sourcemap for "…/@angular/platform-server/…" points to …` are harmless.
 4. In a browser: the page hydrates (a click works), and the console is empty.
