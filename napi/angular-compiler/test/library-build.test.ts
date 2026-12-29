@@ -235,7 +235,7 @@ describe('the project outside Vite', () => {
         angularCompilerOptions: { strictTemplates: false, extendedDiagnostics: {} },
       }),
     })
-    await buildLibrary(root)
+    await buildLibrary(root, { strictStandalone: false })
     expect(warnings).toEqual([
       expect.stringContaining('tsconfig.json sets angularCompilerOptions.strictStandalone to true'),
     ])
@@ -541,6 +541,28 @@ i { background: url(./e.png) }
       'a{-webkit-user-select:none;user-select:none;border:1px solid light-dark(#aaa,#555)}',
       'b{color:light-dark(red,#00f)}',
     ])
+  }, 60_000)
+
+  it('says nothing of the deprecations in packages, as in Vite', async () => {
+    const root = createProject({
+      ...library("template: '', styleUrl: './a.scss'"),
+      'src/a.scss': "@use 'old'; a { top: 0 }",
+      'node_modules/old/package.json': JSON.stringify({ name: 'old', sass: './index.scss' }),
+      'node_modules/old/index.scss': "@import './part';",
+      'node_modules/old/_part.scss': 'b { top: 0 }',
+    })
+    const printed: unknown[] = []
+    const print = (message: unknown) => printed.push(message) > 0
+    const spies = [
+      vi.spyOn(console, 'error').mockImplementation(print),
+      vi.spyOn(process.stderr, 'write').mockImplementation(print),
+    ]
+    try {
+      await buildLibrary(root)
+    } finally {
+      for (const spy of spies) spy.mockRestore()
+    }
+    expect(printed).toEqual([])
   }, 60_000)
 
   it('fails for an error in a style, and stops Sass', async () => {

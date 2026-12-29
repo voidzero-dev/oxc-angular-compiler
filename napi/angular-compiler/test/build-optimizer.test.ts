@@ -409,3 +409,107 @@ describe('build optimizer: ngServerMode', () => {
     expect(resolved.oxc && resolved.oxc.define).not.toHaveProperty('ngServerMode')
   })
 })
+
+describe('build optimizer: ngDevMode, ngJitMode and ngI18nClosureMode', () => {
+  let project: string
+  beforeAll(() => {
+    project = join(root, 'defines')
+    mkdirSync(project)
+    writeFileSync(
+      join(project, 'main.js'),
+      'globalThis.a = [ngDevMode, ngJitMode, ngI18nClosureMode, import.meta.env.DEV]',
+    )
+    writeFileSync(join(project, '.env.development'), 'NODE_ENV=development')
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+  })
+
+  /** What a build makes of the four values in `main.js`. */
+  async function values(config: InlineConfig = {}, options: PluginOptions = {}, nodeEnv?: string) {
+    vi.stubEnv('NODE_ENV', nodeEnv)
+    // Vite has the NODE_ENV of an .env file here.
+    vi.stubEnv('VITE_USER_NODE_ENV', undefined)
+    const { output } = (await build({
+      root: project,
+      configFile: false,
+      logLevel: 'silent',
+      plugins: [angular({ zoneless: true, ...options })],
+      build: { write: false, minify: false, rolldownOptions: { input: join(project, 'main.js') } },
+      ...config,
+    })) as Rolldown.RolldownOutput
+    return /globalThis\.a = \[([^\]]*)\]/
+      .exec(output[0].code)![1]!
+      .split(',')
+      .map((value) => value.trim())
+  }
+
+  it('takes them from the config when it has them', async () => {
+    expect(await values()).toEqual(['false', 'false', 'false', 'false'])
+    expect(await values({}, { jit: true })).toEqual(['false', 'true', 'false', 'false'])
+    // For an app that compiles templates at run time.
+    expect(await values({ define: { ngJitMode: 'true' } })).toEqual([
+      'false',
+      'true',
+      'false',
+      'false',
+    ])
+    const define = { ngDevMode: true, ngI18nClosureMode: 'closure()', other: 1 }
+    expect(await values({ define })).toEqual(['true', 'false', 'closure()', 'false'])
+  })
+
+  it('takes them from both places that the config can have them in', async () => {
+    const plugins = [angular()]
+    const resolve = async (config: InlineConfig) => {
+      const { define, oxc } = await resolveConfig(
+        { root: project, configFile: false, mode: 'production', plugins, ...config },
+        'build',
+      )
+      return [define, oxc && oxc.define]
+    }
+    const others = { ngI18nClosureMode: 'false', ngJitMode: 'false' }
+    const dev = { ngDevMode: 'true', ...others }
+    expect(await resolve({ define: { ngDevMode: true } })).toEqual([
+      { ...dev, ngDevMode: 'true' },
+      dev,
+    ])
+    expect(await resolve({ oxc: { define: { ngDevMode: 'true' } } })).toEqual([dev, dev])
+    const both = { define: { ngDevMode: 'a' }, oxc: { define: { ngDevMode: 'b' } } }
+    expect(await resolve(both)).toEqual([
+      { ...others, ngDevMode: 'a' },
+      { ...others, ngDevMode: 'b' },
+    ])
+  })
+
+  it('takes them from the config for prebundled dependencies, too', async () => {
+    const resolve = async (config: InlineConfig) => {
+      const { optimizeDeps } = await resolveConfig(
+        { root: project, configFile: false, plugins: [angular()], ...config },
+        'serve',
+      )
+      return optimizeDeps.rolldownOptions!.transform!.define
+    }
+    expect(await resolve({})).toEqual({ ngJitMode: 'false', ngI18nClosureMode: 'false' })
+    expect(await resolve({ define: { ngJitMode: 'true' } })).toEqual({
+      ngJitMode: 'true',
+      ngI18nClosureMode: 'false',
+    })
+  })
+
+  // Vite reads the file after the hook `config`: https://vite.dev/guide/env-and-mode#node-env-and-modes
+  it('goes by the NODE_ENV of an .env file, as Vite does', async () => {
+    const development = ['ngDevMode', 'ngJitMode', 'ngI18nClosureMode', 'true']
+    const production = ['false', 'false', 'false', 'false']
+    const mode = 'development'
+    expect(await values({ mode })).toEqual(development)
+    expect(await values({ mode: 'staging' })).toEqual(production)
+    // The one of the shell counts more.
+    expect(await values({ mode }, {}, 'production')).toEqual(production)
+    expect(await values({ mode, define: { ngJitMode: 'true' } })).toEqual([
+      'ngDevMode',
+      'true',
+      'ngI18nClosureMode',
+      'true',
+    ])
+  })
+})

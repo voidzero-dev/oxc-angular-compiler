@@ -62,7 +62,11 @@ export class RolldownStyles {
         configFile: false,
         envDir: false,
         logLevel: 'warn',
-        css: { lightningcss: lightningCssOptions() },
+        css: {
+          lightningcss: lightningCssOptions(),
+          // As in the hook `config` of the plugin.
+          preprocessorOptions: { scss: { quietDeps: true }, sass: { quietDeps: true } },
+        },
       },
       'build',
       'production',

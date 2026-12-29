@@ -64,8 +64,14 @@ import {
 } from './angular-native-decorators-plugin.js'
 import { hasVitestPlugin, serverEnvironmentPlugin } from './angular-server-plugin.js'
 import { createStampFile, ssrManifestPlugin } from './angular-ssr-manifest-plugin.js'
+import { styleAssetsPlugin } from './angular-style-assets-plugin.js'
 import { typeCheckPlugin } from './angular-type-check-plugin.js'
-import { angularOptionErrors, deepReexportsWarning } from './utils/angular-options.js'
+import {
+  angularOptionErrors,
+  deepReexportsWarning,
+  outputOptions,
+  tsconfigOutputOptions,
+} from './utils/angular-options.js'
 import { installedAngularVersion } from './utils/angular-version.js'
 import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
 import { lightningCssOptions, styleTargets } from './utils/css-target.js'
@@ -130,7 +136,17 @@ export interface PluginOptions {
    * tsconfig only lists `references` (as the `tsconfig.json` of `ng new`).
    * Without this option it uses Vite's `tsconfig`, else the `tsconfig.json`
    * in Vite's root when there is one. Only this option changes Vite's own
-   * `tsconfig`; the fallbacks leave it as it is.
+   * `tsconfig`; the fallbacks leave it as it is. It also turns on Vite's
+   * `resolve.tsconfigPaths`, unless the config sets that: without it, the dev
+   * server and Vitest do not find what the app imports through the `paths`. Not
+   * if an entry of `paths` names a declaration file (`./types/lib.d.ts`): Vite
+   * would load that as the module.
+   *
+   * Its `angularCompilerOptions`, with those of the configs it `extends`, are
+   * used as by `ngc` and `ng build`. The options below that have the same name
+   * win over them, with a warning when the two differ. `compilationMode` is not
+   * read from there. Nor are the options of the projects that a tsconfig only
+   * `references`.
    */
   tsconfig?: string
 
@@ -174,9 +190,8 @@ export interface PluginOptions {
    * app module the plugin transforms (TypeScript outside `node_modules`,
    * decorated or not) starts with an import of a module that imports the
    * compiler, resolved from Vite's `root`. Libraries that are not linked
-   * (`linkerExclude`, `optimizeDeps.exclude` in dev) then find it when their
-   * `ɵɵngDeclare*` calls run. Not in `compilationMode: 'partial'`, whose
-   * output must not depend on the compiler.
+   * (`linkerExclude`) then find it when their `ɵɵngDeclare*` calls run. Not in
+   * `compilationMode: 'partial'`, whose output must not depend on the compiler.
    */
   jit?: boolean
 
@@ -343,9 +358,8 @@ export interface PluginOptions {
   compilationMode?: 'full' | 'partial'
 
   /**
-   * Project-wide `preserveWhitespaces`, like `angularCompilerOptions.preserveWhitespaces`
-   * in the tsconfig: the default for components whose decorator does not set
-   * `preserveWhitespaces`. Default: `false`.
+   * Project-wide `preserveWhitespaces`: the default for components whose
+   * decorator does not set it. Default: the value in the tsconfig, else `false`.
    */
   preserveWhitespaces?: boolean
 
@@ -354,8 +368,8 @@ export interface PluginOptions {
    * messages carry their legacy ids (`:@@custom␟<sha1>␟<decimal>:text`).
    *
    * Enable it when the translation files are keyed by legacy message ids
-   * (extracted with the legacy format). Default: `false`, as in the
-   * `tsconfig.json` that `ng new` generates.
+   * (extracted with the legacy format). Default: the value in the tsconfig, else
+   * `false`, as in the `tsconfig.json` that `ng new` generates (ngtsc has `true`).
    */
   enableI18nLegacyMessageIdFormat?: boolean
 
@@ -363,7 +377,7 @@ export interface PluginOptions {
    * Angular's `i18nPreserveWhitespaceForLegacyExtraction` compiler option. When
    * `false`, message ids do not change with insignificant whitespace in the
    * template. Set it to the value that the translations were extracted with.
-   * Default: `true`, as in ngtsc.
+   * Default: the value in the tsconfig, else `true`, as in ngtsc.
    */
   i18nPreserveWhitespaceForLegacyExtraction?: boolean
 
@@ -371,14 +385,16 @@ export interface PluginOptions {
    * Angular's `i18nNormalizeLineEndingsInICUs` compiler option. When `true`,
    * CRLF in the switch value of an ICU of a `templateUrl` file is read as LF,
    * as everywhere else in a template. Set it to the value that the
-   * translations were extracted with. Default: `false`, as in ngtsc.
+   * translations were extracted with. Default: the value in the tsconfig, else
+   * `false`, as in ngtsc.
    */
   i18nNormalizeLineEndingsInICUs?: boolean
 
   /**
    * Angular's `onlyExplicitDeferDependencyImports` compiler option. When
    * `true`, `@defer` loads only the classes of `deferredImports` with a dynamic
-   * `import()`, none of `imports`. Default: `false`, as in ngtsc.
+   * `import()`, none of `imports`. Default: the value in the tsconfig, else
+   * `false`, as in ngtsc.
    */
   onlyExplicitDeferDependencyImports?: boolean
 
@@ -389,7 +405,7 @@ export interface PluginOptions {
    * is rendered before its NgModule was loaded.
    *
    * Only affects `compilationMode: 'full'` (partial output has no class debug
-   * info). Default: `false`, as in ngtsc.
+   * info). Default: the value in the tsconfig, else `false`, as in ngtsc.
    */
   forbidOrphanComponents?: boolean
 
@@ -405,25 +421,17 @@ export interface PluginOptions {
    * when that file changes); a base in a `.d.ts` file or in `node_modules` is
    * not checked. Not used with `jit`.
    *
-   * This option is the value used, not
-   * `angularCompilerOptions.strictInjectionParameters` in the tsconfig. When
-   * the tsconfig sets it to another value, the plugin warns once per build or
-   * dev server start; set this option to match. The tsconfig is the plugin's
-   * `tsconfig`, else Vite's `tsconfig`, else `tsconfig.json` in Vite's root,
-   * with the `angularCompilerOptions` of the configs it `extends`, as ngtsc
-   * reads them.
-   *
-   * Default: `false`, as in ngtsc (`ng new` turns it on in `tsconfig.json`).
+   * Default: the value in the tsconfig (`ng new` writes `true`), else `false`, as
+   * in ngtsc.
    */
   strictInjectionParameters?: boolean
 
   /**
    * Angular's `strictStandalone` compiler option: a component, directive or
    * pipe with `standalone: false` fails the build (NG2023). Not used with
-   * `jit`. This option is the value used, not the one in the tsconfig, and the
-   * plugin warns about a different one, as for `strictInjectionParameters`.
+   * `jit`.
    *
-   * Default: `false`, as in ngtsc.
+   * Default: the value in the tsconfig, else `false`, as in ngtsc.
    */
   strictStandalone?: boolean
 
@@ -431,17 +439,16 @@ export interface PluginOptions {
    * Angular's `compileNonExportedClasses` compiler option: with `false`, a
    * class that its file doesn't export keeps its decorators and is not
    * compiled, unless it is a standalone component, directive or pipe. Not used
-   * with `jit`. This option is the value used, not the one in the tsconfig, and
-   * the plugin warns about a different one, as for `strictInjectionParameters`.
+   * with `jit`.
    *
-   * Default: `true`, as in ngtsc.
+   * Default: the value in the tsconfig, else `true`, as in ngtsc.
    */
   compileNonExportedClasses?: boolean
 
   /**
    * Angular's `legacyOptionalChaining` compiler option: `a?.b` in a template
    * gives `null` for a missing `a`, not `undefined`. Default: as in ngtsc, `true`
-   * before Angular 22 and `false` since.
+   * before Angular 22, and since then the value in the tsconfig, else `false`.
    */
   legacyOptionalChaining?: boolean
 
@@ -450,7 +457,8 @@ export interface PluginOptions {
    * calls `ɵɵattachSourceLocations`, which puts a `data-ng-source-location`
    * attribute (`path@o:offset,l:line,c:column`) on every element. The call is not
    * dev-mode guarded, so it also runs in production builds. Full compilation and
-   * Angular 19.1+ only. Default: `false`, as in ngtsc.
+   * Angular 19.1+ only. Default: the value in the tsconfig (which ngtsc reads
+   * since Angular 22.1), else `false`.
    */
   enableTemplateSourceLocations?: boolean
 
@@ -484,24 +492,17 @@ export interface PluginOptions {
    * Files of these packages keep their partial declarations, so the app needs
    * the JIT compiler (`@angular/compiler` loaded at runtime) to use them.
    * `platformBrowserDynamic()`, which loads it, is not replaced by
-   * `platformBrowser()` then, nor in dev with an entry in
-   * `optimizeDeps.exclude`. A package that is compiled in full mode doesn't need
-   * the JIT compiler, but its NgModules then export nothing to the components of
-   * the app, as only the linker keeps that.
+   * `platformBrowser()` then. A package that is compiled in full mode doesn't
+   * need the JIT compiler, but its NgModules then export nothing to the
+   * components of the app, as only the linker keeps that.
    *
-   * For a third-party package, prefer `optimizeDeps.exclude`: in dev, the
-   * linker also skips packages listed there, matched by their node_modules or
-   * Yarn cache path only, and builds still link them. A workspace library
-   * listed in `optimizeDeps.exclude` (to keep it out of prebundling) is
-   * still linked.
+   * A package in Vite's `optimizeDeps.exclude` is still linked.
    *
    * Default: none.
    */
   linkerExclude?: string[]
 }
 
-// What the plugin adds to `optimizeDeps.exclude`.
-const OPTIMIZER_EXCLUDE = ['@angular/platform-server']
 // Match all TypeScript files - we'll filter by @Component/@Directive decorator in the handler
 const ANGULAR_TS_REGEX = /\.[cm]?tsx?$/
 const NODE_MODULES_REGEX = /(?:^|[\\/])node_modules[\\/]/
@@ -522,6 +523,8 @@ const EXPORT_NAME_REGEX = /\bexport\s*(?:\{|default\s+[\w$]+\s*(?:;|$))/m
 const IMPORT_REGEX = /\b(?:import|from)\b/
 const DERIVED_CLASS_REGEX = /\bclass\b[^{;]*\bextends\b/
 const TEMPLATE_REGEX = /\.html?$/
+// At-rules of Tailwind CSS, which it replaces.
+const TAILWIND_REGEX = /(?:^|[\s;{}])(@(?:apply|reference|theme|variant|tailwind))\b/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
@@ -533,22 +536,6 @@ const MODULE_CACHE_IDLE_MS = 250
 // How often a server loads the app again for changes that are not further apart than this.
 const MAX_SERVER_RELOADS = 5
 const SERVER_RELOADS_MS = 100
-
-// The `angularCompilerOptions` that are plugin options, too, and change what is compiled.
-const TSCONFIG_OPTIONS = [
-  'preserveWhitespaces',
-  'enableI18nLegacyMessageIdFormat',
-  'i18nPreserveWhitespaceForLegacyExtraction',
-  'i18nNormalizeLineEndingsInICUs',
-  'onlyExplicitDeferDependencyImports',
-  'forbidOrphanComponents',
-  'strictInjectionParameters',
-  'strictStandalone',
-  'compileNonExportedClasses',
-  'enableTemplateSourceLocations',
-  'legacyOptionalChaining',
-  'compilationMode',
-] as const
 
 // Marks the instance `dtsPlugin` adds to tsdown's cjs declaration pass.
 const TSDOWN_CJS_DTS = Symbol('oxc-angular:tsdown-cjs-dts')
@@ -905,19 +892,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     angularVersion: options.angularVersion,
     emitClassMetadata: options.emitClassMetadata ?? true,
     compilationMode: options.compilationMode ?? 'full',
-    preserveWhitespaces: options.preserveWhitespaces,
-    enableI18nLegacyMessageIdFormat: options.enableI18nLegacyMessageIdFormat ?? false,
-    i18nPreserveWhitespaceForLegacyExtraction:
-      options.i18nPreserveWhitespaceForLegacyExtraction ?? true,
-    i18nNormalizeLineEndingsInICUs: options.i18nNormalizeLineEndingsInICUs ?? false,
-    onlyExplicitDeferDependencyImports: options.onlyExplicitDeferDependencyImports ?? false,
-    forbidOrphanComponents: options.forbidOrphanComponents ?? false,
-    strictInjectionParameters: options.strictInjectionParameters ?? false,
-    strictStandalone: options.strictStandalone ?? false,
-    compileNonExportedClasses: options.compileNonExportedClasses ?? true,
-    legacyOptionalChaining: options.legacyOptionalChaining,
-    enableTemplateSourceLocations: options.enableTemplateSourceLocations ?? false,
   }
+
+  // What the output also depends on, from `options` and, once it is known, the tsconfig: see
+  // `readTsconfigOptions`.
+  let compilerOptions = outputOptions(options)
 
   // ngtsc makes output paths relative to its root dirs (`rootDir`, else the
   // working directory); `workspaceRoot` (the working directory by default)
@@ -1580,10 +1559,34 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const compiled = await (config === rolldownStyles.config
       ? rolldownStyles.compile(compile)
       : compile())
+    warnOfTailwind(compiled.code, stylePath, config)
     // Builds never start a cycle and `resourceCache` already serves their
     // repeat reads, so only the dev server keeps entries.
     if (watchMode && cycle === styleCycle) compiledStyles.set(key, compiled)
     return compiled
+  }
+
+  /**
+   * Warns once per file when the CSS of a component still has at-rules of
+   * Tailwind CSS. `@tailwindcss/vite`, which the docs of Tailwind name for Vite,
+   * gets the stylesheets that are modules of their own only.
+   */
+  function warnOfTailwind(css: string, stylePath: string, config: ResolvedConfig): void {
+    if (!TAILWIND_REGEX.test(css)) return
+    const [, atRule] = TAILWIND_REGEX.exec(css.replace(/\/\*[\s\S]*?\*\//g, '')) ?? []
+    if (!atRule) return
+    // An inline style has the path of its file, with the language after it.
+    const file = stylePath.replace(/(\.(?:[cm]?tsx?|html?))\.\w+$/, '$1')
+    const key = `${file}\0tailwind`
+    if (shared.warnings.has(key)) return
+    shared.warnings.add(key)
+    // Tests hand the hooks a partial config.
+    const logger = config.logger ?? console
+    logger.warn(
+      `[@oxc-angular/vite] ${file} still has ${atRule} after it was compiled, so browsers ignore ` +
+        'that rule. The styles of components do not go through other Vite plugins, such as ' +
+        '@tailwindcss/vite. Use the PostCSS plugin of Tailwind CSS instead (@tailwindcss/postcss).',
+    )
   }
 
   /**
@@ -2151,19 +2154,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       ...minifyOptionsFor(context),
       emitClassMetadata: pluginOptions.emitClassMetadata,
       compilationMode: pluginOptions.compilationMode,
-      preserveWhitespaces: pluginOptions.preserveWhitespaces,
-      enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
-      i18nPreserveWhitespaceForLegacyExtraction:
-        pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
-      i18nNormalizeLineEndingsInICUs: pluginOptions.i18nNormalizeLineEndingsInICUs,
-      onlyExplicitDeferDependencyImports: pluginOptions.onlyExplicitDeferDependencyImports,
-      forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
-      strictInjectionParameters: pluginOptions.strictInjectionParameters,
-      strictStandalone: pluginOptions.strictStandalone,
+      ...compilerOptions,
       ...templateCheckOptions,
-      compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
-      legacyOptionalChaining: pluginOptions.legacyOptionalChaining,
-      enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
       rootDirs: outputRootDirs(),
       useCaseSensitiveFileNames: useCaseSensitiveFileNames(),
       // Evaluate decorator metadata imported from other files the way
@@ -2423,8 +2415,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
    * The app's tsconfig, as an absolute path: the plugin's `tsconfig`, else
    * Vite's `tsconfig` (Vite 8.3+, from Vite's root), else the
    * `tsconfig.json` in Vite's root (the one Vite strips TypeScript with
-   * there) when that file exists. The compiler reads module aliases from it
-   * and `TSCONFIG_OPTIONS` are compared with it. Without a resolved Vite
+   * there) when that file exists. The compiler reads module aliases from it,
+   * and its `angularCompilerOptions` are used. Without a resolved Vite
    * config (plain Rolldown, tsdown), Rolldown's `tsconfig` stands for Vite's,
    * and `workspaceRoot` for the root.
    */
@@ -2494,7 +2486,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return undefined
   }
 
-  /** Where `checkAngularVersion` and `checkTsconfigOptions` report to: Vite's config, or like it. */
+  /** Where `checkAngularVersion` and `readTsconfigOptions` report to: Vite's config, or like it. */
   type CheckedConfig = Pick<ResolvedConfig, 'command'> & {
     inlineConfig?: object
     logger?: { warn: (message: string) => void; error: (message: string) => void }
@@ -2503,6 +2495,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   // The checks outside Vite. Once for a library, not in each build of a format of tsdown.
   function checkRolldownBuild(plugin: Rolldown.PluginContext): void {
     const warn = (message: string) => {
+      // Its main pass has said it.
+      if (tsdownCjsDtsPass) return
       const key = `${workspaceRoot}\0${message}`
       if (shared.warnings.has(key)) return
       shared.warnings.add(key)
@@ -2510,27 +2504,44 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     }
     const config: CheckedConfig = { command: 'build', logger: { warn, error: warn } }
     checkAngularVersion(config, workspaceRoot)
-    checkTsconfigOptions(config, appTsconfigPath(undefined))
+    readTsconfigOptions(config, appTsconfigPath(undefined))
   }
 
   /**
-   * Warn when Angular is too old, and when the declarations of a library have a
-   * version of Angular that was not found: the linker of an app reads its
-   * defaults from it, such as OnPush.
+   * Warn when Angular is too old or not the version that the option says, and
+   * when the declarations of a library have a version of Angular that was not
+   * found: the linker of an app reads its defaults from it, such as OnPush.
    */
   function checkAngularVersion(
     { command, logger = console, inlineConfig = {} }: CheckedConfig,
     root: string,
   ): void {
     const { compilationMode, angularVersion } = pluginOptions
+    const warnings: string[] = []
+    const text = ({ major, minor, patch }: AngularVersion) => `${major}.${minor}.${patch}`
+    // Most likely it is left over from an update. The linker would tell to update Angular.
+    const installed = options.angularVersion && installedAngularVersion(root)
+    if (
+      installed &&
+      angularVersion &&
+      (installed.major !== angularVersion.major || installed.minor !== angularVersion.minor)
+    ) {
+      warnings.push(
+        `the option angularVersion is ${text(angularVersion)}, but Angular ${text(installed)} is ` +
+          'installed. Remove the option from angular() in the Vite config: the plugin then takes ' +
+          'the version that is installed.',
+      )
+    }
     if (angularVersion && angularVersion.major < 19) {
-      if (previewOnly || warnedOfVersion.has(inlineConfig)) return
-      warnedOfVersion.add(inlineConfig)
-      const { major, minor, patch } = angularVersion
-      logger.warn(
-        `[@oxc-angular/vite] Angular ${major}.${minor}.${patch} is not supported: the plugin is for ` +
+      warnings.push(
+        `Angular ${text(angularVersion)} is not supported: the plugin is for ` +
           'Angular 19 and later. With an older version, the app may show nothing.',
       )
+    }
+    if (warnings.length > 0) {
+      if (previewOnly || warnedOfVersion.has(inlineConfig)) return
+      warnedOfVersion.add(inlineConfig)
+      for (const warning of warnings) logger.warn(`[@oxc-angular/vite] ${warning}`)
     }
     if (compilationMode !== 'partial' || command === 'serve' || angularVersion) return
     logger.warn(
@@ -2542,30 +2553,33 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
-   * Report what ngtsc does for the `angularCompilerOptions` themselves: a
-   * build fails, a dev server goes on, like `ng serve`. And warn when the
-   * tsconfig sets an option to another value than the plugin compiles with:
-   * the plugin does not apply the tsconfig's values, so its output (or its
-   * errors) would differ from `ng build`'s. Not in JIT mode, which does not
-   * use the options, nor for `vite preview`, which compiles nothing.
+   * Take the `angularCompilerOptions` of the tsconfig that `angular()` does not
+   * set, and report what ngtsc does for the options themselves: a build fails,
+   * a dev server goes on, like `ng serve`. And warn when both set an option, to
+   * other values: the output (or its errors) then differs from `ng build`'s.
+   * Not in JIT mode, which does not use the options, nor for `vite preview`,
+   * which compiles nothing.
    */
-  function checkTsconfigOptions(config: CheckedConfig, tsconfig: string | undefined): void {
+  function readTsconfigOptions(config: CheckedConfig, tsconfig: string | undefined): void {
     if (pluginOptions.jit || previewOnly) return
-    if (tsconfig === undefined) return
-    const fromTsconfig = readAngularCompilerOptions(tsconfig)
-    if (!fromTsconfig) return
+    // Also without a tsconfig: a build that watches may have had one before.
+    const all = (tsconfig !== undefined && readAngularCompilerOptions(tsconfig)) || {}
+    const { compilationMode, angularVersion } = pluginOptions
+    const fromTsconfig = tsconfigOutputOptions(all, angularVersion)
+    compilerOptions = outputOptions(options, fromTsconfig)
     const boolean = (value: unknown) => (typeof value === 'boolean' ? value : undefined)
     templateCheckOptions = {
-      strictTemplates: boolean(fromTsconfig.strictTemplates),
-      fullTemplateTypeCheck: boolean(fromTsconfig.fullTemplateTypeCheck),
+      strictTemplates: boolean(all.strictTemplates),
+      fullTemplateTypeCheck: boolean(all.fullTemplateTypeCheck),
     }
+    if (tsconfig === undefined) return
     const name = relative(rolldownBuild?.cwd ?? '.', tsconfig) || tsconfig
     // Tests hand the hook a partial config.
     const logger = config.logger ?? console
 
-    const { compilationMode, forbidOrphanComponents, angularVersion } = pluginOptions
+    const { forbidOrphanComponents } = compilerOptions
     const errors = angularOptionErrors(
-      { ...fromTsconfig, compilationMode, forbidOrphanComponents },
+      { ...all, compilationMode, forbidOrphanComponents },
       angularVersion,
     )
     if (errors.length > 0) {
@@ -2576,7 +2590,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       logger.error(`[@oxc-angular/vite] ${message}`)
     }
 
-    const deepReexports = deepReexportsWarning(fromTsconfig)
+    const deepReexports = deepReexportsWarning(all)
     if (deepReexports && compilationMode === 'partial' && config.command !== 'serve') {
       logger.warn(
         `[@oxc-angular/vite] ${name} sets angularCompilerOptions.generateDeepReexports to true. ` +
@@ -2584,38 +2598,28 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       )
     }
 
-    const used: Record<(typeof TSCONFIG_OPTIONS)[number], boolean | string> = {
-      preserveWhitespaces: pluginOptions.preserveWhitespaces ?? false,
-      enableI18nLegacyMessageIdFormat: pluginOptions.enableI18nLegacyMessageIdFormat,
-      i18nPreserveWhitespaceForLegacyExtraction:
-        pluginOptions.i18nPreserveWhitespaceForLegacyExtraction,
-      i18nNormalizeLineEndingsInICUs: pluginOptions.i18nNormalizeLineEndingsInICUs,
-      onlyExplicitDeferDependencyImports: pluginOptions.onlyExplicitDeferDependencyImports,
-      forbidOrphanComponents: pluginOptions.forbidOrphanComponents,
-      strictInjectionParameters: pluginOptions.strictInjectionParameters,
-      strictStandalone: pluginOptions.strictStandalone,
-      compileNonExportedClasses: pluginOptions.compileNonExportedClasses,
-      enableTemplateSourceLocations: pluginOptions.enableTemplateSourceLocations,
-      legacyOptionalChaining:
-        pluginOptions.legacyOptionalChaining ?? (pluginOptions.angularVersion?.major ?? 0) < 22,
-      compilationMode: pluginOptions.compilationMode,
-    }
-    for (const option of TSCONFIG_OPTIONS) {
-      const value = fromTsconfig[option]
-      if (option === 'compilationMode') {
-        // Tests and the dev server of a library compile it in full mode.
-        if (value !== 'partial' || config.command === 'serve') continue
-      } else if (typeof value !== 'boolean') {
-        continue
-      }
-      if (value === used[option]) continue
-      const suggested = typeof value === 'string' ? `'${value}'` : value
+    for (const [option, value] of Object.entries(fromTsconfig)) {
+      const used = compilerOptions[option as keyof typeof compilerOptions]
+      if (value === used) continue
       logger.warn(
         `[@oxc-angular/vite] ${name} sets angularCompilerOptions.${option} ` +
-          `to ${value}, but the plugin's ${option} option is ${used[option]}` +
-          `${options[option] === undefined ? ' (its default)' : ''}. ` +
-          `The plugin does not apply the tsconfig's value: this build uses ${used[option]}. ` +
-          `To align them, pass \`${option}: ${suggested}\` to angular() ` +
+          `to ${value}, but the plugin's ${option} option is ${used}, which this build uses. ` +
+          `Remove the option from angular() to use the value of the tsconfig ` +
+          `(or change the tsconfig).`,
+      )
+    }
+    // Not used, since the tests and the dev server of a library compile it in full mode.
+    if (
+      all.compilationMode === 'partial' &&
+      compilationMode !== 'partial' &&
+      config.command !== 'serve'
+    ) {
+      logger.warn(
+        `[@oxc-angular/vite] ${name} sets angularCompilerOptions.compilationMode ` +
+          `to partial, but the plugin's compilationMode option is ${compilationMode}` +
+          `${options.compilationMode === undefined ? ' (its default)' : ''}. ` +
+          `The plugin does not apply the tsconfig's value: this build uses ${compilationMode}. ` +
+          `To align them, pass \`compilationMode: 'partial'\` to angular() ` +
           `(or change the tsconfig).`,
       )
     }
@@ -2717,7 +2721,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         environments: Set<unknown>
       }
     | undefined
-  // Whether the next build has to compare the `angularCompilerOptions` again.
+  // Whether the next build has to read the `angularCompilerOptions` again.
   let hasNewAngularOptions = false
 
   /** Called when a build starts. */
@@ -2749,7 +2753,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     watch(state)
     if (stamp !== undefined) context.addWatchFile(stamp)
     if (hasNewAngularOptions) {
-      checkTsconfigOptions(resolvedConfig, appTsconfigPath(resolvedConfig))
+      readTsconfigOptions(resolvedConfig, appTsconfigPath(resolvedConfig))
       hasNewAngularOptions = false
     }
   }
@@ -3321,7 +3325,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
 
   // What the output of a file that `reasonsToCompile` finds nothing in depends on, besides its text.
   let outputKey: string | undefined
-  function outputKeyForVitest(environment: DevEnvironment): string {
+  function outputKeyForVitest(): string {
     if (outputKey === undefined) {
       const { resolution, transform } = appTsconfigState()
       outputKey = JSON.stringify([
@@ -3333,8 +3337,21 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         transform,
       ])
     }
-    // The libraries that stay partial, and with one of them each `platformBrowserDynamic()`.
-    return outputKey + JSON.stringify(environment.config.optimizeDeps.exclude)
+    return outputKey
+  }
+
+  /**
+   * Whether to turn on Vite's `resolve.tsconfigPaths` for `options.tsconfig`: the dev server and
+   * Vitest read no `paths` without it. A build does, through Rolldown's `tsconfig`, but only for what
+   * Vite has not found, while `ng build` prefers them to an installed package.
+   */
+  function resolvesPaths(command: 'build' | 'serve', viteVersion = ''): boolean {
+    // Vite 8.2 and older read the nearest `tsconfig.json`, which can have other `paths`.
+    const [major, minor] = viteVersion.split('.').map(Number)
+    const isOld = major < 8 || (major === 8 && minor < 3)
+    if (command === 'build' && isOld) return false
+    // Vite would load a declaration file as the module. esbuild, and so the CLI, passes over it.
+    return !readTsconfigState(resolve(options.tsconfig!)).hasPathToTypes
   }
 
   /**
@@ -3353,12 +3370,23 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             }
           : undefined
 
+        // Like the Angular CLI, which always sets it: Sass then says nothing of
+        // the deprecations in the stylesheets of packages.
+        const sassOptions = config.css?.preprocessorOptions
+        const quietDeps = Object.fromEntries(
+          (['scss', 'sass'] as const)
+            .filter((language) => sassOptions?.[language]?.quietDeps === undefined)
+            .map((language) => [language, { quietDeps: true }]),
+        )
+
         // An include wins over an exclude: keep the user's exclude.
-        const excludesCompiler = [
+        const excluded = [
           config.optimizeDeps?.exclude,
           config.environments?.client?.optimizeDeps?.exclude,
-        ].some((exclude) => exclude?.includes('@angular/compiler'))
+        ].flatMap((exclude) => exclude ?? [])
+        const include = (name: string) => (excluded.includes(name) ? [] : [name])
         return {
+          css: { preprocessorOptions: quietDeps },
           optimizeDeps: {
             // In JIT, every app module imports the compiler (through
             // `jitCompilerPlugin`), which the dependency scan cannot see.
@@ -3368,10 +3396,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             include: [
               'rxjs/operators',
               'rxjs',
-              ...(loadsJitCompiler && !excludesCompiler ? ['@angular/compiler'] : []),
+              ...(loadsJitCompiler ? include('@angular/compiler') : []),
+              // `@angular/platform-browser` is prebundled with it. An app that does
+              // not import it, too, would load it once more for a package that is
+              // not prebundled, and the page would stay empty.
+              ...(excluded.length > 0 ? include('@angular/common') : []),
             ],
-            // A copy: the hooks of other plugins may add to it.
-            exclude: [...OPTIMIZER_EXCLUDE],
+            exclude: ['@angular/platform-server'],
           },
           css: { lightningcss: lightningCssOptions(config.css?.lightningcss) },
           ...(options.tsconfig && {
@@ -3382,6 +3413,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             // Absolute: Vite resolves a relative path from its `root`, while
             // Rolldown and the compiler read it from the working directory.
             ...(config.tsconfig === undefined && { tsconfig: resolve(options.tsconfig) }),
+            ...(config.resolve?.tsconfigPaths === undefined &&
+              resolvesPaths(command, this.meta?.viteVersion) && {
+                resolve: { tsconfigPaths: true },
+              }),
             build: {
               rolldownOptions: {
                 tsconfig: options.tsconfig,
@@ -3402,7 +3437,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         }
         pluginOptions.angularVersion = angularVersionFor(config.root ?? workspaceRoot)
         checkAngularVersion(config, config.root ?? workspaceRoot)
-        checkTsconfigOptions(config, appTsconfigPath(config))
+        readTsconfigOptions(config, appTsconfigPath(config))
       },
       options(inputOptions) {
         if (!resolvedConfig) return startRolldownBuild(inputOptions, this.meta.watchMode)
@@ -3413,7 +3448,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       buildStart() {
         if (rolldownBuild) {
           rolldownStyles.startBuild()
-          if (!tsdownCjsDtsPass) checkRolldownBuild(this)
+          checkRolldownBuild(this)
         }
         clearModuleCache()
         renewImports?.()
@@ -4330,13 +4365,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       configureVitest({ vitest, ...context }: VitestPluginContextLike) {
         const defineCacheKeyGenerator =
           context.defineCacheKeyGenerator ?? context.experimental_defineCacheKeyGenerator
-        defineCacheKeyGenerator?.(({ environment, id, sourceCode }) => {
+        defineCacheKeyGenerator?.(({ id, sourceCode }) => {
           const isCompiled =
             ANGULAR_TS_REGEX.test(id) &&
             !NODE_MODULES_REGEX.test(id) &&
             !isDtsFile(id) &&
             reasonsToCompile(sourceCode).isCompiled
-          return !isCompiled && !JIT_STYLE_REGEX.test(id) && outputKeyForVitest(environment)
+          return !isCompiled && !JIT_STYLE_REGEX.test(id) && outputKeyForVitest()
         })
 
         const watcher = vitest.vite?.watcher
@@ -4761,7 +4796,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       pluginOptions.compilationMode !== 'partial' &&
       // These libraries need the compiler that `platformBrowserDynamic` brings.
       !options.linkerExclude?.length &&
-      bootstrapPlugin(scripts, OPTIMIZER_EXCLUDE),
+      bootstrapPlugin(scripts),
     fileEventsPlugin(),
     globPlugin(),
     dtsPlugin(),
@@ -4793,6 +4828,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       }),
     cspNoncePlugin(),
+    styleAssetsPlugin(),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,

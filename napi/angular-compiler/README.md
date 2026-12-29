@@ -40,8 +40,6 @@ export default defineConfig({
       tsconfig: 'tsconfig.app.json',
       // Type errors, those of templates too, in the terminal, over the page and in builds
       typeCheck: true,
-      // As in the tsconfig of `ng new`
-      strictInjectionParameters: true,
     }),
   ],
 })
@@ -84,7 +82,7 @@ section too.
 
 2. Remove `angularVersion` from `angular()` in the Vite config: the plugin takes the version that is installed.
    Many configs have `{ major: 21, minor: 0, patch: 0 }` from an old example. With Angular 22, that now stops the
-   dev server and the build with "requires Angular version 22.0.0 or newer".
+   dev server and the build with "requires Angular version 22.0.0 or newer", after a warning about the option.
 
 3. List the mistakes before you build, with the tsconfig of the app and the one of the specs:
 
@@ -121,9 +119,13 @@ Mistakes in classes come up mostly in spec and story files. No option turns the 
 | NG1010: a wrong value in a decorator (TS2345 in `oxc-ngc`)                                  | For example, write `@HostListener('click', ['$event'])`, not `'$event'`                                                                                                      |
 | `Failed to preprocess style`                                                                | Fix the Sass or Less. 0.0.x printed this too, but went on and shipped the source as CSS                                                                                      |
 | NG4002 to NG4005                                                                            | Fix `angularCompilerOptions` in the tsconfig. The message names the options                                                                                                  |
-| Warning: `tsconfig.json sets …, but the plugin's … option is …`                             | You can leave it: 0.0.x ignored the value too. To use it, give `angular()` the option of that name. That can change the output                                               |
+| NG2003: `No suitable injection token for parameter`                                         | The tsconfig has `strictInjectionParameters: true`, as `ng new` writes it, which 0.0.x ignored. Give the parameter a class as its type, or `@Inject(TOKEN)`                  |
+| Warning: `tsconfig.json sets …, but the plugin's … option is …`                             | The option in the Vite config counts. Remove it there to use the value of the tsconfig, as `ng build` does                                                                   |
 | `requires Angular version … or newer`                                                       | See step 2. If you did that, update Angular, or use an older version of the library                                                                                          |
 | In the browser: `JIT compiler unavailable` or `needs to be compiled using the JIT compiler` | The app compiles templates at run time, and `platformBrowserDynamic()` no longer loads the compiler. Make `import '@angular/compiler'` the first line of `src/main.ts`       |
+
+0.1.0 also uses the other `angularCompilerOptions` of the tsconfig, where 0.0.x only warned. Some change the output, such
+as `preserveWhitespaces`, `legacyOptionalChaining` and `enableI18nLegacyMessageIdFormat`: it is then the one of `ng build`.
 
 For NG6007 in specs, one test module takes the place of the NgModule in each test, and of `imports: [TestModule]`:
 
@@ -240,11 +242,8 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
          tsconfig: 'tsconfig.app.json',
          // Type errors, those of templates too: in the terminal, over the page, and as a failed build
          typeCheck: true,
-         strictInjectionParameters: true,
        }),
      ],
-     // `paths` and `baseUrl` of the tsconfig
-     resolve: { tsconfigPaths: true },
      server: { port: 4200 },
      // The folder of the CLI, so that a deployment finds the files
      build: { outDir: 'dist/shop/browser' },
@@ -296,7 +295,7 @@ An app with NgModules can get a third bigger, since all that an NgModule imports
 | `outputPath`                            | `build.outDir`. The CLI adds `browser` to it, Vite does not                                                                                                         |
 | `fileReplacements`                      | `angular({ fileReplacements })`. In `defineConfig(({ mode }) => ({ … }))`, `mode` is `production` in a build, `development` in the dev server, and `test` in Vitest |
 | `configurations`, `ng build -c staging` | `vite build --mode staging`                                                                                                                                         |
-| `define`                                | `define`                                                                                                                                                            |
+| `define`                                | `define`. If the app compiles templates at run time, it needs `ngJitMode: 'true'` there                                                                             |
 | `inlineStyleLanguage`                   | `angular({ inlineStylesExtension: 'scss' })`                                                                                                                        |
 | `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`                                                                                                                            |
 | `baseHref`                              | `<base href="%BASE_URL%" />` and `vite build --base=/shop/`                                                                                                         |
@@ -660,19 +659,23 @@ interface PluginOptions {
   // Project configuration
   // The app's tsconfig (relative to the working directory), also used by
   // Vite to strip TypeScript (its `tsconfig` option, Vite 8.3+), so
-  // `useDefineForClassFields: false` applies. Of its angularCompilerOptions,
-  // only strictTemplates and fullTemplateTypeCheck are applied (see above); see
-  // strictInjectionParameters and strictStandalone below. `typeCheck` reads
-  // the other checks too, such as extendedDiagnostics.
+  // `useDefineForClassFields: false` applies. Its angularCompilerOptions (also
+  // from the configs it extends) are used as by ngc and `ng build`, unless an
+  // option of the same name below is set: that wins, with a warning when the two
+  // differ. `compilationMode` is not read from there. The checks of templates,
+  // such as extendedDiagnostics, are for `typeCheck`.
   // What ngtsc reports for them (NG4002 to NG4005) fails the build.
   // The compiler reads values from other files (decorator metadata, const
   // enum members, base classes) through its `paths`, `baseUrl` and
   // `customConditions`, from the referenced project that includes the file
-  // when it only lists `references` (as ng new's tsconfig.json). For Vite to
-  // resolve the imports of the app through them, in dev and in Vitest, set
-  // its `resolve.tsconfigPaths: true`. Without
-  // this option: Vite's `tsconfig`, else tsconfig.json in Vite's root when
-  // it exists (Vite's own tsconfig is then left as it is)
+  // when it only lists `references` (as ng new's tsconfig.json). This option
+  // also turns on Vite's `resolve.tsconfigPaths`, unless the config sets it, so
+  // that the imports of the app are resolved through them in dev and in Vitest,
+  // too (before Vite 8.3, through the nearest tsconfig.json). It does not if an
+  // entry of `paths` ends in `.d.ts`, since Vite would load that file as the
+  // module: leave out the extension, and TypeScript still finds the types.
+  // Without this option: Vite's `tsconfig`, else tsconfig.json in Vite's root
+  // when it exists (Vite's own options are then left as they are)
   // The dev server restarts when a value that the output depends on changes in
   // that tsconfig, a config it extends or one it references: `paths`,
   // `customConditions`, `target`, `strict`, `angularCompilerOptions`, ...
@@ -686,7 +689,8 @@ interface PluginOptions {
   // Default: the working directory, or the `cwd` of a build without Vite
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
-  // (default: the installed @angular/core version, else latest)
+  // (default: the installed @angular/core version, else latest). Not needed for
+  // an app: the plugin warns when another version is installed
   angularVersion?: AngularVersion // { major, minor, patch, prerelease? }
 
   // 'partial' for a library build (default: 'full'), see "Library builds"
@@ -737,8 +741,11 @@ interface PluginOptions {
   // Template hook, applied during both the initial build and HMR
   templateTransform?: (content: string, filePath: string) => string
 
-  // Project-wide default (`angularCompilerOptions.preserveWhitespaces`);
-  // a component's own `preserveWhitespaces` wins (default: false)
+  // The options from here to `legacyOptionalChaining` are Angular compiler
+  // options of the same name. The default of each is its value in the tsconfig
+  // that `tsconfig` tells of, else the one named here.
+
+  // For components without a `preserveWhitespaces` of their own (default: false)
   preserveWhitespaces?: boolean
 
   // How the message IDs of translations are computed, see "i18n" below
@@ -746,12 +753,9 @@ interface PluginOptions {
   i18nPreserveWhitespaceForLegacyExtraction?: boolean // default: true
   i18nNormalizeLineEndingsInICUs?: boolean // default: false
 
-  // Angular compiler options of the same name (default: false). These values
-  // are used, not the tsconfig's: when angularCompilerOptions (also from the
-  // configs it extends) set another one, the plugin warns once per build or
-  // dev server start; set the plugin option to match. The tsconfig read:
-  // `tsconfig`, else Vite's `tsconfig`, else tsconfig.json in Vite's root
+  // Default of these: false
   forbidOrphanComponents?: boolean
+  // ngtsc reads it from the tsconfig since Angular 22.1
   enableTemplateSourceLocations?: boolean
   // NG2023 for a component, directive or pipe with `standalone: false`
   strictStandalone?: boolean
@@ -765,8 +769,10 @@ interface PluginOptions {
   // from a base class in this or another file (not from a .d.ts or node_modules)
   strictInjectionParameters?: boolean
   // `a?.b` in a template gives null for a missing `a`, not undefined
-  // (default: true before Angular 22, false since)
+  // (default: true before Angular 22, where ngtsc does not read it from the
+  // tsconfig, false since)
   legacyOptionalChaining?: boolean
+
   // Roots for ɵsetClassDebugInfo's filePath and source locations,
   // resolved against workspaceRoot (default: [workspaceRoot], like ngtsc)
   rootDirs?: string[]
@@ -777,12 +783,16 @@ interface PluginOptions {
   // Packages the linker leaves partial (`ɵɵngDeclare*`), in dev and builds,
   // matched by node_modules path or nearest package.json name: they need the
   // JIT compiler (@angular/compiler at runtime). A fully compiled one loses what
-  // its NgModules export, see "Components". For a third-party package in dev,
-  // prefer optimizeDeps.exclude (default: none). With an entry in either,
+  // its NgModules export, see "Components" (default: none). With an entry,
   // `platformBrowserDynamic()`, which loads that compiler, stays as it is.
+  // Packages in Vite's optimizeDeps.exclude are linked. If one imports a library
+  // that is in the app only through others, add that to optimizeDeps.include, or
+  // dev loads it twice (the plugin does so for @angular/common).
   linkerExclude?: string[]
 }
 ```
+
+Component styles go through Sass, Less and the PostCSS config, but not through other Vite plugins. So with Tailwind CSS, a stylesheet of a component that has `@apply` needs `@tailwindcss/postcss` in the PostCSS config: `@tailwindcss/vite` does not see it, and the plugin warns that the `@apply` is left.
 
 `minifyComponentStyles` resolves like this:
 
@@ -1446,6 +1456,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-jit-compiler`** - Serves the runtime compiler in JIT mode
 - **`vite-server`** - Sets up server environments (SSR)
 - **`vite-optimizer`** - Applies the Angular build optimizer to production builds
+- **`vite-style-assets`** - Keeps the files that component styles import out of the source maps of a build
 - **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
 - **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
 - **`vite-downlevel-async`** - Downlevels `async` for zone.js
@@ -1516,13 +1527,15 @@ Angular, and the types of `@angular/core` do not have it. A component that uses 
 - External message IDs
 - File-based naming
 
-- Legacy message IDs: `enableI18nLegacyMessageIdFormat: true` (also a Vite plugin option) makes
-  `$localize` messages carry them, for translation files keyed by legacy IDs. Off by default, as
-  in the `tsconfig.json` that `ng new` generates.
-- `i18nPreserveWhitespaceForLegacyExtraction: false` (also a Vite plugin option) computes message
-  IDs without insignificant whitespace, for translations extracted with that option.
-- `i18nNormalizeLineEndingsInICUs: true` (also a Vite plugin option) reads CRLF in the switch value
-  of an ICU of a `templateUrl` file as LF, for translations extracted with that option.
+- Legacy message IDs: `enableI18nLegacyMessageIdFormat: true` makes `$localize` messages carry them,
+  for translation files keyed by legacy IDs. Off by default, as in the `tsconfig.json` that `ng new`
+  generates. (`ngc` has them on when the tsconfig does not say.)
+- `i18nPreserveWhitespaceForLegacyExtraction: false` computes message IDs without insignificant
+  whitespace, for translations extracted with that option.
+- `i18nNormalizeLineEndingsInICUs: true` reads CRLF in the switch value of an ICU of a `templateUrl`
+  file as LF, for translations extracted with that option.
+
+The Vite plugin takes these three from the tsconfig, and has options of the same names.
 
 ## Platform Support
 

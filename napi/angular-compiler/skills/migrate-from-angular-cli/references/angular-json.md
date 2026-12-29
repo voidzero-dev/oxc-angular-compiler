@@ -96,7 +96,7 @@ build: {
 | `ng serve -c production` | `vite build && vite preview`. `vite --mode production` only takes the files of that mode |
 | `hmr: false` | Not `server.hmr: false`, which also stops the reloads. A plugin: `{ name: 'reload-only', apply: 'serve', handleHotUpdate({ server }) { server.ws.send({ type: 'full-reload' }); return [] } }` |
 | `liveReload: false` | `server: { hmr: false }` |
-| `prebundle.exclude` | `optimizeDeps: { exclude: ['pkg'] }`, never for a package with Angular classes: the page breaks |
+| `prebundle.exclude` | `optimizeDeps: { exclude: ['pkg'] }`. If `pkg` imports a library that is in the app only through other packages, add that to `optimizeDeps.include`, or dev loads it twice. For `@angular/common`, the plugin does it |
 | `poll`, `watch: false` | `server: { watch: { usePolling: true, interval: 300 } }`, `server: { watch: null }` (not compared) |
 
 In dev, Vite answers a URL that does not exist with `index.html` and 200. `ng serve` gives a 404 if the name has an
@@ -107,9 +107,9 @@ extension. So look at the content, not at the status, when you check an asset.
 <!-- prettier-ignore -->
 | tsconfig | Vite |
 | --- | --- |
-| `paths`, `baseUrl` | `resolve: { tsconfigPaths: true }` |
+| `paths`, `baseUrl` | Nothing, `angular()` with `tsconfig` turns on `resolve.tsconfigPaths`. Only an entry that ends in `.d.ts` has to lose the extension |
 | `strictTemplates`, `extendedDiagnostics`, `typeCheckHostBindings` | Nothing, `typeCheck` reads them |
-| Other `angularCompilerOptions` | `angular()` has options of the same name: `strictInjectionParameters`, `strictStandalone`, `forbidOrphanComponents`, `onlyExplicitDeferDependencyImports`, `preserveWhitespaces`, `compileNonExportedClasses`, `legacyOptionalChaining`, `enableTemplateSourceLocations`, `enableI18nLegacyMessageIdFormat`, `i18nPreserveWhitespaceForLegacyExtraction`, `i18nNormalizeLineEndingsInICUs`, `compilationMode`. The plugin warns if the tsconfig has another value |
+| Other `angularCompilerOptions` | Nothing, `angular()` uses them. Only `compilationMode` has to be an option of `angular()`, for a library |
 
 ## What has no equivalent
 
@@ -151,9 +151,8 @@ export default defineConfig(({ mode }) => ({
 ```
 
 `vite build` builds for production in every mode. `ng build -c development`, with `window.ng` and the messages of the
-development mode, is `NODE_ENV=development vite build --mode development --minify false --sourcemap`. The variable has
-to be there before Vite starts, or be set in the config, which works on Windows too. In a file `.env.development` it
-has no effect on Angular:
+development mode, is `NODE_ENV=development vite build --mode development --minify false --sourcemap`. The variable can
+also be in a file `.env.development`, or be set in the config, both of which work on Windows too:
 
 ```typescript
 export default defineConfig(({ mode }) => {
@@ -266,7 +265,7 @@ Vite reads `.postcssrc.json`, and not `postcss.config.json`: rename that file. F
 ```
 
 Do not go to `@tailwindcss/vite` if stylesheets of components use `@apply`: the plugin does not see them, and the
-`@apply` stays in the CSS without a message.
+`@apply` stays in the CSS, with a warning.
 
 The CLI finds a `tailwind.config.js` (Tailwind 3) without a PostCSS config, Vite does not. It needs a
 `.postcssrc.json` with `tailwindcss` and `autoprefixer` as plugins, and both packages. This was not tried.
@@ -362,7 +361,7 @@ fails, the output folder has only the public files.
 | Symptom | Cause and fix |
 | --- | --- |
 | `vite build --mode development` is minified, without `window.ng` | The mode does not change `NODE_ENV`: [configurations](#configurations) |
-| `needs to be compiled using the JIT compiler` in dev | A package with Angular classes is in `optimizeDeps.exclude`: take it out |
+| `NG0201: No provider found`, only in dev, for something that is provided | A library is loaded twice, see `prebundle.exclude` under [dev server](#dev-server) |
 | `Cannot use import statement outside a module` in dev | A web worker without `{ type: 'module' }`, see [build](#build) |
 | `JIT compiler unavailable`, in a web worker of a build | [Web workers](#web-workers) need plugins of their own |
 | The proxy answers with `index.html`, or the backend gets the old path | Globs and `pathRewrite` do nothing in Vite, without a word: [proxy](#proxy) |

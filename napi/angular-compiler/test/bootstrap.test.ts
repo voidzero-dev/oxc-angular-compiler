@@ -17,7 +17,7 @@ import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
-import { build, createServer, type DevEnvironment, type InlineConfig, type Rolldown } from 'vite'
+import { build, createServer, type InlineConfig, type Rolldown } from 'vite'
 import { afterAll, describe, expect, it } from 'vitest'
 import { startVitest } from 'vitest/node'
 
@@ -91,8 +91,8 @@ async function buildApp(root: string, options: PluginOptions = {}, config: Inlin
 }
 
 /**
- * The packages that the dev server prebundles before the first request, and what its environments
- * call in `main.ts`.
+ * The packages that the dev server prebundles before the first request, and what the client calls in
+ * `main.ts`.
  */
 async function serveApp(root: string, options: PluginOptions = {}, config: InlineConfig = {}) {
   const server = await createServer({
@@ -105,17 +105,13 @@ async function serveApp(root: string, options: PluginOptions = {}, config: Inlin
     plugins: [angular({ workspaceRoot: root, ...options }), config.plugins],
   })
   try {
-    const { client, ssr } = server.environments
+    const { client } = server.environments
     await client.depsOptimizer!.scanProcessing
     const { discovered, optimized } = client.depsOptimizer!.metadata
-    const functionOf = async (environment: DevEnvironment) => {
-      const { code } = (await environment.transformRequest('/src/main.ts'))!
-      return /\bplatformBrowser(?:Dynamic)?\b/.exec(code)?.[0]
-    }
+    const { code } = (await client.transformRequest('/src/main.ts'))!
     return {
       prebundled: Object.keys({ ...discovered, ...optimized }),
-      client: await functionOf(client),
-      ssr: await functionOf(ssr),
+      client: /\bplatformBrowser(?:Dynamic)?\b/.exec(code)?.[0],
     }
   } finally {
     await server.close()
@@ -320,11 +316,8 @@ export const app = () => platformBrowserDynamic().bootstrapModule(App);
   it.each<[string, PluginOptions, InlineConfig]>([
     ['', {}, {}],
     [' with an empty `linkerExclude`', { linkerExclude: [] }, {}],
-    [
-      ' with an `optimizeDeps.exclude` that says what the plugin does',
-      {},
-      { optimizeDeps: { exclude: ['@angular/platform-server'] } },
-    ],
+    // The linker takes that, too.
+    [' with a library in `optimizeDeps.exclude`', {}, { optimizeDeps: { exclude } }],
   ])(
     'is replaced in dev%s, and the other package prebundled from the start',
     async (_, options, config) => {
@@ -337,71 +330,11 @@ export const app = () => platformBrowserDynamic().bootstrapModule(App);
     60_000,
   )
 
-  // Such a library may need the compiler.
-  it.each<[string, PluginOptions, InlineConfig]>([
-    ['`linkerExclude`', { linkerExclude: exclude }, {}],
-    ['`optimizeDeps.exclude`', {}, { optimizeDeps: { exclude } }],
-    [
-      'the `optimizeDeps.exclude` that a later plugin sets for the environment',
-      {},
-      {
-        plugins: [
-          {
-            name: 'later',
-            enforce: 'post',
-            configEnvironment: (name) =>
-              name === 'client' ? { optimizeDeps: { exclude } } : undefined,
-          },
-        ],
-      },
-    ],
-    [
-      'the `optimizeDeps.exclude` that a later plugin adds to',
-      {},
-      {
-        plugins: [
-          {
-            name: 'later',
-            enforce: 'post',
-            config: ({ optimizeDeps }) => void optimizeDeps!.exclude!.push(...exclude),
-          },
-        ],
-      },
-    ],
-  ])(
-    'stays in dev with a library in %s',
-    async (_, options, config) => {
-      const root = createProject({ 'src/main.ts': MAIN })
-      const { prebundled, client } = await serveApp(root, options, config)
-      expect(prebundled).toContain(DYNAMIC)
-      expect(prebundled).not.toContain(BROWSER)
-      expect(client).toBe('platformBrowserDynamic')
-    },
-    60_000,
-  )
-
-  it('goes by the `optimizeDeps.exclude` of the environment that loads the file', async () => {
-    const serve = (name: string) =>
-      serveApp(
-        createProject({ 'src/main.ts': MAIN }),
-        {},
-        { environments: { [name]: { optimizeDeps: { exclude } } } },
-      )
-    expect(await serve('client')).toEqual({
-      prebundled: expect.arrayContaining([DYNAMIC]),
-      client: 'platformBrowserDynamic',
-      ssr: 'platformBrowser',
-    })
-    expect(await serve('ssr')).toEqual({
-      prebundled: expect.arrayContaining([BROWSER]),
-      client: 'platformBrowser',
-      ssr: 'platformBrowserDynamic',
-    })
-  }, 60_000)
-
-  it('is replaced in a build with `optimizeDeps.exclude`, which links all libraries', async () => {
+  it('stays in dev with a library in `linkerExclude`, which may need the compiler', async () => {
     const root = createProject({ 'src/main.ts': MAIN })
-    const { packages } = await buildApp(root, {}, { optimizeDeps: { exclude } })
-    expect(packages).toEqual([BROWSER])
+    const { prebundled, client } = await serveApp(root, { linkerExclude: exclude }, {})
+    expect(prebundled).toContain(DYNAMIC)
+    expect(prebundled).not.toContain(BROWSER)
+    expect(client).toBe('platformBrowserDynamic')
   }, 60_000)
 })

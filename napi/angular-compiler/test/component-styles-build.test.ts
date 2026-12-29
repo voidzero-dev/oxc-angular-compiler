@@ -16,7 +16,14 @@ import { dirname, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { runInThisContext } from 'node:vm'
 
-import { build, normalizePath, type InlineConfig, type Plugin, type Rolldown } from 'vite'
+import {
+  build,
+  createLogger,
+  normalizePath,
+  type InlineConfig,
+  type Plugin,
+  type Rolldown,
+} from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -660,6 +667,71 @@ RolldownError: NG1010: selector must be a string Value is of type 'number'.
   })
 })
 
+describe('component styles: warnings', () => {
+  /** What a build of `files` warns of. */
+  async function warnings(files: Record<string, string>, css?: InlineConfig['css']) {
+    const root = createProject(files)
+    const messages: string[] = []
+    const customLogger = createLogger('silent')
+    customLogger.warn = customLogger.warnOnce = (message) => void messages.push(message)
+    await build({ ...config(root, { inlineStylesExtension: 'scss' }), css, customLogger })
+    return messages
+  }
+
+  it('say nothing of the deprecations in packages, as in the Angular CLI', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.scss'"),
+      'a.scss': "@use 'old'; .a { top: 0 }",
+      'node_modules/old/package.json': JSON.stringify({ name: 'old', sass: './index.scss' }),
+      'node_modules/old/index.scss': "@import './part';",
+      'node_modules/old/_part.scss': '.part { top: 0 }',
+    }
+    /** The files with a deprecation. Sass has a logger of its own. */
+    const deprecations = async (style: string, options: { quietDeps?: boolean } = {}) => {
+      const messages: string[] = []
+      const logger = {
+        warn: (message: string, { span }: { span?: { url?: URL } }) => {
+          messages.push(`${/^Sass @import/.exec(message)} ${span?.url?.pathname.split('/').pop()}`)
+        },
+      }
+      await warnings(
+        { ...files, 'a.scss': style },
+        { preprocessorOptions: { scss: { logger, ...options } } },
+      )
+      return messages
+    }
+    expect(await deprecations(files['a.scss'])).toEqual([])
+    expect(await deprecations("@import 'old';")).toEqual(['Sass @import a.scss'])
+    expect(await deprecations(files['a.scss'], { quietDeps: false })).toEqual([
+      'Sass @import index.scss',
+    ])
+  })
+
+  // `@tailwindcss/vite` does not see them.
+  it('tell of at-rules of Tailwind CSS that nothing has compiled, once per file', async () => {
+    const files = {
+      'main.ts': `import './b'\n${component("styleUrls: ['./a.css'], styles: '.i { @apply flex; }'")}`,
+      'b.ts': component("styleUrls: ['./a.css', './c.css']"),
+      'a.css': "@reference 'tailwindcss'; .a { @apply underline; } .b { @apply flex; }",
+      'c.css': '/* @apply is not used */ .c::before { content: "me@theme.com" }',
+    }
+    const messages = await warnings(files)
+    const about = (file: string) => messages.filter((message) => message.includes(file))
+    expect(messages).toHaveLength(2)
+    expect(about('a.css still has @reference')).toHaveLength(1)
+    expect(about('main.ts still has @apply')).toHaveLength(1)
+    expect(messages[0]).toContain('@tailwindcss/postcss')
+
+    const tailwind = {
+      postcssPlugin: 'tailwind',
+      AtRule: (rule: { name: string; remove(): void }) => {
+        if (/^(?:apply|reference)$/.test(rule.name)) rule.remove()
+      },
+    }
+    expect(await warnings(files, { postcss: { plugins: [tailwind as never] } })).toEqual([])
+  })
+})
+
 describe('component styles: url()', () => {
   const LARGE = 'x'.repeat(5000)
   const SVG = `<svg xmlns="http://www.w3.org/2000/svg"><!--${LARGE}--></svg>`
@@ -681,7 +753,7 @@ describe('component styles: url()', () => {
     })
     const chunk = output.find((file) => file.type === 'chunk')!
     const assets = output.filter((file) => file.type === 'asset').map((file) => file.fileName)
-    return { code: chunk.code, assets }
+    return { code: chunk.code, map: chunk.map, assets }
   }
 
   it('emits the files next to the stylesheet that has the url()', async () => {
@@ -1014,6 +1086,27 @@ export class A {
     for (const url of inPage('/')) expect(await urls({}, {})).toContain(url)
     const noPublicDir = await urls({}, { base: '/app/', publicDir: false })
     for (const url of inPage('/')) expect(noPublicDir).toContain(url)
+  })
+
+  // The code of these modules has an id in it that goes by the order in which files are loaded.
+  it('has no imported file in the source map', async () => {
+    const files = {
+      'main.ts': component(
+        "styles: '.a { background: url(./a.svg), url(./a.svg#b), url(/logo.png) }'",
+      ),
+      'a.svg': SVG,
+      'public/logo.png': 'png',
+    }
+    for (const options of [{}, { emitClassMetadata: true }, { jit: true }]) {
+      const { map, assets } = await buildUrls(files, options, {
+        base: '/app/',
+        build: { sourcemap: true },
+      })
+      expect(assets.filter((file) => file.endsWith('.svg'))).toHaveLength(1)
+      expect(map!.sources.filter((source) => !source.endsWith('main.ts'))).toEqual([])
+      expect(map!.sourcesContent).toHaveLength(1)
+      expect(map!.sourcesContent![0]).toBe(files['main.ts'])
+    }
   })
 
   it('warns about a file that does not exist', async () => {
