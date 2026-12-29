@@ -6,6 +6,7 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 import { linkAngularPackage, type AngularVersion, type LinkResult } from '#binding'
 import type { DevEnvironment, EnvironmentModuleNode, Plugin, ViteDevServer } from 'vite'
 
+import { definedByUser } from './utils/angular-defines.js'
 import { describeDiagnostic } from './utils/diagnostic.js'
 import { readPackageJson } from './utils/package-json.js'
 import { readsSourcemap } from './utils/sourcemap.js'
@@ -496,6 +497,10 @@ export function angularLinkerPlugin({
                 ngJitMode: jit ? 'true' : 'false',
                 ngI18nClosureMode: 'false',
                 ...(command === 'serve' ? {} : { ngDevMode: 'false' }),
+                ...definedByUser(
+                  userConfig,
+                  userConfig.optimizeDeps?.rolldownOptions?.transform?.define,
+                ),
               },
             },
             plugins: [

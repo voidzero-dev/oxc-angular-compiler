@@ -151,9 +151,8 @@ export default defineConfig(({ mode }) => ({
 ```
 
 `vite build` builds for production in every mode. `ng build -c development`, with `window.ng` and the messages of the
-development mode, is `NODE_ENV=development vite build --mode development --minify false --sourcemap`. The variable has
-to be there before Vite starts, or be set in the config, which works on Windows too. In a file `.env.development` it
-has no effect on Angular:
+development mode, is `NODE_ENV=development vite build --mode development --minify false --sourcemap`. The variable can
+also be in a file `.env.development`, or be set in the config, both of which work on Windows too:
 
 ```typescript
 export default defineConfig(({ mode }) => {

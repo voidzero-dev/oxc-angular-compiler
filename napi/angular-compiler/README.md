@@ -301,7 +301,7 @@ An app with NgModules can get a third bigger, since all that an NgModule imports
 | `outputPath`                            | `build.outDir`. The CLI adds `browser` to it, Vite does not                                                                                                         |
 | `fileReplacements`                      | `angular({ fileReplacements })`. In `defineConfig(({ mode }) => ({ … }))`, `mode` is `production` in a build, `development` in the dev server, and `test` in Vitest |
 | `configurations`, `ng build -c staging` | `vite build --mode staging`                                                                                                                                         |
-| `define`                                | `define`                                                                                                                                                            |
+| `define`                                | `define`. If the app compiles templates at run time, it needs `ngJitMode: 'true'` there                                                                             |
 | `inlineStyleLanguage`                   | `angular({ inlineStylesExtension: 'scss' })`                                                                                                                        |
 | `stylePreprocessorOptions.includePaths` | `css.preprocessorOptions.scss.loadPaths`                                                                                                                            |
 | `baseHref`                              | `<base href="%BASE_URL%" />` and `vite build --base=/shop/`                                                                                                         |
