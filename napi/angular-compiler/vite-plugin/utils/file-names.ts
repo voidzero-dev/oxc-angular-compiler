@@ -13,6 +13,9 @@ interface Watcher {
   emit?(event: string, file: string): unknown
 }
 
+/** All that follow a watcher: each project of Vitest has a plugin of its own for the same one. */
+const followers = new WeakMap<Watcher, Set<FileNames>>()
+
 /** The same for all names of a file on a disk that ignores case. */
 function keyOf(file: string): string {
   // Those of macOS take an `é` of one character for one of two, too.
@@ -33,26 +36,29 @@ export class FileNames {
   /** For each directory, its name on the disk and those in it, by their keys. */
   readonly #directories = new Map<string, { path: string; names: Map<string, string> }>()
   #ignoresCase: boolean | undefined
-  #watcher: Watcher | undefined
   #root = ''
-  #isRepeating = false
 
   /** `ignoresCase` is only called when it matters. */
   constructor(private readonly ignoresCase: () => boolean) {}
 
   /** Has `watcher` tell of files by their names in the code. `root` is spelled as it spells it. */
   follow(watcher: Watcher, root: string): void {
-    if (watcher === this.#watcher) return
-    this.#watcher = watcher
     this.#root = normalizePath(root)
+    if (!this.#isCaseIgnored()) return
+    const known = followers.get(watcher)
+    if (known) return void known.add(this)
+    const all = new Set<FileNames>([this])
+    followers.set(watcher, all)
+    let isRepeating = false
     for (const event of ['change', 'add', 'unlink']) {
       watcher.on(event, (file) => {
-        if (this.#isRepeating) return
-        this.#isRepeating = true
+        if (isRepeating) return
+        isRepeating = true
         try {
-          for (const name of this.othersOf(file)) watcher.emit?.(event, name)
+          const others = new Set([...all].flatMap((names) => names.othersOf(file)))
+          for (const name of others) watcher.emit?.(event, name)
         } finally {
-          this.#isRepeating = false
+          isRepeating = false
         }
       })
     }

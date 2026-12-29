@@ -123,6 +123,9 @@ describe('FileNames', () => {
     const isIgnored = vi.fn(() => false)
     const names = new FileNames(isIgnored)
     expect(isIgnored).not.toHaveBeenCalled()
+    const watcher = new EventEmitter()
+    names.follow(watcher, path())
+    expect(watcher.eventNames()).toEqual([])
     for (const name of ['src/App.html', 'src/app.html']) {
       expect(names.add(path(name))).toBe(path(name))
       expect(names.onDisk(path(name))).toBe(path(name))
@@ -178,6 +181,24 @@ describe('FileNames', () => {
       ...events('change', 'App.html', 'APP.html'),
     ])
   })
+})
+
+// In Vitest, the plugin of each project follows the one watcher. If they answered each other, there
+// would be 669,025 events here.
+it('has a watcher tell of each name once, however many follow it', () => {
+  const path = createFiles({ 'app.html': '' })
+  const watcher = new EventEmitter()
+  const told: string[] = []
+  watcher.on('change', (file: string) => told.push(normalizePath(file)))
+  for (let i = 0; i < 8; i++) {
+    const names = new FileNames(() => true)
+    names.follow(watcher, path())
+    for (const name of ['app.html', i < 4 ? 'App.html' : 'APP.html']) names.add(path(name))
+  }
+  watcher.emit('change', path('app.html'))
+  const all = ['app.html', 'App.html', 'APP.html'].map((name) => normalizePath(path(name)))
+  expect(told).toEqual(all)
+  expect(watcher.listenerCount('change')).toBe(2)
 })
 
 const component = (name: string, metadata: string) => `import { Component } from '@angular/core'
