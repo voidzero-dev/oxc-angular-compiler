@@ -3605,7 +3605,16 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             const compilation = fileChanges.start()
             let hasFailed = false
             try {
-              const source = await readSource(resolvedId)
+              const source = await readSource(resolvedId).catch((error: NodeJS.ErrnoException) => {
+                if (error.code === 'ENOENT') return undefined
+                throw error
+              })
+              // Deleted, as when another branch is checked out. That is an event of its own. If the
+              // file is only gone for a moment, the pending entry is for the event after that.
+              if (source === undefined) {
+                send('')
+                return
+              }
               const dir = dirname(resolvedId)
 
               // One Rust call parses the file and compiles the class the way
