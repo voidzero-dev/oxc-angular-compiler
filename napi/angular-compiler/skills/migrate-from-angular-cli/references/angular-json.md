@@ -171,7 +171,8 @@ export default defineConfig(({ mode }) => {
 `{ "glob": "**/*", "input": "public" }` needs nothing: `public` is what Vite takes too. For one other folder whose
 files go to the root of the site there is `publicDir`.
 
-For everything else, `npm i -D vite-plugin-static-copy`. `stripBase` is the number of folders of `input`:
+For everything else, `npm i -D vite-plugin-static-copy`. `stripBase` is the number of folders of `input`, without a
+`../` at its start: 3 for `src: '../../libs/kit/assets/**/*'`:
 
 ```typescript
 import { viteStaticCopy } from 'vite-plugin-static-copy'
@@ -209,12 +210,12 @@ A string in `assets` keeps its path below `sourceRoot`: with `"sourceRoot": "src
 ## Scripts
 
 `scripts` are classic scripts, whose variables are global. This plugin makes one file of them, as the CLI does, which
-runs before the app, in dev and in a build. It does not minify them:
+runs before the app, in dev and in a build:
 
 ```typescript
 import { readFileSync } from 'node:fs'
 
-import type { Plugin, ResolvedConfig } from 'vite'
+import { minifySync, type Plugin, type ResolvedConfig } from 'vite'
 
 /** The `scripts` of angular.json: classic scripts, joined to one file that runs before the app. */
 const globalScripts = (files: string[]): Plugin => {
@@ -233,9 +234,15 @@ const globalScripts = (files: string[]): Plugin => {
       })
     },
     buildStart() {
-      if (config.command === 'build') {
-        this.emitFile({ type: 'asset', name: 'scripts.js', source: read() })
-      }
+      if (config.command !== 'build') return
+      // Global names stay as they are: the file is no module
+      const { code, errors } = minifySync('scripts.js', read())
+      if (errors.length) this.error(errors[0].codeframe ?? errors[0].message)
+      this.emitFile({
+        type: 'asset',
+        name: 'scripts.js',
+        source: config.build.minify ? code : read(),
+      })
     },
     transformIndexHtml: {
       order: 'post',
