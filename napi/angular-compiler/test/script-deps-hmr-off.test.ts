@@ -84,11 +84,11 @@ function edit(server: ViteDevServer, file: string, contents: string): Promise<vo
 }
 
 describe('a file the compiler read, with server.hmr false (Vitest)', () => {
-  // Vite's TypeScript transform after the plugin drops the `/* E.A */`
-  // comments and reformats the call.
+  // Vite's TypeScript transform after the plugin reformats the call, and before Vite 8.4 drops
+  // the `/* E.A */` comments.
   it.each([
-    ['a component', 'enum.component.ts', /v = 1;/, /v = 2;/],
-    ['an undecorated signal file', 'store.ts', /signal\(\s*1,/, /signal\(\s*2,/],
+    ['a component', 'enum.component.ts', /v = 1\b/, /v = 2\b/],
+    ['an undecorated signal file', 'store.ts', /signal\(\s*1\b/, /signal\(\s*2\b/],
   ])('re-transforms %s that inlined its const enum', async (_, reader, before, after) => {
     const root = tempRoot()
     const server = await startServer(root, false)

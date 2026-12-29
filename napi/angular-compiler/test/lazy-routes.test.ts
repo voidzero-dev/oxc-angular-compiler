@@ -50,7 +50,8 @@ const FILES = {
   'src/a.ts': `import { shared } from './shared.js'\nexport const A: string = shared('a')`,
   'src/dir/b.ts': `import { shared } from '../shared.js'\nexport const B: string = shared('b')`,
   'src/c.js': `import { initial } from './initial.js'\nexport const C = 'c' + initial`,
-  'src/initial.js': `export const initial = 'initial'`,
+  // With an effect, or the bundler would leave the import of `main.js` out.
+  'src/initial.js': `export const initial = 'initial'\nglobalThis.initial = initial`,
   'src/main.server.ts': MAIN,
 }
 

@@ -88,7 +88,9 @@ function evaluatedStyles(code: string): string[] {
     {},
     { has: () => true, get: (_, name) => (typeof name === 'string' ? '<asset>' : undefined) },
   )
-  return new Function('imports', `with (imports) { return ${styles} }`)(imports) as string[]
+  const values = new Function('imports', `with (imports) { return ${styles} }`)(imports) as string[]
+  // Since Vite 8.4, the bundler can put the URL of an asset right into the text.
+  return values.map((css) => css.replace(/\/assets\/[\w-]+\.\w+/g, '<asset>'))
 }
 
 /** Starts `vite build --watch` in `root`. */
@@ -814,8 +816,9 @@ export const _ngStyleAsset = __ngStyleAsset0;
       { build: { minify: false } },
     )
     expect(assets).toHaveLength(2)
-    expect(code).toMatch(/url\(\\"" \+ \w+ \+ "#icon\\"\)/)
-    expect(code).toMatch(/url\(\\"" \+ \w+ \+ "\?#iefix\\"\)/)
+    const [css] = evaluatedStyles(code)
+    expect(css).toContain('url("<asset>#icon")')
+    expect(css).toContain('url("<asset>?#iefix")')
   })
 
   it.each([true, false])('writes a fragment as it is (minify: %j)', async (minify) => {
