@@ -79,8 +79,7 @@ function createProject(
   const writeText = ({ file }: Component, text: string) =>
     write(file, file.endsWith('.html') ? text : `.a { content: '${text}' }`)
 
-  write('tsconfig.json', '{}')
-  for (const [name, { metadata, others = {} }] of Object.entries({ ...components, ...late })) {
+  const writeCode = (name: string, { metadata }: Component) =>
     write(
       `src/${name}.ts`,
       `import { Component } from '@angular/core'
@@ -89,12 +88,17 @@ export class A {}
 console.log(A)
 `,
     )
-    for (const [file, text] of Object.entries(others)) write(file, text)
+
+  write('tsconfig.json', '{}')
+  for (const [name, component] of Object.entries({ ...components, ...late })) {
+    writeCode(name, component)
+    for (const [file, text] of Object.entries(component.others ?? {})) write(file, text)
   }
   for (const component of Object.values(components)) writeText(component, 'old-text')
 
   return {
     root,
+    writeCode,
     rename: (from: string, to: string) => renameSync(join(root, from), join(root, to)),
     /** Writes the files until `code` has the new text of each, as a watcher can begin late. */
     edit: (
@@ -220,6 +224,26 @@ describe.each([
     await edit({ page: { metadata, file: 'src/Page.html' } }, 'new-text', code)
     await edit({ page: { metadata, file: 'src/Page.html' } }, 'last-text', code)
   })
+
+  // No watcher tells that the name is another one: that of macOS has an edit of the old one.
+  it('is followed outside of the root when its case was changed there and in the code', async () => {
+    const page = (name: string) => ({
+      page: {
+        metadata: `template: '', styleUrl: '../../shared/${name}.css'`,
+        file: `../shared/${name}.css`,
+      },
+    })
+    const { root, edit, rename, writeCode } = createProject(page('page'))
+    const code = await serve(root, jit)
+    expect(await code('page')).toContain('old-text')
+    // From here on, the watcher has begun.
+    await edit(page('page'), 'new-text', code)
+    rename('../shared/page.css', '../shared/Page.css')
+    writeCode('page', page('Page').page)
+    await edit(page('Page'), 'newer-text', code)
+    await edit(page('Page'), 'last-text', code)
+  })
+
   it.runIf(ignoresAccentForm)('is watched if the names only differ in an accent', async () => {
     const cafe = {
       template: { metadata: "templateUrl: './caf\u00e9.html'", file: 'src/cafe\u0301.html' },
