@@ -50,4 +50,13 @@ export class RootNames {
     }
     return file
   }
+
+  /** The other name of `file`, if it has two. */
+  other(file: string): string | undefined {
+    for (const [name, real] of this.#directories) {
+      if (file.startsWith(name)) return real + file.slice(name.length)
+      if (file.startsWith(real)) return name + file.slice(real.length)
+    }
+    return undefined
+  }
 }

@@ -995,6 +995,13 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     vitestRootWatcher?.add?.(file)
   }
 
+  // The same for a script file that the compiler read, by its name below the root: the watcher of the
+  // root may have it already, and would report each edit of it twice.
+  function watchScript(file: string, normalizedFile: string): void {
+    const name = rootNames?.byRoot(normalizedFile) ?? normalizedFile
+    watchFile(name === normalizedFile ? file : name, name)
+  }
+
   // For each component .ts file, the set of component class names declared
   // inside it. A file can legally have multiple @Component classes — Angular
   // emits per-component HMR updates and we mirror that here.
@@ -1094,12 +1101,15 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return normalized
   }
 
-  // Replace what `reader` was last recorded to read with `deps` (normalized).
+  // Replace what `reader` was last recorded to read with `deps` (normalized). A file with two names
+  // (see `RootNames`) is recorded by both: Vite and the watcher can have either.
   function recordScriptDeps(reader: string, deps: Iterable<string>): void {
     const fresh = new Set<string>()
     for (const normalizedDep of deps) {
+      const otherName = rootNames?.other(normalizedDep)
       if (
         normalizedDep === reader ||
+        otherName === reader ||
         !SCRIPT_REGEX.test(normalizedDep) ||
         directTemplateUrls.has(normalizedDep) ||
         directStyleUrls.has(normalizedDep)
@@ -1107,6 +1117,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         continue
       }
       fresh.add(normalizedDep)
+      if (otherName !== undefined) fresh.add(otherName)
     }
     for (const oldDep of readerScriptDeps.get(reader) ?? []) {
       if (fresh.has(oldDep)) continue
@@ -3803,7 +3814,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               addWatchFiles(this, readDeps)
             } else if (viteServer) {
               recordScriptDeps(id, readDeps.map(normalizeDep))
-              for (const dep of readDeps) watchFile(dep, normalizeDep(dep))
+              for (const dep of readDeps) watchScript(dep, normalizeDep(dep))
               addScriptDepEdges(id, (file) => this.addWatchFile(file))
             }
             const error = combineErrors(
@@ -4006,7 +4017,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               // A script file the compiler read is no resource: it has no
               // update of its own (see `scriptDepReaders`).
               if (!isStyle && !isTemplate && SCRIPT_REGEX.test(normalizedDep)) {
-                watchFile(dep, normalizedDep)
+                watchScript(dep, normalizedDep)
                 continue
               }
               // Track reverse mapping for HMR: resource → component
@@ -4269,6 +4280,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         }
       },
       async handleHotUpdate(ctx) {
+        if (isModuleByOtherName(ctx)) return ctx.modules
         // Before any branch, and with `liveReload` off too: whatever reload
         // follows must compile the files that read this one again.
         const { readers, servers } = dropCompiled(ctx.file, ctx.server)
@@ -4290,6 +4302,19 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         return modules
       },
     }
+  }
+
+  /**
+   * Whether the edited file has a module, but by its other name (see `RootNames`). Vite watches the
+   * file by the name of the module, so there is an event for that, too, which updates the page.
+   */
+  function isModuleByOtherName({ file, modules, server }: HmrContext): boolean {
+    const otherName = rootNames?.other(normalizePath(file))
+    return (
+      otherName !== undefined &&
+      modules.length === 0 &&
+      !!server.moduleGraph.getModulesByFile(otherName)?.size
+    )
   }
 
   /**
