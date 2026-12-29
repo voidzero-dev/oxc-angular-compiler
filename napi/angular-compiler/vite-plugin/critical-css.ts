@@ -364,8 +364,9 @@ function outDirFileName(href: string, base: string): string | undefined {
     if (!path.startsWith(base)) return undefined
     path = path.slice(base.length)
   }
-  path = posix.normalize(path)
-  if (path.startsWith('../') || path === '..' || path.startsWith('/')) return undefined
+  // The page is shown at the root, where no `..` leads out: with `base: './'`, that of
+  // `src/index.html` links `../assets/index.css`.
+  path = posix.normalize(`/${path}`).slice(1)
   try {
     return decodeURIComponent(path)
   } catch {

@@ -923,18 +923,22 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         order = ['client', 'ssr'],
         options = {},
         base = '/',
+        input,
       }: {
         builder?: boolean
         watch?: boolean | string[]
         order?: string[]
         options?: SsrManifestPluginOptions
         base?: string
+        /** The input of the client. */
+        input?: string | string[] | Record<string, string>
       } = {},
     ) {
       const plugin = ssrManifestPlugin(options) as any
       plugin.configResolved({ root, base })
+      const client = { build: { outDir: 'dist/client', rolldownOptions: { input } } }
       const environments = Object.fromEntries(
-        order.map((name) => [name, name === 'client' ? { build: { outDir: 'dist/client' } } : {}]),
+        order.map((name) => [name, name === 'client' ? client : {}]),
       )
       const warnings: string[] = []
       const watched: string[] = []
@@ -1488,6 +1492,86 @@ describe('SSR Manifest Generation (Issue #60)', () => {
             'do not hydrate.',
         ])
       }
+    })
+
+    describe('a page that is not index.html in the root', () => {
+      const htmlAsset = (fileName: string, source = BUILT) => ({
+        [fileName]: { type: 'asset', fileName, source },
+      })
+      const chunk = { 'index.js': { type: 'chunk', fileName: 'index.js' } }
+
+      it('is taken from the client bundle when it is the only one', async () => {
+        for (const watch of [false, true]) {
+          const build = app(tempRoot(), { builder: true, watch })
+          await build.clientStart()
+          await build.clientBundle({ ...chunk, ...htmlAsset('src/index.oxc.html') })
+          const [code] = await build.server(ENGINE)
+          expect(watch ? await build.render(code!) : code).toContain('/assets/index-abc.js')
+          expect(build.warnings).toEqual([])
+        }
+      })
+
+      it('is the HTML input of the client among other files', async () => {
+        for (const value of [
+          'src/app.html',
+          ['src/app.html', 'src/main.ts'],
+          { app: 'src/app.html' },
+        ]) {
+          const root = tempRoot()
+          const build = app(root, { builder: true, input: value })
+          await build.clientStart()
+          await build.clientBundle({
+            ...chunk,
+            ...htmlAsset('stats.html', 'stats'),
+            ...htmlAsset('src/app.html'),
+          })
+          const [code] = await build.server(ENGINE)
+          expect(code).toContain('/assets/index-abc.js')
+          expect(build.warnings).toEqual([])
+        }
+      })
+
+      it('is found in the client outDir of an earlier run, and in the source', async () => {
+        const root = tempRoot()
+        mkdirSync(join(root, 'dist/client/src'), { recursive: true })
+        // With `base: './'`, relative to the page.
+        const built = BUILT.replace(
+          '<head>',
+          '<head><link rel="stylesheet" href="../assets/index.css">',
+        )
+        writeFileSync(join(root, 'dist/client/src/app.html'), built)
+        mkdirSync(join(root, 'dist/client/assets'))
+        writeFileSync(join(root, 'dist/client/assets/index.css'), '.a{}')
+        const [code] = await app(root, { input: 'src/app.html', base: './' }).server(ENGINE)
+        expect(code).toContain('/assets/index-abc.js')
+        expect(await readApp(code!).assets['index.css'].text()).toBe('.a{}')
+
+        rmSync(join(root, 'dist'), { recursive: true, maxRetries: 5 })
+        mkdirSync(join(root, 'src'))
+        writeFileSync(join(root, 'src/app.html'), SOURCE.replace('main.ts', 'other.ts'))
+        const build = app(root, { input: join(root, 'src/app.html') })
+        const [source] = await build.server(ENGINE)
+        expect(source).toContain('/src/other.ts')
+        expect(build.warnings).toEqual([
+          expect.stringContaining(`embedding the source ${join(root, 'src/app.html')}`),
+        ])
+      })
+
+      it('is named by the warning when there are more', async () => {
+        const root = tempRoot()
+        rmSync(join(root, 'index.html'))
+        const hint =
+          'The client has the pages a.html, b/c.html: name the one of the app index.html.'
+        const build = app(root, { builder: true })
+        await build.clientStart()
+        await build.clientBundle({ ...htmlAsset('a.html'), ...htmlAsset('b/c.html') })
+        await build.server(ENGINE)
+        expect(build.warnings).toEqual([expect.stringContaining(hint)])
+
+        const apart = app(root, { input: ['a.html', 'b/c.html'] })
+        await apart.server(ENGINE)
+        expect(apart.warnings).toEqual([expect.stringContaining(hint)])
+      })
     })
 
     it('falls back to a minimal page without any index.html', async () => {

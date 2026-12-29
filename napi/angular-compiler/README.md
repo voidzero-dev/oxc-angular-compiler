@@ -826,6 +826,9 @@ The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` o
 the DOM types, such as `HTMLElement`. An app with `$localize` imports
 `@angular/localize/init` itself, in `src/server.ts` as in `src/main.ts`.
 
+The server renders into the page of the client: `index.html` in Vite's root, or the only
+HTML file in the client's `build.rolldownOptions.input`, such as `src/index.html`.
+
 ### `src/server.ts` in the dev server
 
 Like `ng serve`, `vite` renders the pages of the app with its server: the

@@ -34,6 +34,7 @@ import { hasVitestPlugin } from './angular-server-plugin.js'
 import {
   devAllowedHosts,
   devManifestCode,
+  devPage,
   devPolyfillsCode,
   ssrMiddleware,
 } from './angular-ssr-dev.js'
@@ -582,6 +583,13 @@ function sourceText(source: string | Uint8Array): string {
   return typeof source === 'string' ? source : Buffer.from(source).toString()
 }
 
+/** The HTML files of a client bundle. */
+function bundlePages(bundle: Rolldown.OutputBundle): Rolldown.OutputAsset[] {
+  return Object.values(bundle).filter(
+    (output) => output.type === 'asset' && output.fileName.endsWith('.html'),
+  ) as Rolldown.OutputAsset[]
+}
+
 /** All CSS files of a client bundle, as the Angular CLI takes all of its CSS output files. */
 function bundleCss(bundle: Rolldown.OutputBundle): CssFile[] {
   const files: CssFile[] = []
@@ -674,6 +682,30 @@ function clientOutDir(config: EnvironmentConfig): string | undefined {
   return outDir && resolve(config.root, outDir)
 }
 
+type ClientConfig = Pick<ResolvedConfig, 'root' | 'environments'>
+
+/** The HTML files that the client is built from, by the path that Vite gives them in its outDir. */
+function htmlInputs({ root, environments }: ClientConfig): string[] {
+  const input = environments?.client?.build?.rolldownOptions?.input
+  return (typeof input === 'string' ? [input] : Object.values(input ?? {}))
+    .filter((file) => file.endsWith('.html'))
+    .map((file) => normalizePath(relative(root, resolve(root, file))))
+}
+
+/** The page of the app: the only HTML input of the client, else `index.html`, which Vite takes. */
+function clientPageFile(config: ClientConfig): string {
+  const inputs = htmlInputs(config)
+  return inputs.length === 1 ? inputs[0] : 'index.html'
+}
+
+/** Says which pages the client has, when none of them is known to be the one of the app. */
+function manyPages(config: ClientConfig, built: string[]): string {
+  const pages = built.length ? built : htmlInputs(config)
+  return pages.length > 1 && !pages.includes('index.html')
+    ? ` The client has the pages ${pages.join(', ')}: name the one of the app index.html.`
+    : ''
+}
+
 /**
  * Fills in the `%NAME%` of index.html in the dev server, as Vite does for each page (its
  * `htmlEnvHook`): @angular/ssr reads the routes of the app before that, with the
@@ -696,66 +728,68 @@ function fillInEnv(page: string, { env, define }: ResolvedConfig): string {
 }
 
 /**
- * The page to embed when the client built none in this run: the client
- * outDir's index.html from an earlier run, the source index.html, or a
- * minimal page. `warning` says why the page may be wrong. `css` (with `base`,
- * Vite's `base`) also reads the CSS files that the built page links; the
- * other pages link no built CSS.
+ * The page to embed when the client built none in this run: the page in the
+ * client's outDir from an earlier run, the source page, or a minimal page.
+ * `warning` says why the page may be wrong. `css` (with `base`, Vite's `base`)
+ * also reads the CSS files that the built page links; the other pages link no
+ * built CSS. `built`: the pages that the client built, when it is none of them.
  */
 async function fallbackPage(
   config: EnvironmentConfig,
   builder: boolean,
   advice: string,
+  built: string[],
   css?: { base: string },
 ): Promise<{ page: string; warning?: string; css: CssFile[]; built?: boolean }> {
   // A client built by an earlier run. buildStart runs before Vite empties outDir.
   const clientDir = clientOutDir(config)
-  const builtPath = clientDir && join(clientDir, 'index.html')
-  if (builtPath) {
-    // Undefined: not built yet.
-    let page = await readFile(builtPath, 'utf-8').catch(() => undefined)
-    // An earlier server build prerendered `/` into it or removed it, and moved the client's page.
-    if (page === undefined || isPrerenderedPage(page)) {
-      const csrPath = join(clientDir, 'index.csr.html')
-      page = await readFile(csrPath, 'utf-8').then(withoutNgcm, () => undefined)
-      // That is an app shell, so the client's page is gone.
-      if (page !== undefined && isPrerenderedPage(page)) page = undefined
-    }
-    if (page !== undefined) {
+  const file = clientPageFile(config)
+  const builtPath = clientDir && join(clientDir, file)
+  if (clientDir) {
+    // An earlier server build may have prerendered `/` into index.html or removed it. It then moved
+    // the client's page to index.csr.html, unless the app shell is there.
+    for (const name of new Set([file, 'index.html', 'index.csr.html'])) {
+      const path = join(clientDir, name)
+      // Undefined: not built yet.
+      const page = await readFile(path, 'utf-8').catch(() => undefined)
+      if (page === undefined || isPrerenderedPage(page)) continue
       return {
-        page,
+        page: name === 'index.csr.html' ? withoutNgcm(page) : page,
         built: true,
         warning: builder
-          ? `${builtPath} comes from an earlier client build and may be stale.` + advice
+          ? `${path} comes from an earlier client build and may be stale.` + advice
           : undefined,
-        css: css ? await linkedCssFiles(pageText(page), dirname(builtPath), css.base) : [],
+        css: css ? await linkedCssFiles(pageText(page), clientDir, css.base) : [],
       }
     }
   }
 
-  const sourcePath = resolve(config.root, 'index.html')
+  const many = manyPages(config, built)
+  const sourcePath = resolve(config.root, file)
   try {
     const page = await readFile(sourcePath, 'utf-8')
     return {
       page,
       css: [],
       warning:
-        `built client index.html not found${builtPath ? ` at ${builtPath}` : ''}; ` +
+        `built client ${file} not found${builtPath ? ` at ${builtPath}` : ''}; ` +
         `embedding the source ${sourcePath}, so server- and client-rendered pages will load the source entry.` +
+        many +
         (builder
           ? advice
           : ' Build the client first (`vite build --app`) or set ' +
             '`environments.client.build.outDir`.'),
     }
   } catch {
-    // No index.html at all: a page with only the root element.
+    // No page at all: one with only the root element.
     return {
       page: MINIMAL_PAGE,
       css: [],
       warning:
-        `no index.html found at ${builtPath ? `${builtPath} or ` : ''}${sourcePath}; ` +
+        `no ${file} found at ${builtPath ? `${builtPath} or ` : ''}${sourcePath}; ` +
         'embedding a minimal page with no app scripts, so server-rendered pages do not hydrate ' +
         'and client-rendered pages stay blank.' +
+        many +
         (builder
           ? advice
           : ' Build the client first (`vite build --app`), add an index.html, or set ' +
@@ -791,8 +825,10 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   let indexHtmlContent: string | undefined
   // The client CSS for critical CSS, from the same build as indexHtmlContent.
   let indexCss: CssFile[] = []
-  // The client environment's built index.html, when it was built first in this run.
+  // The client environment's built page, when it was built first in this run.
   let clientIndexHtml: Rolldown.OutputAsset | undefined
+  // The HTML files that it built instead, when none is known to be the page of the app.
+  let clientOtherPages: string[] = []
   // The CSS files of that client bundle.
   let clientIndexCss: CssFile[] = []
   // What each server environment that is not watched may prerender.
@@ -954,13 +990,19 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           return
         }
         if (environment?.config.consumer !== 'client') return
-        const asset = bundle['index.html']
+        const isApp = isAppClient(environment)
+        let asset = bundle['index.html'] ?? bundle[clientPageFile(environment.config)]
+        if (!asset && isApp) {
+          const pages = bundlePages(bundle)
+          if (pages.length === 1) asset = pages[0]
+          clientOtherPages = pages.length > 1 ? pages.map(({ fileName }) => fileName) : []
+        }
         const css = asset?.type === 'asset' && inlineCriticalCss ? bundleCss(bundle) : []
         if (asset?.type === 'asset') {
           clientIndexHtml = asset
           clientIndexCss = css
         }
-        if (!isAppClient(environment)) return
+        if (!isApp) return
 
         if (asset?.type === 'asset') {
           clientPage = sourceText(asset.source)
@@ -1089,6 +1131,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           config,
           builder,
           advice,
+          clientOtherPages,
           inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
         )
         indexHtmlContent = fallback.page
@@ -1198,20 +1241,23 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
         const warn = (message: string) => this.warn(message)
         if (devServer) {
-          const file = resolve(resolvedConfig.root, 'index.html')
+          const name = clientPageFile(resolvedConfig)
+          const url = `/${encodeURI(name)}`
+          const file = resolve(resolvedConfig.root, name)
           this.addWatchFile(normalizePath(file))
           let page = MINIMAL_PAGE
           try {
-            page = fillInEnv(await readFile(file, 'utf-8'), resolvedConfig)
+            page = devPage(fillInEnv(await readFile(file, 'utf-8'), resolvedConfig), file, url)
           } catch {
             warn(
-              `no index.html found at ${file}; rendering into a minimal page with no app scripts.`,
+              `no ${name} found at ${file}; rendering into a minimal page with no app scripts.` +
+                manyPages(resolvedConfig, []),
             )
           }
           // Another process or thread runs the server, so the hook of
           // devManifestCode does not reach Vite.
           if (!isRunnableDevEnvironment(devServer.environments[this.environment.name])) {
-            page = await devServer.transformIndexHtml('/index.html', page)
+            page = await devServer.transformIndexHtml(url, page)
           }
           return (
             generateAppManifestCode({
@@ -1224,7 +1270,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
               basePath: baseHref,
               allowedHosts: devAllowedHosts(devServer),
             }) +
-            devManifestCode(DEV_SERVER, devServer)
+            devManifestCode(DEV_SERVER, devServer, url)
           )
         }
 
@@ -1295,7 +1341,8 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           return giveUp(
             `it found no page of a client build${clientDir ? ` in ${clientDir}` : ''}. Build the ` +
               'client first (`vite build --app`, with `client` first in `environments`), or set ' +
-              '`environments.client.build.outDir`.',
+              '`environments.client.build.outDir`.' +
+              manyPages(environment.config, clientOtherPages),
           )
         }
         if (output.format !== 'es') {
@@ -1392,6 +1439,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             environment.config,
             true,
             '',
+            clientOtherPages,
             inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
           ))
         } else if (round?.failed) {

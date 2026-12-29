@@ -7,9 +7,10 @@
  * `transformIndexHtml`, so it has Vite's client and what plugins add.
  */
 
+import { existsSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import type { IncomingMessage, ServerResponse } from 'node:http'
-import { relative, resolve } from 'node:path'
+import { dirname, relative, resolve } from 'node:path'
 
 import {
   type Connect,
@@ -19,6 +20,8 @@ import {
   type RunnableDevEnvironment,
   type ViteDevServer,
 } from 'vite'
+
+import { forEachStartTag } from './html-body-tag.js'
 
 type Next = (error?: unknown) => void
 type NodeHandler = (req: IncomingMessage, res: ServerResponse, next: Next) => unknown
@@ -30,8 +33,39 @@ interface AngularSsrNode {
   writeResponseToNodeResponse: (response: Response, res: ServerResponse) => Promise<void>
 }
 
+/**
+ * The page of `file`, which has the URL `url`, to be shown at every route. The URLs of the files
+ * next to a page in a directory such as `src/` are relative to it, as in the build. Vite sees to
+ * those of `/index.html`.
+ */
+export function devPage(page: string, file: string, url: string): string {
+  const directory = url.slice(0, url.lastIndexOf('/') + 1)
+  if (directory === '/') return page
+  const html = page.replace(/\r\n?/g, '\n')
+  let result = ''
+  let end = 0
+  forEachStartTag(html, (tag) => {
+    if (tag.name === 'base' || tag.name === 'a') return
+    const text = html
+      .slice(tag.start, tag.end)
+      .replace(/(\s(?:src|href)\s*=\s*["']?)([^\s"'>]+)/gi, (attribute, name, value: string) =>
+        !/^(?:[a-z][a-z\d+.-]*:|[/#?])/i.test(value) &&
+        existsSync(resolve(dirname(file), value.split(/[?#]/, 1)[0]))
+          ? name + directory + value
+          : attribute,
+      )
+    result += html.slice(end, tag.start) + text
+    end = tag.end
+  })
+  return result + html.slice(end)
+}
+
 /** The JavaScript that the manifest module runs in the dev server, after it sets the manifests. */
-export function devManifestCode(serverKey: string, { config }: ViteDevServer): string {
+export function devManifestCode(
+  serverKey: string,
+  { config }: ViteDevServer,
+  pageUrl: string,
+): string {
   // The manifest module runs again when the app or its page changes, and
   // @angular/ssr may not (an external package): it keeps the app it created, and
   // its hooks.
@@ -45,7 +79,7 @@ if (!__oxc_hooks.__oxc_transform) {
   __oxc_hooks.on('html:transform:pre', (context) => __oxc_hooks.__oxc_transform(context));
 }
 __oxc_hooks.__oxc_transform = async ({ html, url }) =>
-  (await globalThis.${serverKey}?.transformIndexHtml('/index.html', html, url.pathname + url.search)) ?? html;
+  (await globalThis.${serverKey}?.transformIndexHtml(${JSON.stringify(pageUrl)}, html, url.pathname + url.search)) ?? html;
 `
 }
 
