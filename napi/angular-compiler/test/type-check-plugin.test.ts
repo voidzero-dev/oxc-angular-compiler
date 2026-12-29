@@ -1297,9 +1297,11 @@ describe('dev server', () => {
   })
 
   it('watches the files outside of the root', async () => {
-    const project = createFakeProject({ files: ['src/app.ts', 'lib/a.ts', 'lib/b.ts'] })
+    // The first check could end before the watcher is spied on.
+    const project = createFakeProject({ wait: true })
     const { server, log, change, open } = await start(project, {}, { root: project.path('src') })
     const add = vi.spyOn(server.watcher, 'add')
+    project.setResult({ files: ['src/app.ts', 'lib/a.ts', 'lib/b.ts'] })
     const page = await open()
     await page.shows(null)
     const files = ['lib/a.ts', 'lib/b.ts'].map(project.path)
