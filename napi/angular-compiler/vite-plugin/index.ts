@@ -2501,23 +2501,40 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
-   * Warn when Angular is too old, and when the declarations of a library have a
-   * version of Angular that was not found: the linker of an app reads its
-   * defaults from it, such as OnPush.
+   * Warn when Angular is too old or not the version that the option says, and
+   * when the declarations of a library have a version of Angular that was not
+   * found: the linker of an app reads its defaults from it, such as OnPush.
    */
   function checkAngularVersion(
     { command, logger = console, inlineConfig = {} }: CheckedConfig,
     root: string,
   ): void {
     const { compilationMode, angularVersion } = pluginOptions
+    const warnings: string[] = []
+    const text = ({ major, minor, patch }: AngularVersion) => `${major}.${minor}.${patch}`
+    // Most likely it is left over from an update. The linker would tell to update Angular.
+    const installed = options.angularVersion && installedAngularVersion(root)
+    if (
+      installed &&
+      angularVersion &&
+      (installed.major !== angularVersion.major || installed.minor !== angularVersion.minor)
+    ) {
+      warnings.push(
+        `the option angularVersion is ${text(angularVersion)}, but Angular ${text(installed)} is ` +
+          'installed. Remove the option from angular() in the Vite config: the plugin then takes ' +
+          'the version that is installed.',
+      )
+    }
     if (angularVersion && angularVersion.major < 19) {
-      if (previewOnly || warnedOfVersion.has(inlineConfig)) return
-      warnedOfVersion.add(inlineConfig)
-      const { major, minor, patch } = angularVersion
-      logger.warn(
-        `[@oxc-angular/vite] Angular ${major}.${minor}.${patch} is not supported: the plugin is for ` +
+      warnings.push(
+        `Angular ${text(angularVersion)} is not supported: the plugin is for ` +
           'Angular 19 and later. With an older version, the app may show nothing.',
       )
+    }
+    if (warnings.length > 0) {
+      if (previewOnly || warnedOfVersion.has(inlineConfig)) return
+      warnedOfVersion.add(inlineConfig)
+      for (const warning of warnings) logger.warn(`[@oxc-angular/vite] ${warning}`)
     }
     if (compilationMode !== 'partial' || command === 'serve' || angularVersion) return
     logger.warn(

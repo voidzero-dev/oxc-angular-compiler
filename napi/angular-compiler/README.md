@@ -84,7 +84,7 @@ section too.
 
 2. Remove `angularVersion` from `angular()` in the Vite config: the plugin takes the version that is installed.
    Many configs have `{ major: 21, minor: 0, patch: 0 }` from an old example. With Angular 22, that now stops the
-   dev server and the build with "requires Angular version 22.0.0 or newer".
+   dev server and the build with "requires Angular version 22.0.0 or newer", after a warning about the option.
 
 3. List the mistakes before you build, with the tsconfig of the app and the one of the specs:
 
@@ -688,7 +688,8 @@ interface PluginOptions {
   // Default: the working directory, or the `cwd` of a build without Vite
   workspaceRoot?: string
   // Application's Angular version, used for app code and linked libraries
-  // (default: the installed @angular/core version, else latest)
+  // (default: the installed @angular/core version, else latest). Not needed for
+  // an app: the plugin warns when another version is installed
   angularVersion?: AngularVersion // { major, minor, patch, prerelease? }
 
   // 'partial' for a library build (default: 'full'), see "Library builds"
