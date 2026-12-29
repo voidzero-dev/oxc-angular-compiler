@@ -756,7 +756,12 @@ function htmlInputs({ root, environments }: ClientConfig): string[] {
   const input = environments?.client?.build?.rolldownOptions?.input
   return (typeof input === 'string' ? [input] : Object.values(input ?? {}))
     .filter((file) => file.endsWith('.html'))
-    .map((file) => normalizePath(relative(root, resolve(root, file))))
+    .map((file) => {
+      // Vite looks for `/index.html` in the root first.
+      const inRoot = join(root, file)
+      const path = file.startsWith('/') && existsSync(inRoot) ? inRoot : resolve(root, file)
+      return normalizePath(relative(root, path))
+    })
 }
 
 /** The page of the app: the only HTML input of the client, else `index.html`, which Vite takes. */

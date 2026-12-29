@@ -1564,8 +1564,11 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           'src/app.html',
           ['src/app.html', 'src/main.ts'],
           { app: 'src/app.html' },
+          '/src/app.html',
         ]) {
           const root = tempRoot()
+          mkdirSync(join(root, 'src'))
+          writeFileSync(join(root, 'src/app.html'), SOURCE)
           const build = app(root, { builder: true, input: value })
           await build.clientStart()
           await build.clientBundle({

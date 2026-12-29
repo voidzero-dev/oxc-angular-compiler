@@ -180,6 +180,30 @@ describe('src/server.ts in the dev server', () => {
     await vi.waitFor(async () => expect((await get(url)).text).toContain('class="changed"'), 10_000)
   })
 
+  it('finds an HTML input that starts at the root, as Vite does', async () => {
+    const root = project({
+      ...FILES,
+      'src/app.html': PAGE.replace('class="b"', 'class="app"'),
+    })
+    const absolute = normalizePath(join(root, 'src/app.html'))
+    for (const [input, text] of [
+      ['/index.html', 'class="b"'],
+      [{ main: '/src/app.html' }, 'class="app"'],
+      [absolute, 'class="app"'],
+    ] as const) {
+      const { url, warnings } = await start(root, {
+        environments: {
+          client: { build: { rolldownOptions: { input } } },
+          ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+        },
+      })
+      const { text: page } = await get(url)
+      expect(page).toContain(text)
+      expect(page).toContain('src="/main.js"')
+      expect(warnings).toEqual([])
+    }
+  })
+
   it('renders with the changed files', async () => {
     const root = project(FILES)
     const { url, vite } = await start(root)
