@@ -94,6 +94,7 @@ import { readPackageJson } from './utils/package-json.js'
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
 import { RolldownStyles } from './utils/rolldown-styles.js'
+import { RootNames } from './utils/root-names.js'
 import { SharedRuns } from './utils/shared-runs.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
@@ -957,6 +958,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   let resolvedConfig: ResolvedConfig
+  // If the root of that is not spelled like its real path.
+  let rootNames: RootNames | undefined
   // A build outside Vite (plain Rolldown, tsdown), which calls no hook of Vite.
   let rolldownBuild: RolldownBuild | undefined
   const { styleConfigs } = shared
@@ -2368,6 +2371,21 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     return statSync(rootTsconfig, { throwIfNoEntry: false })?.isFile() ? rootTsconfig : undefined
   }
 
+  /**
+   * Vite names a module by its own `tsconfig` if the `paths` of that lead to it, and by the root if a
+   * relative import does. `config` made the `tsconfig` from the working directory, which can be typed
+   * in another case than the root has: such a file would be two modules.
+   */
+  function nameTsconfigByRoot(config: { tsconfig?: string }): void {
+    const { tsconfig } = config
+    if (!tsconfig || !options.tsconfig || tsconfig !== normalizePath(resolve(options.tsconfig)))
+      return
+    const real = normalizePath(realPathOrSelf(tsconfig))
+    const name = rootNames?.byRoot(real) ?? real
+    // Else one of them is behind a link, and `paths` can lead to other files from there.
+    if (name.toLowerCase() === tsconfig.toLowerCase()) config.tsconfig = name
+  }
+
   // `appTsconfigPath` for the config it was last found with: once per
   // build or dev server start, not once per transform. Not kept when none
   // was found: a root `tsconfig.json` created later is used from the next
@@ -3292,6 +3310,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       },
       configResolved(config) {
         resolvedConfig = config
+        rootNames = RootNames.of(config.root ?? workspaceRoot)
+        nameTsconfigByRoot(config)
         isFirstBuild = true
         const cssPlugin = cssPluginOf(config)
         if (cssPlugin && !styleConfigs.has(cssPlugin)) styleConfigs.set(cssPlugin, config)

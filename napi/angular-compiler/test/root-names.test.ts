@@ -9,17 +9,27 @@ import {
   realpathSync,
   renameSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { basename, dirname, join } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
-import { build, createServer, type HotPayload, type InlineConfig, type Rolldown } from 'vite'
+import {
+  build,
+  createServer,
+  normalizePath,
+  resolveConfig,
+  type HotPayload,
+  type InlineConfig,
+  type Rolldown,
+} from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular } from '../vite-plugin/index.js'
 import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
+import { RootNames } from '../vite-plugin/utils/root-names.js'
 
 vi.setConfig({ testTimeout: 60_000 })
 
@@ -108,6 +118,103 @@ export const isSame = byAlias === Store;
       const root = project(files)
       expect(await modulesOf({ root }, join(write(root), 'tsconfig.json'))).toEqual(one)
     })
+  })
+})
+
+describe('the tsconfig that Vite gets', () => {
+  /** That for the option `tsconfig`, if there is a tsconfig in `App` and in none of the links to it. */
+  async function setUp() {
+    const path = project({ 'App/tsconfig.json': '{}' })
+    const link = (name: string) => {
+      symlinkSync(join(path, 'App'), join(path, name), 'junction')
+      return normalizePath(join(path, name))
+    }
+    const tsconfigOf = async (root: string, tsconfig: string, config: InlineConfig = {}) => {
+      const plugins = [angular({ tsconfig })]
+      const inline = { root, configFile: false as const, plugins, ...config }
+      return (await resolveConfig(inline, 'serve')).tsconfig
+    }
+    return { real: normalizePath(join(path, 'App')), link, tsconfigOf }
+  }
+
+  // The link gives the directory two names, as each one has on a disk that ignores the case.
+  it.skipIf(ignoresCase)('has the name of the root if they differ by case only', async () => {
+    const { real, link, tsconfigOf } = await setUp()
+    const other = link('app')
+    expect(await tsconfigOf(real, `${other}/tsconfig.json`)).toBe(`${real}/tsconfig.json`)
+    const resolve = { preserveSymlinks: true }
+    expect(await tsconfigOf(other, `${real}/tsconfig.json`, { resolve })).toBe(
+      `${other}/tsconfig.json`,
+    )
+    const cwd = vi.spyOn(process, 'cwd').mockReturnValue(other)
+    cleanups.push(() => cwd.mockRestore())
+    expect(await tsconfigOf(real, './tsconfig.json')).toBe(`${real}/tsconfig.json`)
+  })
+
+  it('keeps its name behind a link, and if there is none', async () => {
+    const { real, link, tsconfigOf } = await setUp()
+    const other = link('link')
+    for (const tsconfig of [`${other}/tsconfig.json`, `${real}/none.json`]) {
+      expect(await tsconfigOf(real, tsconfig)).toBe(tsconfig)
+    }
+    const resolve = { preserveSymlinks: true }
+    const tsconfig = `${real}/tsconfig.json`
+    expect(await tsconfigOf(other, tsconfig, { resolve })).toBe(tsconfig)
+  })
+})
+
+describe('RootNames', () => {
+  /** With `root` for the directory `real`, where only the names that differ have another real path. */
+  const namesOf = (root: string, real: string) => {
+    const depth = (path: string) => path.split('/').filter(Boolean).length
+    const parts = real.split('/')
+    const first = real.startsWith('/') ? 1 : 0
+    return RootNames.of(root, (path) => parts.slice(0, depth(path) + first).join('/') || '/')
+  }
+
+  it('are none if the root is a real path', () => {
+    expect(namesOf('/home/App', '/home/App')).toBeUndefined()
+    expect(namesOf('/', '/')).toBeUndefined()
+    expect(namesOf('C:/', 'C:')).toBeUndefined()
+  })
+
+  it('are those of all files below a directory that is in another case', () => {
+    const names = namesOf('c:/Work/mono/apps/app', 'C:/Work/Mono/apps/App')!
+    for (const [real, name] of [
+      ['C:/Work/Mono/apps/App/a.ts', 'c:/Work/mono/apps/app/a.ts'],
+      ['C:/Work/Mono/apps/App2/a.ts', 'c:/Work/mono/apps/App2/a.ts'],
+      ['C:/Work/Mono/libs/b.ts', 'c:/Work/mono/libs/b.ts'],
+      ['C:/Other/c.ts', 'c:/Other/c.ts'],
+    ]) {
+      expect(names.byRoot(real)).toBe(name)
+      expect(names.byRoot(name)).toBe(name)
+    }
+    expect(names.byRoot('D:/d.ts')).toBe('D:/d.ts')
+  })
+
+  it('are those of the files behind a link', () => {
+    const names = namesOf('/home/link/apps/app', '/home/Mono/apps/app')!
+    expect(names.byRoot('/home/Mono/apps/app/a.ts')).toBe('/home/link/apps/app/a.ts')
+    expect(names.byRoot('/home/Mono/libs/b.ts')).toBe('/home/link/libs/b.ts')
+    expect(names.byRoot('/home/other/c.ts')).toBe('/home/other/c.ts')
+  })
+
+  it('lead to each other', () => {
+    const names = namesOf('c:/work/app', 'C:/Work/App')!
+    for (const [name, real] of [
+      ['c:/work/app/a.ts', 'C:/Work/App/a.ts'],
+      ['c:/work/lib/b.ts', 'C:/Work/lib/b.ts'],
+    ]) {
+      expect(names.other(name)).toBe(real)
+      expect(names.other(real)).toBe(name)
+    }
+    expect(names.other('D:/d.ts')).toBeUndefined()
+  })
+
+  it('are not those of the files next to a link with the name of its target', () => {
+    const names = RootNames.of('/a/app', (path) => path.replace('/a/app', '/b/app'))!
+    expect(names.byRoot('/b/app/a.ts')).toBe('/a/app/a.ts')
+    expect(names.byRoot('/b/c.ts')).toBe('/b/c.ts')
   })
 })
 
@@ -236,6 +343,42 @@ import { WORD as LIB_WORD } from '../lib/word';`,
     it.runIf(ignoresCase)('is told to the page once if the root is in another case', async () => {
       const path = project(files)
       await expectOneMessage(await start(path, swapCase(join(path, 'app')), { resolve }))
+    })
+  })
+
+  describe('with a root behind a link', () => {
+    /** A link to `path`, in another directory. */
+    function linkTo(path: string): string {
+      const link = join(project({}), 'link')
+      symlinkSync(path, link, 'junction')
+      return link
+    }
+
+    it('is told to the page once if Vite names the modules by it', async () => {
+      const path = project(files)
+      const resolve = { preserveSymlinks: true }
+      await expectOneMessage(await start(path, join(linkTo(path), 'app'), { resolve }))
+    })
+
+    it('is told to the page once if an alias leads to the real path', async () => {
+      const paths = { '@lib/*': ['../lib/*'] }
+      const path = project({
+        ...files,
+        'app/a.ts': files['app/a.ts'].replaceAll('../lib/', '@lib/'),
+        'app/tsconfig.json': JSON.stringify({ compilerOptions: { paths } }),
+      })
+      const resolve = { preserveSymlinks: true, tsconfigPaths: true }
+      await expectOneMessage(await start(path, join(linkTo(path), 'app'), { resolve }))
+    })
+
+    it('is told to the page once if Vite names the modules by their real path', async () => {
+      const path = project(files)
+      const link = linkTo(path)
+      // As Vite 8.0 and 8.1 have it, whose watcher tells of an edit by both names.
+      const configResolved = (config: object) =>
+        void Object.assign(config, { root: normalizePath(join(link, 'app')) })
+      const plugins = [{ name: 'linked-root', configResolved }]
+      await expectOneMessage(await start(path, join(link, 'app'), { plugins }))
     })
   })
 })
