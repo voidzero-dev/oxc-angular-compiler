@@ -1,6 +1,7 @@
 /**
- * Critical CSS for the SSR manifest: what @angular/ssr needs to inline the CSS
- * that a rendered page uses, as the Angular CLI gives it.
+ * Critical CSS, as the Angular CLI inlines it: what @angular/ssr needs in the SSR
+ * manifest to do it for each page that it renders, and the one of a page that
+ * the browser renders, which the build itself inlines (see inlinedCss).
  *
  * - @angular/ssr 19.0 to 22.2.0-next.6 read `inlineCriticalCss` and load each
  *   stylesheet the page links as the server asset named by the last segment of
@@ -15,10 +16,11 @@
 import { realpathSync } from 'node:fs'
 import { readFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
-import { dirname, isAbsolute, posix, relative, resolve } from 'node:path'
+import { dirname, isAbsolute, join, posix, relative, resolve } from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 import { forEachStartTag } from './html-body-tag.js'
+import { insertAll, type Insertions } from './utils/insertions.js'
 import { findPackageJson } from './utils/package-json.js'
 
 /** A CSS file of the client build, by its path in the client outDir. */
@@ -28,16 +30,23 @@ export interface CssFile {
   text: string
 }
 
+/** The class that `beasties` exports. */
+interface Beasties {
+  new (options: object): { process(html: string): Promise<string> }
+}
+
 /** How the installed @angular/ssr inlines critical CSS. */
 export type CriticalCssSupport =
   /** 22.2.0-next.7+: `criticalCssPlans` and `nonce`. */
   | {
       shape: 'plans'
       compile: (css: string, href: string) => unknown
+      /** Loads the beasties of @angular/ssr. */
+      beasties: () => Promise<Beasties>
       warning?: undefined
     }
   /** 19.0 to 22.2.0-next.6: CSS files as server assets and `inlineCriticalCss`. */
-  | { shape: 'assets'; warning?: string }
+  | { shape: 'assets'; beasties?: () => Promise<Beasties>; warning?: string }
   /** 22.2.0-next.7+ whose beasties compiler could not be loaded. */
   | { shape: 'none'; warning: string }
 
@@ -73,7 +82,11 @@ export async function detectCriticalCss(fromFile: string): Promise<CriticalCssSu
         '@angular/ssr 22.2+ inlines no critical CSS with it.',
     }
   }
-  if (!dependencies?.beasties) return { shape: 'assets' }
+  if (!dependencies?.beasties) {
+    // They have their own copy.
+    const bundled = join(dirname(ssrPackage), 'third_party/beasties/index.js')
+    return { shape: 'assets', beasties: () => importBeasties(bundled) }
+  }
 
   try {
     // Its own `exports`, through a self-reference from its package.json.
@@ -91,6 +104,7 @@ export async function detectCriticalCss(fromFile: string): Promise<CriticalCssSu
     return {
       shape: 'plans',
       compile: (css, href) => encodePlan(compileSheet(css, { href })),
+      beasties: () => loadBeasties(beasties),
     }
   } catch (error) {
     return {
@@ -100,6 +114,152 @@ export async function detectCriticalCss(fromFile: string): Promise<CriticalCssSu
         'rendered pages get no critical CSS.',
     }
   }
+}
+
+async function importBeasties(file: string): Promise<Beasties> {
+  const { default: loaded } = (await import(pathToFileURL(file).href)) as {
+    default: Beasties | { default: Beasties }
+  }
+  // Its CommonJS file.
+  return 'default' in loaded ? loaded.default : loaded
+}
+
+/** The class of the beasties that the package with this package.json gets, or of itself. */
+function loadBeasties(packageJson: string): Promise<Beasties> {
+  return importBeasties(createRequire(packageJson).resolve('beasties'))
+}
+
+/** Loads the beasties of the project, for the pages of an app without a server. */
+export async function projectBeasties(root: string): Promise<Beasties> {
+  // Yarn's Plug'n'Play has no `node_modules`, and says itself what is missing.
+  const packageJson = process.versions['pnp']
+    ? join(root, 'package.json')
+    : findPackageJson('beasties', root)
+  if (packageJson) return loadBeasties(packageJson)
+  throw new Error(
+    '`inlineCriticalCss: true` needs the package `beasties` for an app without a server, and it is ' +
+      `not installed in ${root}. Install it, for example with \`npm install --save-dev beasties\`, ` +
+      'or remove the option.',
+  )
+}
+
+/** The attribute and script with which beasties 0.5.4 and later loads a stylesheet that waits. */
+const DEFERRED = 'data-beasties-media'
+const DEFERRED_LINK = `<link media="print" ${DEFERRED}="`
+const DEFERRED_SCRIPT =
+  `document.querySelectorAll('link[${DEFERRED}]').forEach(function(l){` +
+  `l.media=l.getAttribute('${DEFERRED}');l.removeAttribute('${DEFERRED}')})`
+
+export interface PageOptions {
+  /** Vite's `base`. */
+  base: string
+  /** The path at which the page is served (default: `index.html`). */
+  page?: string
+  /** Vite's `html.cspNonce`, for a page without `ngCspNonce`. */
+  cspNonce?: string
+}
+
+/**
+ * What to insert into a page that the browser renders, so that it has its critical CSS and does not
+ * wait for its stylesheets: the result of the CLI's `inlineCriticalCss`
+ * (@angular/build src/utils/index-file/inline-critical-css.ts). Empty for a page that links none of
+ * the CSS files. `html` has CR and CRLF read as LF.
+ *
+ * beasties would write the whole page anew. A later build of the server alone needs the page as it
+ * was (see withoutInlinedCss), so beasties only says which CSS is critical.
+ */
+export async function inlinedCss(
+  html: string,
+  css: readonly CssFile[],
+  { base, page = 'index.html', cspNonce }: PageOptions,
+  beasties: () => Promise<Beasties>,
+  warn: (message: string) => void,
+): Promise<Insertions> {
+  const files = new Map(css.map((file) => [file.fileName, file.text]))
+  const links: { start: number; end: number; media: string; css: string }[] = []
+  forEachStartTag(html, ({ name, attrs, start, end }) => {
+    const rel = decodeAttributeValue(attrs.get('rel') ?? '').trim()
+    if (name !== 'link' || rel.toLowerCase() !== 'stylesheet' || attrs.has('data-beasties-skip')) {
+      return
+    }
+    const media = decodeAttributeValue(attrs.get('media') ?? '').trim() || 'all'
+    // The page does not wait for these, and a script of its own may load them: the CSS of a
+    // disabled theme must not show, and `onload` may set `media` before the script below does.
+    if (/^print$/i.test(media) || attrs.has('disabled') || attrs.has('onload')) return
+    const fileName = outDirFileName(decodeAttributeValue(attrs.get('href') ?? ''), base)
+    const text = fileName && files.get(fileName)
+    // Neither `<LINK` nor one that would end its `<noscript>`.
+    const tag = html.slice(start, end)
+    if (!text || !tag.startsWith('<link') || /<\/noscript/i.test(tag)) return
+    const scoped = cssForLinkMedia(
+      text,
+      media.toLowerCase() === 'all' ? undefined : [media],
+      /^[^{}<;]+$/,
+    )
+    // Its link stays as it is.
+    if (scoped.reason !== undefined) return
+    const rebased = rebaseCssUrls(scoped.css, posix.relative(posix.dirname(page), fileName))
+    // Nothing that looks like a tag of its element: `\/` and `\s` are `/` and `s` in CSS.
+    links.push({ start, end, media, css: rebased.replace(/<(?=\/?style)/gi, '<\\') })
+  })
+  if (!links.length) return []
+
+  // Each stylesheet as an element, which beasties reduces to the rules that match the page.
+  const marker = (index: number) => `<!--oxc-critical-css-${index}-->`
+  const marked = insertAll(
+    html,
+    links.map(({ start, css }, i) => [start, `${marker(i)}<style>${css}</style>`]),
+  )
+  const Beasties = await beasties()
+  const reduced = await new Beasties({
+    external: false,
+    mergeStylesheets: false,
+    inlineFonts: true,
+    logLevel: 'warn',
+    logger: { warn, error: warn, info() {}, debug() {}, trace() {} },
+  }).process(marked)
+
+  const nonce = findNonce(html) ?? cspNonce
+  const attribute = nonce ? ` nonce="${escapeAttribute(nonce)}"` : ''
+  const added = links.flatMap(({ start, end, media }, i): [number, string][] => {
+    const from = reduced.indexOf(marker(i)) + marker(i).length
+    const critical = reduced.startsWith('<style>', from)
+      ? reduced.slice(from + '<style>'.length, reduced.indexOf('</style', from))
+      : ''
+    return [
+      [start, `<style${attribute}>${critical}</style>`],
+      // A parser takes the first one of two `media`.
+      [start + '<link'.length, `${DEFERRED_LINK.slice(5)}${escapeAttribute(media)}"`],
+      [end, `<noscript>${html.slice(start, end)}</noscript>`],
+    ]
+  })
+  const bodyEnd = [...html.matchAll(/<\/body/gi)].at(-1)?.index ?? html.length
+  added.push([
+    Math.max(bodyEnd, links.at(-1)!.end),
+    `<script${attribute}>${DEFERRED_SCRIPT}</script>`,
+  ])
+  return added
+}
+
+/** The page before `inlinedCss`, or `html` if it has none of that or something changed it since. */
+export function withoutInlinedCss(html: string): string {
+  let result = ''
+  let end = 0
+  for (let at = html.indexOf(DEFERRED_LINK); at !== -1; at = html.indexOf(DEFERRED_LINK, end)) {
+    const style = html.lastIndexOf('<style', at)
+    const link = html.indexOf('<noscript>', at)
+    const linkEnd = html.indexOf('</noscript>', link)
+    if (style < end || link === -1 || linkEnd === -1) return html
+    result += html.slice(end, style) + html.slice(link + '<noscript>'.length, linkEnd)
+    end = linkEnd + '</noscript>'.length
+  }
+  result += html.slice(end)
+  const script = result.lastIndexOf(DEFERRED_SCRIPT)
+  if (!end || script === -1) return html
+  return (
+    result.slice(0, result.lastIndexOf('<script', script)) +
+    result.slice(script + DEFERRED_SCRIPT.length + '</script>'.length)
+  )
 }
 
 // A `url()` at its start, as beasties src/urls.ts reads it, except that a
@@ -364,13 +524,19 @@ function outDirFileName(href: string, base: string): string | undefined {
     if (!path.startsWith(base)) return undefined
     path = path.slice(base.length)
   }
-  path = posix.normalize(path)
-  if (path.startsWith('../') || path === '..' || path.startsWith('/')) return undefined
+  // The page is shown at the root, where no `..` leads out: with `base: './'`, that of
+  // `src/index.html` links `../assets/index.css`.
+  path = posix.normalize(`/${path}`).slice(1)
   try {
     return decodeURIComponent(path)
   } catch {
     return path
   }
+}
+
+/** An attribute value as parse5 writes it between double quotes. */
+export function escapeAttribute(value: string): string {
+  return value.replaceAll('&', '&amp;').replaceAll('\u00a0', '&nbsp;').replaceAll('"', '&quot;')
 }
 
 /**

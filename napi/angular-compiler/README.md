@@ -155,9 +155,12 @@ beforeEach(() => {
   If `/` is one of them, the fallback page for a static host is `index.csr.html`. An error in the app fails the build:
   "An error occurred while prerendering route". If a page needs something that the build can't reach, such as an API,
   set `angular({ prerender: false })`: the server then renders these routes on request.
+- `index.csr.html`, the page of routes with `RenderMode.Client`, now has inline critical CSS and an inline script that
+  loads its stylesheets, as rendered pages have since 0.0.48. If your Content Security Policy blocks inline scripts,
+  see [the notes on CSP](#critical-css-in-ssr), or this page has no styles.
 - Angular and the packages that depend on it are now linked and bundled into the server. You can remove
-  `import '@angular/compiler'` from `src/server.ts`, and these packages from `ssr.noExternal`. A package that Node.js
-  should load itself goes into `ssr.external`.
+  `import '@angular/compiler'` from `src/server.ts`, and these packages from `ssr.noExternal`. Another package that
+  Node.js should load itself goes into `ssr.external`, but no Angular package or library: they need the linker.
 
 ### Libraries and the low-level API
 
@@ -730,7 +733,8 @@ interface PluginOptions {
   ssrEntry?: string
   // Give @angular/ssr the client CSS in the SSR manifest, so it inlines the
   // critical CSS of each server-rendered page (default: true, like the
-  // Angular CLI's production builds; see below)
+  // Angular CLI's production builds; see below). In an app without a server,
+  // true inlines it into its pages, with the package beasties (default: not)
   inlineCriticalCss?: boolean
   // What a build prerenders, like the Angular CLI's `outputMode`: see
   // "Prerendering" below (default: the `RenderMode.Prerender` routes)
@@ -824,7 +828,9 @@ Like the Angular CLI, the plugin defines `ngServerMode` as `true` in server
 environments, in dev and in builds. It adds `@angular/core` and the installed
 packages that depend on it to their `resolve.noExternal`: loaded by Node.js, they
 would lack the linker, `ngServerMode` and the other defines. Other dependencies
-stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins.
+stay external, unless you set `ssr.noExternal`. An entry of `ssr.external` wins,
+so do not list Angular packages or libraries there: the server would fail with
+"needs to be compiled using the JIT compiler". The plugin warns about them.
 In Vitest, the plugin sets neither: use `test.server.deps.inline` there.
 
 The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` of
@@ -833,6 +839,9 @@ The file with the `AngularAppEngine`, `AngularNodeAppEngine` or `CommonEngine` o
 [zoneless](#zonejs-and-asyncawait), and `@angular/platform-server/init`, which defines
 the DOM types, such as `HTMLElement`. An app with `$localize` imports
 `@angular/localize/init` itself, in `src/server.ts` as in `src/main.ts`.
+
+The server renders into the page of the client: `index.html` in Vite's root, or the only
+HTML file in the client's `build.rolldownOptions.input`, such as `src/index.html`.
 
 ### `src/server.ts` in the dev server
 
@@ -888,11 +897,13 @@ it does not look for them on its first request.
   host. With `withAppShell()` a server gives the app shell for those routes, and
   it is the `index.html` of a static site that does not prerender `/`.
 - As with the CLI, an error in a route fails the build (one of the router only
-  since Angular 22.2; before, the page is left out, with a warning),
-  `PrerenderFallback` says what the server does with other parameters of a
-  route, and other URLs that only a `**` prerender route matches are a 404. The
-  app can `fetch` its API routes when `src/server.ts` exports `reqHandler`, and
-  the files of the client build.
+  since Angular 22.2; before, the page is left out, with a warning). The build
+  then removes the files that it wrote, also those of the client. To look at the
+  server, build it with `prerender: false` and without `outputMode`.
+- Also as with the CLI, `PrerenderFallback` says what the server does with other
+  parameters of a route, and other URLs that only a `**` prerender route matches
+  are a 404. The app can `fetch` its API routes when `src/server.ts` exports
+  `reqHandler`, and the files of the client build.
 - The client must be built first: `vite build --app` with `client` before the
   server in `environments`, or `vite build` and then `vite build --ssr` with the
   same `environments.client.build.outDir`.
@@ -918,6 +929,15 @@ renders. This small inline script records events until the app hydrates:
 from the page when the app uses neither. It gets the page's `ngCspNonce` as
 `nonce`. `index.csr.html`, which has nothing to hydrate, does not have it, and
 neither has a page whose `index.html` has no `<body>` tag.
+
+### Module preloads of lazy routes
+
+Like the Angular CLI, a page of the server or a prerendered one has a
+`<link rel="modulepreload">` for each file that the browser needs for the lazy
+routes it shows, since Angular 19.1 and up to ten. `loadComponent` and
+`loadChildren` have to return `import('…')` or `import('…').then(…)` for that. The
+server gets the names of the files from the client build of the same run, such as
+`vite build --app`: after a `vite build --ssr` alone, the pages have no such links.
 
 ### Content Security Policy
 
@@ -962,12 +982,36 @@ follows the `@angular/ssr` installed for the server file that creates the
   `@angular/ssr` reads it from each rendered page), and both get it. Or set
   `inlineCriticalCss: false`. Otherwise the CSP blocks them, and the
   stylesheets stay `media="print"`: the page renders unstyled.
-- `index.csr.html` (served as is for `RenderMode.Client`) gets no critical CSS:
-  unlike the CLI, the plugin does not inline it at build time.
+- `index.csr.html` (served as is for `RenderMode.Client`) gets its critical CSS,
+  which is that of the page before the app renders, when the server is built. It
+  has an inline script for its stylesheets, with the `ngCspNonce` of the page. A
+  stylesheet that does not block the page stays as it is: one that is `disabled`,
+  or has `media="print"` or an `onload`.
 - When the build cannot find `@angular/ssr` from that file, it lists the
-  CSS files as for 19 to 22.1; when it cannot load the beasties of a 22.2+, it
-  gives no critical CSS. Both warn.
+  CSS files as for 19 to 22.1, and `index.csr.html` gets no critical CSS; when it
+  cannot load the beasties of a 22.2+, no page gets any. Both warn.
 - `inlineCriticalCss: false` turns it off.
+
+### Critical CSS in an app without a server
+
+The production builds of the Angular CLI also inline the critical CSS of an
+`index.html` that the browser renders: the CSS for what is in the file itself,
+such as a loading screen. For the same with Vite, install `beasties`, which the CLI
+uses, and set the option:
+
+```bash
+npm install --save-dev beasties
+```
+
+```ts
+angular({ inlineCriticalCss: true })
+```
+
+`vite build` then does it for each HTML page. The page has an inline `<style>` and
+an inline script for its stylesheets: under a Content Security Policy that blocks
+them, it needs `ngCspNonce`, as above, or `html.cspNonce` of Vite. An app has a
+server if it has an environment for one, or the file `src/main.server.ts`
+(`ssrEntry`).
 
 ### zone.js and `async`/`await`
 
@@ -1458,6 +1502,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-optimizer`** - Applies the Angular build optimizer to production builds
 - **`vite-style-assets`** - Keeps the files that component styles import out of the source maps of a build
 - **`vite-csp-nonce`** - Gives the tags of `index.html` the nonce of its `ngCspNonce`
+- **`vite-lazy-routes`** - Names the module of each lazy route in the build of a server
 - **`vite-ssr-manifest`** - Provides the manifests of `@angular/ssr`
 - **`vite-downlevel-async`** - Downlevels `async` for zone.js
 - **`vite-type-check`** - Reports type errors with `typeCheck`

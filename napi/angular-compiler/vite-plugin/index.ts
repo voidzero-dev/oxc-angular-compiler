@@ -56,6 +56,7 @@ import { buildOptimizerPlugin } from './angular-build-optimizer-plugin.js'
 import { cspNoncePlugin } from './angular-csp-nonce-plugin.js'
 import { fileReplacementsPlugin } from './angular-file-replacements-plugin.js'
 import { JIT_STYLE_REGEX, jitCompilerPlugin, jitPlugin } from './angular-jit-plugin.js'
+import { lazyRoutesPlugin } from './angular-lazy-routes-plugin.js'
 import { angularLinkerPlugin } from './angular-linker-plugin.js'
 import {
   mayHaveDecorator,
@@ -258,8 +259,7 @@ export interface PluginOptions {
    *
    * For `@angular/ssr` 22.2+, the manifest has the critical CSS plans of the `beasties` that
    * `@angular/ssr` depends on, and the page's `ngCspNonce` as `nonce`; before 22.2, the CSS files
-   * as server assets. `index.csr.html` gets no critical CSS: unlike the CLI, the plugin does not
-   * inline it at build time.
+   * as server assets. `index.csr.html` gets its critical CSS when the server is built.
    *
    * As with the CLI, the critical CSS is an inline `<style>`, and the stylesheets load with an inline
    * script (22.2+) or, before 22.2, inline `onload` handlers (a script with the nonce when the
@@ -267,6 +267,9 @@ export interface PluginOptions {
    * inline scripts and styles, put `ngCspNonce` on the app root (22.2+: the plugin passes the nonce
    * of the built `index.html` as `nonce`; before 22.2, `@angular/ssr` reads it from each rendered
    * page), or set this to `false`; otherwise the stylesheets stay `media="print"`.
+   *
+   * An app without a server gets it only with `true`: a build then inlines the critical CSS of its
+   * HTML pages, for which the project needs the package `beasties`.
    */
   inlineCriticalCss?: boolean
 
@@ -4829,6 +4832,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       }),
     cspNoncePlugin(),
     styleAssetsPlugin(),
+    pluginOptions.compilationMode !== 'partial' && lazyRoutesPlugin(),
     ssrManifestPlugin({
       ssrEntry: options.ssrEntry,
       inlineCriticalCss: options.inlineCriticalCss,

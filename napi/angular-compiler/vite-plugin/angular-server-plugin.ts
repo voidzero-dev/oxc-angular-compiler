@@ -14,6 +14,8 @@ import { findPackageJson, readPackageJson } from './utils/package-json.js'
  *   compiled, and the defines do not reach an external package. The CLI bundles all packages. Here
  *   others stay external, as Vite cannot run CommonJS modules itself.
  *
+ * An `external` entry of the user wins, with a warning if it is one of these packages.
+ *
  * A library (`partial`) leaves its packages to the app that uses it, and its build `ngServerMode`,
  * too.
  *
@@ -41,6 +43,26 @@ export function serverEnvironmentPlugin({ partial }: { partial: boolean }): Plug
         ...(!partial &&
           typeof resolveOptions?.noExternal !== 'boolean' &&
           resolveOptions?.external !== true && { resolve: { noExternal: packages() } }),
+      }
+    },
+    configResolved({ environments, logger }) {
+      if (isTest || partial) return
+      for (const [name, options] of Object.entries(environments)) {
+        const { external } = options.resolve
+        if (!isServerEnvironment(name, options) || !Array.isArray(external) || !external.length) {
+          continue
+        }
+        // Also one of its files, such as `@angular/common/http`.
+        const unlinked = external.filter((id) =>
+          packages().some((used) => id === used || id.startsWith(`${used}/`)),
+        )
+        if (!unlinked.length) continue
+        logger.warn(
+          `The \`external\` packages of the environment \`${name}\` contain ${unlinked.join(', ')}. ` +
+            'Node.js loads them as they are published, so the server fails with "needs to be ' +
+            'compiled using the JIT compiler", or with a second copy of Angular. Remove them: ' +
+            'Angular and the packages that depend on it belong in the bundle.',
+        )
       }
     },
   }
