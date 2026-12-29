@@ -3,6 +3,7 @@ import type { ChildProcess } from 'node:child_process'
 import { existsSync, readFileSync, rmSync, symlinkSync } from 'node:fs'
 import { createServer as createHttpServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import { tmpdir } from 'node:os'
 import { join, normalize, relative } from 'node:path'
 
 import { rolldown, watch, type OutputOptions } from 'rolldown'
@@ -19,6 +20,7 @@ import {
 import { beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
 import type { TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
 import { createProject as createFiles, type TypeCheckProject } from './type-check-project.js'
 
@@ -1086,6 +1088,26 @@ describe('dev server', () => {
     await change('lib/a.ts')
     await logs(log, [expect.anything(), expect.stringContaining('no errors')])
   })
+
+  // The checker tells of the name in the code, and the watcher of macOS of the one on the disk.
+  it.runIf(existsSync(swapCase(tmpdir())))(
+    'watches a file outside of the root that the code names in another case',
+    async () => {
+      const project = createFakeProject({ files: ['src/app.ts', 'lib/Page.html'] })
+      project.write('lib/page.html', '')
+      const config = { root: project.path('src'), server: { watch: {} } }
+      const { open } = await start(project, {}, config)
+      await (await open()).shows(null)
+      for (const count of [2, 3]) {
+        // Again and again, as a watcher can begin late.
+        const edit = () => {
+          project.write('lib/page.html', `${count}`)
+          expect(project.checks().length).toBeGreaterThanOrEqual(count)
+        }
+        await vi.waitFor(edit, { timeout: WAIT, interval: 500 })
+      }
+    },
+  )
 
   // A watcher follows a file there, and not whatever is at its path.
   describe.runIf(process.platform === 'linux')('on Linux', () => {
