@@ -435,13 +435,20 @@ them, as they read the whole program ([Type Checking](#type-checking)):
 - NG2005 (a class in `providers` has parameters, but no decorator of Angular) when the class
   has one whose metadata has an error, like `@Directive({ selector: unknown })`. The file of
   the class has that error;
-- NG2011 (a class in the `imports` of a component is not standalone) and NG2012 (it is
-  none that can be imported, or has `jit: true`). The first one tells which NgModule
-  declares the class, and any file of the program can be that one. The second one needs the
-  file of each class that a component imports, which would make a build a good deal slower;
+- NG2011 (a class in the `imports` of a component or an NgModule is not standalone) and
+  NG2012 (it is none that a component can import, or has `jit: true`). The first one tells
+  which NgModule declares the class, and any file of the program can be that one. The second
+  one needs the file of each class that a component imports, which would make a build a good
+  deal slower;
+- NG3003 (an import would close a cycle) for a component of a library whose NgModule is in
+  [another file](#library-builds-dts);
+- NG3004 (the template uses a class that its package does not export), unless
+  `compilationMode` is `partial`. There it is a warning if the types of the package also have
+  a line such as `export import Size = shapes.Size`;
 - NG6002 and NG6003 for an NgModule that imports or exports itself through other files;
 - NG6004 (an NgModule exports a component, directive or pipe that it neither declares nor
   imports);
+- NG6007 (more than one NgModule declares the class);
 - the `RangeError` above for a list in `schemas` or `animations`, and for one inside of
   the list that a component `imports` (`imports: [LIST]`, but not `imports: LIST`).
 
@@ -1190,8 +1197,7 @@ output dir. `outFile` builds are not supported.
 
 Members are the same text the Vite build writes (the same compiler, in
 partial mode). Templates are read as they are, without the plugin's
-`templateTransform`. Like the Vite build, a component's `ngContentSelectors`
-is `never`, where ngc lists the selectors.
+`templateTransform`.
 
 ## Type Checking
 
