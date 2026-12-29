@@ -665,6 +665,108 @@ describe('build that watches', () => {
     await hasProcesses(0)
   })
 
+  // As in a directory that a container shares with its host.
+  it('notices a file that only has types where the system tells of no change', async () => {
+    const project = createProject({ 'src/name.ts': 'export type Name = string' })
+    project.edit('src/app.ts', 'import', "import type { Name } from './name'\nimport")
+    project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+    const { config } = buildConfig(project)
+    const watch = { watcher: { usePolling: true } }
+    const watcher = await build({ ...config, build: { ...config.build, watch } })
+    const { ends } = follow(watcher as Rolldown.RolldownWatcher)
+    await ends()
+    project.write('src/name.ts', 'export type Name = number')
+    await ends('error TS2345: ')
+    project.write('src/name.ts', 'export type Name = string')
+    await ends()
+  })
+
+  /** Starts a build of a project that uses a type of the library `lib/dist`. */
+  async function watchWithLibrary(tsconfig: string) {
+    const project = createProject({
+      'src/tsconfig.json': '{ "extends": "../tsconfig.json", "include": ["."] }',
+    })
+    const build_ = (type: string) => {
+      project.write('lib/dist/name.d.ts', `export type Name = ${type}`)
+      project.write('lib/dist/index.d.ts', "export * from './name'")
+    }
+    build_('string')
+    project.edit('src/app.ts', 'import', "import type { Name } from '../lib/dist'\nimport")
+    project.edit('src/app.ts', "signal('Ada')", "signal<Name>('Ada')")
+    const { config } = buildConfig(project, { tsconfig: project.path(tsconfig) })
+    const watcher = await build({ ...config, build: { ...config.build, watch: {} } })
+    const { ends } = follow(watcher as Rolldown.RolldownWatcher, project)
+    await ends()
+    return { project, ends, build: build_ }
+  }
+
+  // Files outside of the directory of the tsconfig are followed in another way.
+  it.each(['tsconfig.json', 'src/tsconfig.json'])(
+    'notices a library that is deleted and built again: %s',
+    async (tsconfig) => {
+      const { project, ends, build } = await watchWithLibrary(tsconfig)
+      const remove = () => rmSync(project.path('lib/dist'), { recursive: true, maxRetries: 5 })
+      for (let i = 0; i < 2; i++) {
+        remove()
+        await ends("error TS2307: Cannot find module '../lib/dist'", 'src/app.ts')
+        build('number')
+        await ends('error TS2345: ')
+        build('string')
+        await ends('no error', 'lib/dist/name.d.ts')
+      }
+      remove()
+      build('number')
+      await ends('error TS2345: ', 'lib/dist/name.d.ts')
+      build('string')
+      await ends('no error', 'lib/dist/name.d.ts')
+    },
+  )
+
+  it('notices a file that only the tsconfig names', async () => {
+    const project = createProject()
+    const { config } = buildConfig(project)
+    const watcher = await build({ ...config, build: { ...config.build, watch: {} } })
+    const { ends } = follow(watcher as Rolldown.RolldownWatcher, project)
+    await ends()
+    project.write('src/new/a.ts', 'export const a: string = 1')
+    await ends('src/new/a.ts:1:14 - error TS2322: ')
+    project.remove('src/new/a.ts')
+    await ends()
+  })
+
+  it('has no round for the types that a plugin writes in each round', async () => {
+    const project = createFakeProject({ files: ['src/app.ts', 'src/types.d.ts'] })
+    let rounds = 0
+    const generator: Plugin = {
+      name: 'generator',
+      buildStart: () => project.write('src/types.d.ts', `export type Round = ${++rounds}`),
+    }
+    const { config } = buildConfig(project)
+    const watcher = await build({
+      ...config,
+      plugins: [generator, config.plugins],
+      build: { ...config.build, watch: {} },
+    })
+    const { ends } = follow(watcher as Rolldown.RolldownWatcher, project)
+    await ends()
+    let edits = 0
+    const edit = () => {
+      project.write('src/app.html', `<h1>${++edits}</h1>`)
+      expect(rounds).toBeGreaterThan(1)
+    }
+    // Again and again, as a watcher can begin late.
+    await vi.waitFor(edit, { timeout: WAIT, interval: 1000 })
+    await isTold(project, 'src/types.d.ts')
+    // One can be for what was written before the watcher began.
+    expect(rounds).toBeLessThanOrEqual(edits + 2)
+
+    // But it has one if the types make a difference.
+    project.setResult({ ...ERROR, files: ['src/app.ts', 'src/types.d.ts'] })
+    project.write('src/types.d.ts', '')
+    await ends(ERROR.text)
+    expect(rounds).toBeLessThanOrEqual(edits + 4)
+  })
+
   it('fails a round with a compile error, whatever the check says', async () => {
     const project = createFakeProject({ crash: true })
     project.write('src/app.html', '</h1>')
@@ -700,7 +802,8 @@ describe('build that watches', () => {
   it('checks once for all environments in a round', async () => {
     const project = createFakeProject(ERROR)
     const { log } = await watchTwice(project, FIRST_ROUND)
-    expect(project.checks()).toHaveLength(1)
+    // On macOS, another one can follow for what was written before the watcher began.
+    expect(project.checks().filter(({ changes }) => changes.length === 0)).toHaveLength(1)
     expect(log.filter((message) => message.includes(ERROR.text))).toHaveLength(1)
     expect(log.filter((message) => message.includes('See the other build.'))).toHaveLength(1)
   })
@@ -732,47 +835,33 @@ describe('build that watches', () => {
     expect(checkers.started).toHaveLength(3)
   })
 
-  /** The plugins for a build that tells which files with only types it would watch. */
-  function createSpy(project: TypeCheckProject, options?: PluginOptions) {
-    const files: string[] = []
-    const own = plugins(project, options).map((plugin) => {
-      if (plugin.name !== '@oxc-angular/vite-type-check') return plugin
-      const buildEnd = plugin.buildEnd as Extract<Plugin['buildEnd'], Function>
-      const own = { ...plugin }
-      own.buildEnd = function (error) {
-        const addWatchFile = (file: string) => files.push(file.replaceAll('\\', '/'))
-        const { environment, meta } = this
-        return buildEnd.call({ environment, meta, addWatchFile } as never, error)
-      }
-      return own
-    })
-    return { files, plugins: own }
-  }
+  /** Waits until the checker was told that `file` changed. Returns all that it was told of. */
+  const isTold = (project: FakeProject, file: string) =>
+    vi.waitFor(() => {
+      const changes = project.checks().flatMap(({ changes }) => changes)
+      const files = changes.flatMap(({ changed = [] }) => changed)
+      const names = files.map((path) => relative(project.root, path).replaceAll('\\', '/'))
+      expect(names).toContain(file)
+      return names
+    }, WAIT)
 
-  // With the types that a build writes, one would start the next one. The sources can be in the
-  // output directory too.
+  // The sources can be in the output directory too.
   it.each([
-    ['Vite', { outDir: 'dist' }],
-    ['Vite', { outDir: 'other' }],
-    ['Vite', { outDir: '.', emptyOutDir: false }],
-    ['Vite', { outDir: 'src', emptyOutDir: false }],
-    ['Rolldown', { dir: 'dist' }],
-    ['Rolldown', { file: 'dist/app.js' }],
-    ['Rolldown', { file: 'app.js' }],
-  ])('watches the sources, not the output of %s: %o', async (bundler, output) => {
-    const project = createProject({
-      'dist/app.d.ts': 'export {}',
-      'src/types.ts': 'export type Name = string',
-    })
-    project.edit('tsconfig.json', '["src"]', '["."]')
+    ['Vite', { outDir: 'dist' }, 'dist'],
+    ['Vite', { outDir: 'other' }, 'dist'],
+    ['Vite', { outDir: '.', emptyOutDir: false }, '.'],
+    ['Vite', { outDir: 'src', emptyOutDir: false }, 'src'],
+    ['Rolldown', { dir: 'dist' }, 'dist'],
+    ['Rolldown', { file: 'dist/app.js' }, 'dist'],
+    ['Rolldown', { file: 'app.js' }, '.'],
+  ])('follows the sources, not the output of %s: %o', async (bundler, output, directory) => {
+    const project = createFakeProject()
     const { config } = buildConfig(project)
-    const { files, plugins } = createSpy(project)
     const watcher =
       bundler === 'Vite'
         ? await build({
             ...config,
-            plugins,
-            build: { ...config.build, ...output, watch: FIRST_ROUND },
+            build: { ...config.build, ...output, watch: {} },
             // Another build of the app can write there at the same time.
             environments: { ssr: { build: { outDir: 'dist' } } },
           })
@@ -780,34 +869,15 @@ describe('build that watches', () => {
             input: config.build.rolldownOptions.input,
             cwd: project.root,
             external,
-            plugins,
+            plugins: config.plugins,
             output: output as OutputOptions,
-            watch: FIRST_ROUND,
           })
     await follow(watcher as Rolldown.RolldownWatcher).ends()
-    const sources = files.filter((file) => /\/(?:src|dist)\//.test(file)).sort()
-    expect(sources).toEqual(['src/app.html', 'src/app.ts', 'src/types.ts'].map(project.path))
-  })
-
-  it.each([
-    // The output directory has the tsconfig, but not the sources.
-    [
-      'config/tsconfig.json',
-      ['config/tsconfig.json', 'src/app.html', 'src/app.ts', 'tsconfig.json'],
-    ],
-    // macOS tells of edits by the real paths, and there /tmp and /var are links.
-    ['link/tsconfig.json', ['src/app.html', 'src/app.ts', 'tsconfig.json']],
-  ])('watches the files of the project of %s', async (tsconfig, expected) => {
-    const project = createProject({
-      'config/tsconfig.json': '{ "extends": "../tsconfig.json", "include": ["../src"] }',
-    })
-    symlinkSync(project.root, project.path('link'), 'junction')
-    const { config } = buildConfig(project)
-    const { files, plugins } = createSpy(project, { tsconfig: project.path(tsconfig) })
-    const output = { outDir: 'config', emptyOutDir: false, watch: FIRST_ROUND }
-    const watcher = await build({ ...config, plugins, build: { ...config.build, ...output } })
-    await follow(watcher as Rolldown.RolldownWatcher).ends()
-    expect(files.sort()).toEqual(expected.map(project.path))
+    const written = ['app.d.ts', 'app.js'].map((file) => join(directory, file))
+    for (const file of written) project.write(file, '')
+    project.write('src/types.ts', '')
+    const files = await isTold(project, 'src/types.ts')
+    expect(files.filter((file) => written.includes(normalize(file)))).toEqual([])
   })
 
   // tsdown empties its output before each build.

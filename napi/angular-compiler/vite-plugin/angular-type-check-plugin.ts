@@ -1,18 +1,18 @@
 import { existsSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
-import { basename, dirname, join, normalize, relative, resolve } from 'node:path'
+import { dirname, join, normalize, relative, resolve } from 'node:path'
 import { setTimeout as sleep } from 'node:timers/promises'
 
 import type { TypeCheckOptions, TypeCheckOutput, TypeCheckResult } from '#binding'
 import type { ErrorPayload, Plugin, ResolvedConfig, ViteDevServer } from 'vite'
 
 import { hasVitestPlugin } from './angular-server-plugin.js'
-import { stampOf, statsOf } from './type-check/file-system.js'
 import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
 import { codeFrame } from './utils/diagnostic.js'
-import { realPathOrSelf } from './utils/dts.js'
+import { directoryKey, fileKeys, fileStamp } from './utils/file-keys.js'
 import { FileNames } from './utils/file-names.js'
 import type { TypeCheckProcess } from './utils/type-check-process.js'
+import { CHECKED, SEARCH_INTERVAL, WatchedProject } from './utils/watched-project.js'
 
 /** A page asks for the type errors with this event, and the server tells them with it. */
 const EVENT = 'angular:type-errors'
@@ -52,18 +52,10 @@ const PLUGIN = '@oxc-angular/vite'
 /** More than the 50 ms in which Vite's watcher tells of one change of a file only. */
 const DELAY = 100
 
-/** How long to wait at least before looking again for files that the watcher does not see. */
-const SEARCH_INTERVAL = 300
-
 /** How many errors the overlay lists below the first one. */
 const MAX_LISTED = 10
 
 const SOURCE = /\.[cm]?[jt]sx?$/i
-/** What a new or deleted file is like that a check can depend on: a source, template, style, JSON. */
-const CHECKED = /\.(?:[cm]?[jt]sx?|html?|svg|css|s[ac]ss|less|styl(?:us)?|p(?:ost)?css|sss|json)$/i
-
-/** What a build writes that a check can depend on. */
-const OUTPUT = /\.(?:d\.[cm]?ts|[cm]?js)$/i
 
 /** A check of builds that runs now or waits for its turn. */
 interface RunningCheck {
@@ -90,16 +82,7 @@ const outdated = new WeakSet<Promise<TypeCheckResult>>()
 /** The results that a build has printed. */
 const printed = new WeakSet<TypeCheckResult>()
 
-/** The project of builds that watch, which have one process. */
-interface WatchedProject {
-  /** What it has in {@link watched}: its options. */
-  key: string
-  checker: Promise<TypeCheckProcess>
-  /** The output directories of each of the builds. */
-  builds: Map<object, string[]>
-  /** The tsconfig and the entries of the builds, which can be in an output directory too. */
-  sources: Set<string>
-}
+/** The projects of builds that watch, by their options. */
 const watched = new Map<string, WatchedProject>()
 
 /** Reports type errors: in dev in the terminal and an overlay, and by failing a build. */
@@ -152,14 +135,18 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
         const build = this.environment ?? self
         if (this.meta.watchMode) {
           // Without builds, it was closed.
-          if (!project?.builds.size) project = watchProject(getOptions())
+          if (!project?.builds.size) {
+            const { watch } = this.environment?.config.build ?? {}
+            const isPolling = watch?.watcher?.usePolling === true
+            project = watchProject(getOptions(), isPolling, (message) => this.warn(message))
+          }
           project.builds.set(
             build,
             [...outputs].map((directory) => resolve(cwd, directory)),
           )
           for (const entry of Object.values(input)) project.sources.add(resolve(cwd, entry))
-          // If nothing changed since the last check, it is that one.
-          result = project.checker.then((checker) => checker.check())
+          if (project.stamp !== undefined) this.addWatchFile(project.stamp)
+          result = project.check()
         } else {
           result = checkOnce(getOptions(), build)
         }
@@ -182,11 +169,6 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
         else this.error({ message, stack: '' })
       }
       if (outcome instanceof Error) return fail(outcome.message)
-      // Rolldown does not know the files that only have types.
-      for (const file of project ? filesToWatch(outcome, project) : []) {
-        // macOS tells of files by this path only.
-        this.addWatchFile(realPathOrSelf(file))
-      }
       const problem = problemOf(outcome, options)
       if (problem) return fail(problem)
       const isKnown = printed.has(outcome)
@@ -200,17 +182,16 @@ export function typeCheckPlugin(getOptions: () => TypeCheckOptions): Plugin {
     },
     async watchChange(file, { event }) {
       if (dev) return dev.change(file, event)
-      // Rolldown only tells of files that it watches. All builds that watch mostly call this before
-      // one of them starts, and then get the same result.
-      const checker = await project?.checker
-      checker?.update({ isIncomplete: true })
+      // All builds that watch mostly call this before one of them starts, and then get the same
+      // result.
+      await project?.change(file)
     },
     closeWatcher() {
       if (!project) return
       project.builds.delete(this.environment ?? self)
       if (project.builds.size > 0) return
-      watched.delete(project.key)
-      void project.checker.then((checker) => checker.close())
+      for (const [key, other] of watched) if (other === project) watched.delete(key)
+      project.close()
     },
     closeBundle() {
       const build = this.environment ?? self
@@ -304,29 +285,26 @@ async function inTurn<T>(run: () => Promise<T>): Promise<T> {
   }
 }
 
-function watchProject(options: TypeCheckOptions): WatchedProject {
+function watchProject(
+  options: TypeCheckOptions,
+  isPolling: boolean,
+  warn: (message: string) => void,
+): WatchedProject {
   const key = JSON.stringify(options)
   let project = watched.get(key)
   if (!project) {
-    const checker = open(options, BUILD_OUTPUT)
-    project = { key, checker, builds: new Map(), sources: new Set([options.tsconfig!]) }
+    const describe = (outcome: TypeCheckResult | Error) =>
+      outcome instanceof Error ? outcome.message : (problemOf(outcome, options) ?? outcome.text)
+    project = new WatchedProject(
+      resolve(options.tsconfig!),
+      () => open(options, BUILD_OUTPUT),
+      describe,
+      isPolling,
+      warn,
+    )
     watched.set(key, project)
   }
   return project
-}
-
-/** The files of a result, without what the builds write: that would start them again and again. */
-function filesToWatch({ files }: TypeCheckResult, { builds, sources }: WatchedProject): string[] {
-  const keyOf = fileKeys()
-  const own = Array.from(sources, keyOf)
-  const outputs = [...builds.values()].flat().map(directoryKey)
-  // Those that have sources in them too, as if the output directory is that of the project.
-  const mixed = new Set(outputs.filter((output) => own.some((key) => key.startsWith(output))))
-  return files.filter((file) => {
-    const key = keyOf(file)
-    const isWritten = (output: string) => !mixed.has(output) || OUTPUT.test(key)
-    return !outputs.some((output) => key.startsWith(output) && isWritten(output))
-  })
 }
 
 function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
@@ -610,28 +588,5 @@ function overlayOf({ diagnostics }: TypeCheckResult): ErrorPayload['err'] | unde
     loc: place && { file: linkOf(place.file), line: place.line, column: place.column },
     frame: codeFrame(place && { ...place, column: place.column - 1 }),
     stack: list.length > 0 ? `${plural(others.length, 'other error')}:\n${list.join('\n')}` : '',
-  }
-}
-
-/** What is different after each change of a file, if there is one. */
-function fileStamp(file: string): string | undefined {
-  const stats = statsOf(file)
-  return stats && stampOf(stats)
-}
-
-/** The same for each directory that is `directory`, and what the keys of its files start with. */
-const directoryKey = (directory: string) => pathKey(join(realPathOrSelf(directory), '/'))
-
-/**
- * A function that tells files by any path that leads to them: that of a tsconfig or a linked package
- * can be another one than Vite's. It asks the disk once for each directory.
- */
-function fileKeys(): (file: string) => string {
-  const keys = new Map<string, string>()
-  return (file) => {
-    const directory = dirname(file)
-    let key = keys.get(directory)
-    if (key === undefined) keys.set(directory, (key = directoryKey(directory)))
-    return key + pathKey(basename(file))
   }
 }
