@@ -1,6 +1,6 @@
 //! Transformation phases for Angular template compilation.
 //!
-//! This module contains the 67 ordered transformation phases that process
+//! This module contains the ordered transformation phases that process
 //! the IR before code emission. Each phase mutates the IR to prepare it
 //! for the next phase.
 //!
@@ -117,7 +117,7 @@ pub struct Phase {
     pub name: &'static str,
 }
 
-/// All 67 transformation phases in order.
+/// All transformation phases in order.
 ///
 /// This is the exact ordering from Angular's `emit.ts`.
 pub static PHASES: &[Phase] = &[
