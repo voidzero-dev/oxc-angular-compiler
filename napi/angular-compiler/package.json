@@ -30,17 +30,11 @@
   "type": "module",
   "typesVersions": {
     "*": {
-      "build-optimizer": [
-        "./dist/angular-build-optimizer-plugin.d.ts"
-      ],
       "dts": [
         "./dist/dts-augment.d.ts"
       ],
       "type-check": [
         "./dist/utils/type-check-process.d.ts"
-      ],
-      "vite-plugin": [
-        "./dist/index.d.ts"
       ]
     }
   },
