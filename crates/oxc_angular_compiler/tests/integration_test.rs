@@ -18716,12 +18716,13 @@ fn test_param_decorator_checks_respect_import_and_kind() {
              export class D {\n    constructor(@Inject(TOKEN) a: any, @Attribute('x') b: any, @Optional(1) c: any) {}\n}",
             None,
         ),
-        // A bodiless overload signature is not the checked constructor.
+        // The checked constructor is the implementation, not an overload
+        // signature.
         (
             "import { Directive, Inject } from '@angular/core';\n\
              @Directive({ selector: '[d]' })\n\
-             export class D {\n    constructor(@Inject() x: any);\n    constructor(x: any) {}\n}",
-            None,
+             export class D {\n    constructor(x: any);\n    constructor(@Inject() x: any) {}\n}",
+            Some("Unexpected number of arguments to @Inject()."),
         ),
         // Default import resolves to the local name upstream
         // (`getExportedName` falls back for non-ImportSpecifier decls).
@@ -18750,6 +18751,20 @@ fn test_param_decorator_checks_respect_import_and_kind() {
             ),
         }
     }
+}
+
+#[test]
+fn test_param_decorator_on_an_overload_signature() {
+    // TypeScript refuses it (TS1206), and Angular does not check it as well:
+    // an overload signature has no body, so it is not the constructor.
+    let source = "import { Directive, Inject } from '@angular/core';\n\
+                  @Directive({ selector: '[d]' })\n\
+                  export class D {\n    constructor(@Inject() x: any);\n    constructor(x: any) {}\n}";
+    let diagnostics: Vec<String> = expect_diagnostics(source)
+        .into_iter()
+        .filter(|d| !d.starts_with("No suitable injection token"))
+        .collect();
+    assert_eq!(diagnostics, ["Decorators are not valid here."]);
 }
 
 #[test]
