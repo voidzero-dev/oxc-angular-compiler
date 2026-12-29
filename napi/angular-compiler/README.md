@@ -787,7 +787,9 @@ interface PluginOptions {
   // JIT compiler (@angular/compiler at runtime). A fully compiled one loses what
   // its NgModules export, see "Components" (default: none). With an entry,
   // `platformBrowserDynamic()`, which loads that compiler, stays as it is.
-  // Packages in Vite's optimizeDeps.exclude are linked.
+  // Packages in Vite's optimizeDeps.exclude are linked. If one imports a library
+  // that is in the app only through others, add that to optimizeDeps.include, or
+  // dev loads it twice (the plugin does so for @angular/common).
   linkerExclude?: string[]
 }
 ```

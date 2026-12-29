@@ -889,6 +889,58 @@ describe('linker: optimizeDeps.exclude (#695)', () => {
         await server.close()
       }
     })
+
+    it('has one @angular/common for prebundled and excluded packages', async () => {
+      const root = tempRoot()
+      const write = (name: string, code: string) => {
+        const file = join(root, 'node_modules', name, 'index.js')
+        mkdirSync(dirname(file), { recursive: true })
+        writeFileSync(
+          join(dirname(file), 'package.json'),
+          JSON.stringify({ name, type: 'module', main: 'index.js' }),
+        )
+        writeFileSync(file, code)
+        return file
+      }
+      write('@angular/common', 'export const dom = {};\n')
+      write('@angular/platform-browser', "export { dom } from '@angular/common';\n")
+      const excluded = write('excluded', "export { dom } from '@angular/common';\n")
+      const server = await createServer({
+        root,
+        configFile: false,
+        logLevel: 'silent',
+        server: { middlewareMode: true, ws: false, watch: null },
+        plugins: [angular({ liveReload: false })],
+        // What the scan of an app finds that does not import `@angular/common`.
+        optimizeDeps: {
+          exclude: ['excluded'],
+          include: ['@angular/platform-browser'],
+          noDiscovery: true,
+        },
+      })
+      try {
+        const { client } = server.environments
+        await client.depsOptimizer!.init()
+        const code = (await client.transformRequest(excluded))!.code
+        expect(code).toMatch(/\/deps\/@angular_common\.js/)
+      } finally {
+        await server.close()
+      }
+    }, 30_000)
+
+    it('leaves @angular/common alone without an excluded package, or if it is one', async () => {
+      const plugin = angular().find(({ name }) => name === '@oxc-angular/vite')!
+      const include = async (exclude?: string[]) =>
+        (
+          await (plugin.config as Function)(
+            { environments: { client: { optimizeDeps: { exclude } } } },
+            { command: 'serve' },
+          )
+        ).optimizeDeps.include
+      expect(await include()).not.toContain('@angular/common')
+      expect(await include(['fakelib'])).toContain('@angular/common')
+      expect(await include(['fakelib', '@angular/common'])).not.toContain('@angular/common')
+    })
   })
 })
 

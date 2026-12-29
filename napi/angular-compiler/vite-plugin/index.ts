@@ -3359,10 +3359,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         )
 
         // An include wins over an exclude: keep the user's exclude.
-        const excludesCompiler = [
+        const excluded = [
           config.optimizeDeps?.exclude,
           config.environments?.client?.optimizeDeps?.exclude,
-        ].some((exclude) => exclude?.includes('@angular/compiler'))
+        ].flatMap((exclude) => exclude ?? [])
+        const include = (name: string) => (excluded.includes(name) ? [] : [name])
         return {
           css: { preprocessorOptions: quietDeps },
           optimizeDeps: {
@@ -3374,7 +3375,11 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
             include: [
               'rxjs/operators',
               'rxjs',
-              ...(loadsJitCompiler && !excludesCompiler ? ['@angular/compiler'] : []),
+              ...(loadsJitCompiler ? include('@angular/compiler') : []),
+              // `@angular/platform-browser` is prebundled with it. An app that does
+              // not import it, too, would load it once more for a package that is
+              // not prebundled, and the page would stay empty.
+              ...(excluded.length > 0 ? include('@angular/common') : []),
             ],
             exclude: ['@angular/platform-server'],
           },
