@@ -1,5 +1,47 @@
 # Changelog
 
+## 0.1.0 - 2026-12-29
+
+`^0.0.48` does not include this version. Set the range to `^0.1.0`.
+
+### Breaking changes
+
+- Failed the build on mistakes in decorators that compiled silently before, as `ngc` does. Among them are a component without a template (NG2001) or in two NgModules (NG6007), `imports` with `standalone: false` (NG2010), and a class that an NgModule can't declare, import or export (NG6001 to NG6003). Fix the class, most likely in a spec or story file.
+- Failed the build on Sass errors in component styles, and on `angularCompilerOptions` that contradict each other or have unknown values (NG4002 to NG4005). Fix the stylesheet or the tsconfig.
+- Replaced `platformBrowserDynamic()` by `platformBrowser()`, as the Angular CLI does, so that the app does not contain the Angular compiler. If yours compiles templates at run time, add `import '@angular/compiler'` as the first line of `src/main.ts`.
+- Rewrote minified component styles for the browsers of `build.cssTarget`, which can lose the colours of `light-dark()`. If you use it, set `build.cssTarget` to `['chrome123', 'edge123', 'firefox120', 'safari17.5']`.
+- Prerendered the routes with `RenderMode.Prerender` in a server build, which runs the app at build time. Set `prerender: false` to render them on request as before.
+- Rendered the pages in dev with the `reqHandler` of `src/server.ts` when that is the input of a server environment. Set the input only for builds to keep client rendering.
+- Bundled Angular and the packages that depend on it into the server build. List the packages that Node.js should load itself in `ssr.external`.
+- Ran inline `styles` and the `<style>` elements of templates through Vite: PostCSS, and with `inlineStylesExtension` Sass or Less. If you use one of these, check how those components look.
+- Refused a library that needs a newer Angular than the app has. Update Angular, or use an older version of the library.
+- Kept code behind `ngDevMode` in library builds with `compilationMode: 'partial'`, and failed them with NG3003 when a template uses a class whose file imports the component back, and the compiler would have to add the import of that class. Compare your package with its last release before you publish it.
+- Changed `@oxc-angular/vite/api`: what can't be read from another file, such as an imported `selector`, is in `warnings`, no longer in `errors`, so check both. Unknown values of `encapsulation`, `changeDetection` and `compilationMode` throw (write `'Emulated'`, not `'emulated'`), error positions are string indexes, no longer bytes, `extractComponentMetadataSync` leaves out a `changeDetection` that is not set, and JIT output imports inline styles as `angular:jit:style:inline;…`.
+
+### New
+
+- Added `oxc-ngc`, a command that type-checks a project and its templates like `ngc --noEmit`, also with `--watch`, for Angular 19 to 22. TypeScript 7 decides the types, so a few results differ from `ngc`.
+- Added the option `typeCheck`, off by default: type errors in the terminal and over the page in dev, and as a failed `vite build`. `@oxc-angular/vite/type-check` has the same check for other tools.
+- Added a guide for the migration from the Angular CLI, and a skill with which a coding agent does it.
+- Added the options `outputMode` (`'server'` or `'static'`, for prerendering), `strictStandalone`, `compileNonExportedClasses`, `onlyExplicitDeferDependencyImports`, `legacyOptionalChaining`, `i18nNormalizeLineEndingsInICUs` and `i18nPreserveWhitespaceForLegacyExtraction`.
+- Supported hot updates with Angular 19.0.1 to 19.2, and for a `template`, `templateUrl` or style field that is added, removed or switched.
+- Compiled component styles with Sass, Less and PostCSS in tsdown and plain Rolldown builds, and read their tsconfig.
+- Declared the license as `MIT AND Apache-2.0`, since the packages contain the type checker tsrs and code ported from TypeScript, and added the license texts to the packages.
+
+### Fixes
+
+- Fixed recursive standalone components that did not render, `@let` in arrow functions, `@Optional()` on properties, and output for Angular 19 to 22.2 that used instructions of a newer version.
+- Fixed relative `url()` in component styles, also in imported stylesheets: the files are emitted or inlined, and copies that you made by hand can go.
+- Fixed stale pages in dev after edits of shared Sass files, tokens, re-exported constants and JSON files, and Vitest 5 runs with an old template or stylesheet.
+- Fixed paths that are spelled in another case than on the disk on Windows and macOS, where `fileReplacements` could do nothing, so that a production build contained the development environment.
+- Fixed crashes on deeply nested code and on inline templates of 256 KB or more, and source maps, which lead into the template now.
+
+### Speed and size
+
+- Made compilation faster: the plugin's part of a build of Bitwarden's 5,567 files takes 2.1 s of CPU time instead of 44.7 s. Small apps gain little, since most of their `vite build` is Vite's own work.
+- Made apps that call `platformBrowserDynamic()` about 500 kB smaller, without the Angular compiler.
+- Made the native packages bigger, mostly by the type checker, which they contain also without `typeCheck`: 32.4 MB instead of 14.4 MB on Linux x64.
+
 ## 0.0.48 - 2026-12-15
 
 - Added critical CSS for server-rendered pages (`inlineCriticalCss`, on by default like the Angular CLI) for `@angular/ssr` 19 to 22.3, and shipped the SSR page as `index.csr.html` too, so `RenderMode.Client` routes work.

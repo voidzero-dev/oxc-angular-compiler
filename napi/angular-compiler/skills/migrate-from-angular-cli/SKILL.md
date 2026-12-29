@@ -10,8 +10,8 @@ description: >-
   work.
 license: MIT
 compatibility: >-
-  Angular 19 to 22, Vite 8 (Node.js 20.19+ or 22.12+), npm or pnpm. For tests Vitest 4.1 or 5 (5 needs
-  Node.js 22.12+, 24 or 26+). To check the result, a browser that the agent can drive.
+  @oxc-angular/vite 0.1 or later, Angular 19 to 22, Vite 8 (Node.js 20.19+ or 22.12+), npm or pnpm. For tests
+  Vitest 4.1 or 5 (5 needs Node.js 22.12+, 24 or 26+). To check the result, a browser that the agent can drive.
 ---
 
 # Migrate from the Angular CLI to `@oxc-angular/vite`
@@ -169,7 +169,8 @@ export default defineConfig(({ mode }) => ({
   warns and names its own option for it. Set that.
 - With a theme of Angular Material, or `light-dark()` in the styles, add
   `cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite rewrites
-  `light-dark()`, and a dark mode that the app switches on stays light, only in the build and without a message.
+  `light-dark()`, and a dark mode that the app switches on stays light, only in the build and without a message. If no
+  stylesheet sets `color-scheme`, both colours are lost.
 
 Go on when `npx vite build` ends without an error or a warning about options, and `npx vite` shows the page.
 

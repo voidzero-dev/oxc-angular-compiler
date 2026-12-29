@@ -11,7 +11,7 @@ A high-performance, Rust-based Angular compiler for Node.js. Provides both a sta
 - **Type checking** - `oxc-ngc`, which reports what `ngc --noEmit` reports, and the option
   `typeCheck` of the Vite plugin
 - **Cross-file elision** - Type-only import and export detection and removal
-- **Drop-in replacement** - Compatible API with @angular/compiler-cli
+- **Follows ngtsc** - Output and errors are compared with those of `@angular/compiler-cli`
 - **Migration** - [A guide](#migrating-from-the-angular-cli) for projects of the Angular CLI, and a
   skill that lets a coding agent do it
 
@@ -40,6 +40,8 @@ export default defineConfig({
       tsconfig: 'tsconfig.app.json',
       // Type errors, those of templates too, in the terminal, over the page and in builds
       typeCheck: true,
+      // As in the tsconfig of `ng new`
+      strictInjectionParameters: true,
     }),
   ],
 })
@@ -157,7 +159,8 @@ Scripts and styles are now in `assets/` and have other names. If the server has 
 
 With a theme of Angular Material, or `light-dark()` in the styles, add
 `cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite
-rewrites `light-dark()`, and a dark mode that the app switches on stays light in the build.
+rewrites `light-dark()`, and a dark mode that the app switches on stays light in the build. If no stylesheet
+sets `color-scheme`, both colours are lost.
 
 An app with NgModules can get a third bigger, since all that an NgModule imports stays in it.
 
@@ -664,7 +667,7 @@ interface PluginOptions {
 
 For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it falls back to `build.minify`. In dev, `"auto"` defaults to `false`.
 
-Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies.
+Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies. That rewrites `light-dark()` too, see the note on it in [the guide](#a-normal-project).
 
 Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import.
 

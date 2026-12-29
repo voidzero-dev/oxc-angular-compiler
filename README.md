@@ -9,7 +9,7 @@ A high-performance Angular template compiler written in Rust, leveraging the [Ox
 
 - **Rust-Powered Performance** - Native compilation via NAPI-RS for maximum speed
 - **Vite Integration** - First-class Vite plugin with full HMR support
-- **Drop-in Compatible** - API compatible with `@angular/compiler-cli`
+- **Follows ngtsc** - Output and errors are compared with those of `@angular/compiler-cli`
 - **Full Angular Support** - Components, directives, pipes, injectables, and NgModules
 - **Hot Module Replacement** - Fast refresh for templates and styles during development
 - **Style Encapsulation** - ViewEncapsulation.Emulated, None, and ShadowDom support
@@ -165,7 +165,7 @@ HTML Template
       ↓
   INGESTION       → Intermediate Representation (IR)
       ↓
-TRANSFORMATION    → 67 optimization phases
+TRANSFORMATION    → 75 optimization phases
       ↓
    EMISSION       → Output AST
       ↓
@@ -179,7 +179,7 @@ CODE GENERATION   → JavaScript
 | `parser`    | HTML and expression parsing            |
 | `transform` | HTML to R3 AST transformation          |
 | `ir`        | Intermediate Representation operations |
-| `pipeline`  | 67 transformation phases               |
+| `pipeline`  | 75 transformation phases               |
 | `output`    | JavaScript code generation             |
 | `hmr`       | Hot Module Replacement support         |
 | `styles`    | CSS processing and encapsulation       |
@@ -205,7 +205,7 @@ Pre-built binaries are available for:
 
 ### Prerequisites
 
-- Rust 1.90.0+
+- Rust 1.100+
 - Node.js 20.19.0+
 - pnpm
 
@@ -276,7 +276,7 @@ oxc-angular-compiler/
 
 ### Bitwarden Web Vault (Cold Production Build)
 
-Measured on Apple M3 Max (16 cores, 128 GB RAM), Node.js 22.22.0, 3 iterations averaged.
+Measured with a version before 0.1.0 on Apple M3 Max (16 cores, 128 GB RAM), Node.js 22.22.0, 3 iterations averaged.
 
 | Builder                      | Average   | Speedup   |
 | ---------------------------- | --------- | --------- |
