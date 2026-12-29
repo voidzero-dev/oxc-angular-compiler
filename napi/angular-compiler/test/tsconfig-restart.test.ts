@@ -4,6 +4,7 @@
  * keeps the `paths` that it has read, so compiling again would not be enough.
  */
 import {
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readdirSync,
@@ -14,6 +15,7 @@ import {
 } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { setTimeout as sleep } from 'node:timers/promises'
 
 import { watch } from 'rolldown'
 import {
@@ -28,6 +30,7 @@ import {
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
 
 // The builds and servers of one test can take seconds on a busy machine.
 vi.setConfig({ testTimeout: 60_000 })
@@ -106,7 +109,7 @@ async function start(
         ...(typeof options === 'function' ? options(dir) : options),
       }),
     ],
-    server: { middlewareMode: true, ws: false, watch: null },
+    server: { middlewareMode: true, ws: false, watch: null, ...config.server },
   })
   onTestFinished(() => server.close())
   return {
@@ -136,10 +139,13 @@ async function start(
 }
 
 // Where the `paths` can be, for the app in the directory `dir`.
-const cases: Record<
-  string,
-  { file: string; files: (dir: string) => Record<string, Json>; tsconfig?: string }
-> = {
+interface Case {
+  file: string
+  files: (dir: string) => Record<string, Json>
+  tsconfig?: string
+}
+
+const cases: Record<string, Case> = {
   'the tsconfig.json of the root': {
     file: 'app/tsconfig.json',
     files: (dir) => ({ 'app/tsconfig.json': { compilerOptions: { ...OPTIONS, ...paths(dir) } } }),
@@ -169,6 +175,42 @@ const cases: Record<
   },
 }
 
+/** The same with a name in another case than on the disk, for those that ignore case. */
+const casesInAnotherCase: Record<string, Case> = {
+  'a base in the root': {
+    file: 'app/tsconfig.base.json',
+    files: (dir) => ({
+      'app/tsconfig.base.json': { compilerOptions: paths(dir) },
+      'app/tsconfig.json': { extends: './tsconfig.Base.json', compilerOptions: OPTIONS },
+    }),
+  },
+  'a base outside of the root': {
+    file: 'tsconfig.base.json',
+    files: (dir) => ({
+      'tsconfig.base.json': { compilerOptions: paths(`app/${dir}`) },
+      'app/tsconfig.json': { extends: '../tsconfig.Base.json', compilerOptions: OPTIONS },
+    }),
+  },
+  'a referenced config': {
+    file: 'app/tsconfig.app.json',
+    files: (dir) => ({
+      'app/tsconfig.app.json': {
+        compilerOptions: { ...OPTIONS, ...paths(dir) },
+        include: ['src'],
+      },
+      'app/tsconfig.json': { files: [], references: [{ path: './tsconfig.App.json' }] },
+    }),
+  },
+  'the `tsconfig` option': {
+    file: 'app/tsconfig.app.json',
+    files: (dir) => ({
+      'app/tsconfig.app.json': { compilerOptions: { ...OPTIONS, ...paths(dir) } },
+    }),
+    tsconfig: 'app/tsconfig.App.json',
+  },
+}
+const ignoresCase = existsSync(swapCase(tmpdir()))
+
 describe('a changed tsconfig in the dev server', () => {
   it.each(Object.entries(cases))(
     'restarts for `paths` in %s',
@@ -184,6 +226,30 @@ describe('a changed tsconfig in the dev server', () => {
       // The new server watches as well.
       expect(await app.change({ [file]: files('one')[file] })).toBe(1)
       expect(await app.app()).toEqual(['ONE', 'one'])
+    },
+  )
+
+  // With the names that the watcher tells of.
+  it.runIf(ignoresCase).each(Object.entries(casesInAnotherCase))(
+    'restarts for `paths` in %s that is named in another case',
+    async (_, { file, files, tsconfig }) => {
+      const app = await start(
+        files('one'),
+        (dir) => ({ ...(tsconfig && { tsconfig: join(dir, tsconfig) }) }),
+        { server: { watch: {} } },
+      )
+      expect(await app.app()).toEqual(['ONE', 'one'])
+      for (const dir of ['two', 'one']) {
+        await vi.waitFor(
+          async () => {
+            // Again and again, as a watcher can begin late.
+            app.write(file, files(dir)[file]!)
+            await sleep(500)
+            expect(await app.app()).toEqual([dir.toUpperCase(), dir])
+          },
+          { timeout: 20_000, interval: 100 },
+        )
+      }
     },
   )
 
@@ -346,16 +412,18 @@ describe('a changed tsconfig in `vite build --watch`', () => {
     return { write, messages, watcher, builds: (text: string) => expectBuild(root, text) }
   }
 
-  it.each(Object.entries(cases))(
-    'builds with the new `paths` of %s',
-    async (_, { file, files, tsconfig }) => {
-      const app = await watchApp(files('one'), tsconfig)
-      await app.builds('ONE')
-      app.write(file, files('two')[file]!)
-      await app.builds('TWO')
-      app.write(file, files('one')[file]!)
-      await app.builds('ONE')
-    },
+  async function expectBuilds(_: string, { file, files, tsconfig }: Case) {
+    const app = await watchApp(files('one'), tsconfig)
+    await app.builds('ONE')
+    app.write(file, files('two')[file]!)
+    await app.builds('TWO')
+    app.write(file, files('one')[file]!)
+    await app.builds('ONE')
+  }
+  it.each(Object.entries(cases))('builds with the new `paths` of %s', expectBuilds)
+  it.runIf(ignoresCase).each(Object.entries(casesInAnotherCase))(
+    'builds with the new `paths` of %s that is named in another case',
+    expectBuilds,
   )
 
   it('warns about options that it cannot use', async () => {
@@ -399,24 +467,26 @@ describe('a changed tsconfig in `vite build --watch`', () => {
 
 // Rolldown watches the tsconfig itself, but not the ones that it extends. tsdown does as Rolldown.
 describe('a changed tsconfig in the watch mode of Rolldown', () => {
-  it.each(Object.entries(cases))(
-    'builds with the new `paths` of %s',
-    async (_, { file, files, tsconfig }) => {
-      const { dir, write } = createProject(files('one'))
-      const cwd = join(dir, 'app')
-      const watcher = watch({
-        cwd,
-        input: 'src/app.ts',
-        external: [/^@angular\//, 'tslib'],
-        plugins: angular({ zoneless: true, ...(tsconfig && { tsconfig: join(dir, tsconfig) }) }),
-        output: { file: join(cwd, 'dist/app.js') },
-      })
-      onTestFinished(() => watcher.close())
-      await expectBuild(cwd, 'ONE')
-      write(file, files('two')[file]!)
-      await expectBuild(cwd, 'TWO')
-      write(file, files('one')[file]!)
-      await expectBuild(cwd, 'ONE')
-    },
+  async function expectBuilds(_: string, { file, files, tsconfig }: Case) {
+    const { dir, write } = createProject(files('one'))
+    const cwd = join(dir, 'app')
+    const watcher = watch({
+      cwd,
+      input: 'src/app.ts',
+      external: [/^@angular\//, 'tslib'],
+      plugins: angular({ zoneless: true, ...(tsconfig && { tsconfig: join(dir, tsconfig) }) }),
+      output: { file: join(cwd, 'dist/app.js') },
+    })
+    onTestFinished(() => watcher.close())
+    await expectBuild(cwd, 'ONE')
+    write(file, files('two')[file]!)
+    await expectBuild(cwd, 'TWO')
+    write(file, files('one')[file]!)
+    await expectBuild(cwd, 'ONE')
+  }
+  it.each(Object.entries(cases))('builds with the new `paths` of %s', expectBuilds)
+  it.runIf(ignoresCase).each(Object.entries(casesInAnotherCase))(
+    'builds with the new `paths` of %s that is named in another case',
+    expectBuilds,
   )
 })
