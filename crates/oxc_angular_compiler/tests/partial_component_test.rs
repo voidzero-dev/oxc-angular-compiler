@@ -5,7 +5,9 @@
 //! emitter is actually used.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{CompilationMode, TransformOptions, link, transform_angular_file};
+use oxc_angular_compiler::{
+    CompilationMode, ResolvedResources, TransformOptions, link, transform_angular_file,
+};
 
 fn compile_partial(allocator: &Allocator, filename: &str, source: &str) -> String {
     let options =
@@ -446,8 +448,8 @@ export class FooComponent {
 
 /// ngtsc flattens and resolves `imports` before it lists `dependencies`: a
 /// nested array, a namespace member, a spread and a `const` array named by
-/// `imports` all reach it, once per class. `forwardRef` stays a forward
-/// reference.
+/// `imports` all reach it, once per class. One `forwardRef` makes every entry a
+/// forward reference.
 #[test]
 fn partial_dependencies_list_classes_of_every_imports_entry() {
     let allocator = Allocator::default();
@@ -475,10 +477,10 @@ export class ChildC {}
     let compact: String = code.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         compact.contains(
-            "dependencies:[{kind:\"directive\",type:ChildA,selector:\"*\"},\
-             {kind:\"directive\",type:OtherB,selector:\"*\"},\
-             {kind:\"directive\",type:ns.ChildB,selector:\"*\"},\
-             {kind:\"directive\",type:i0.forwardRef(function(){returnChildC;}),selector:\"*\"}]"
+            "dependencies:[{kind:\"directive\",type:i0.forwardRef(()=>ChildA),selector:\"*\"},\
+             {kind:\"directive\",type:i0.forwardRef(()=>OtherB),selector:\"*\"},\
+             {kind:\"directive\",type:i0.forwardRef(()=>ns.ChildB),selector:\"*\"},\
+             {kind:\"component\",type:i0.forwardRef(()=>ChildC),selector:\"child-c\"}]"
         ),
         "got:\n{code}"
     );
@@ -642,7 +644,7 @@ export class C {
 ";
     let code = compile_partial(&allocator, "test.ts", source);
     assert!(
-        code.contains("predicate:i0.forwardRef(function") && code.contains("return ChildDir"),
+        code.contains("predicate:i0.forwardRef(() =>ChildDir)"),
         "expected forwardRef-wrapped predicate, got:\n{code}"
     );
 }
@@ -662,7 +664,7 @@ export class C {
 ";
     let code = compile_partial(&allocator, "test.ts", source);
     assert!(
-        code.contains("predicate:i0.forwardRef(function") && code.contains("isSignal:true"),
+        code.contains("predicate:i0.forwardRef(() =>ChildDir)") && code.contains("isSignal:true"),
         "expected forwardRef-wrapped signal predicate, got:\n{code}"
     );
 }
@@ -697,4 +699,65 @@ export class C {
         "linked output should wire the content query, got:\n{}",
         linked.code
     );
+}
+
+/// A component without a selector gets ngtsc's default one: linked without
+/// `selectors`, it would throw when it is created.
+#[test]
+fn component_without_a_selector_gets_the_default_one() {
+    let allocator = Allocator::default();
+    for metadata in ["template: ''", "selector: '', template: ''"] {
+        let source = format!(
+            "import {{ Component }} from '@angular/core';\n@Component({{ {metadata} }}) export class C {{}}"
+        );
+        let code = compile_partial(&allocator, "test.ts", &source);
+        assert!(code.contains(r#"selector:"ng-component""#), "{metadata}:\n{code}");
+        let linked = link(&allocator, &code, "test.mjs").code;
+        assert!(linked.contains(r#"selectors: [["ng-component"]]"#), "{metadata}:\n{linked}");
+    }
+}
+
+/// `ɵɵComponentDeclaration` lists the `<ng-content>` selectors in partial mode
+/// too: a consumer's NG8011 check reads them.
+#[test]
+fn partial_dts_lists_the_ng_content_selectors() {
+    let allocator = Allocator::default();
+    let source = "import { Component } from '@angular/core';
+@Component({ selector: 'q-q', template: '<ng-content/>@if (a) {<ng-content select=\"[slot], b\"/>}' })
+export class Q { a = 1; }
+";
+    let options =
+        TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
+    let result = transform_angular_file(&allocator, "q.ts", source, Some(&options), None);
+    let members = &result.dts_declarations[0].members;
+    assert!(
+        members.ends_with(
+            r#"ɵɵComponentDeclaration<Q, "q-q", never, {}, {}, never, ["*", "[slot], b"], true, never>;"#
+        ),
+        "{members}"
+    );
+}
+
+/// The `styles` of a partial declaration include the template's `<link>`s and
+/// `<style>`s: the linker reads only this list.
+#[test]
+fn partial_styles_include_the_styles_of_the_template() {
+    let allocator = Allocator::default();
+    let source = "import { Component } from '@angular/core';
+@Component({ selector: 'a-a', styles: 'b{color:red}',
+  template: '<style>s{color:gray}</style><link rel=\"stylesheet\" href=\"./b.css\"><s>t</s>' })
+export class A {}
+";
+    let options =
+        TransformOptions { compilation_mode: CompilationMode::Partial, ..Default::default() };
+    let resources = ResolvedResources {
+        templates: Default::default(),
+        styles: std::iter::once(("./b.css".into(), vec!["i{color:blue}".into()])).collect(),
+    };
+    let result =
+        transform_angular_file(&allocator, "a.ts", source, Some(&options), Some(&resources));
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
+    let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+    let styles = r#"isInline:true,styles:["i{color:blue}","b{color:red}","s{color:gray}"]"#;
+    assert!(compact.contains(styles), "{}", result.code);
 }

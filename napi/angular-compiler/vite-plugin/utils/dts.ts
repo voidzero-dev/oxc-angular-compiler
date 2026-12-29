@@ -201,7 +201,7 @@ export function isProjectTsSource(id: string): boolean {
   )
 }
 
-function realPathOrSelf(path: string): string {
+export function realPathOrSelf(path: string): string {
   try {
     return realpathSync.native(path)
   } catch {

@@ -7,6 +7,7 @@
 
 use std::ptr::NonNull;
 
+use super::generate_advance::get_slot_dependency_in_expressions;
 use crate::ir::enums::I18nExpressionFor;
 use crate::ir::ops::{CreateOp, Op, UpdateOp, XrefId};
 use crate::pipeline::compilation::ComponentCompilationJob;
@@ -179,27 +180,14 @@ fn check_has_different_target(update_op: &UpdateOp<'_>, expected_xref: Option<Xr
         return false;
     };
 
-    // Check ops that have the DependsOnSlotContextTrait (have a target field)
-    if let Some(target) = get_update_op_target(update_op) {
-        if target != expected {
-            return true;
-        }
-    }
-
-    // For Statement and Variable ops, we'd need to check expressions within them
-    // This would require a visitor pattern for expressions containing StoreLet
-    // For now, we check the common case where the op itself has a target
-    match update_op {
+    let target = match update_op {
+        // Some expressions depend on a slot as well (e.g. `storeLet`).
         UpdateOp::Statement(_) | UpdateOp::Variable(_) => {
-            // These ops may contain expressions with targets (e.g., StoreLet)
-            // A full implementation would visit all expressions, but for most
-            // cases, these ops don't contain slot-dependent expressions
-            // The current implementation is a simplification that works for
-            // the common case
-            false
+            get_slot_dependency_in_expressions(update_op).map(|(target, _)| target)
         }
-        _ => false,
-    }
+        _ => get_update_op_target(update_op),
+    };
+    target.is_some_and(|target| target != expected)
 }
 
 /// Gets the target XrefId from an update op if it has the DependsOnSlotContextTrait.
@@ -219,6 +207,8 @@ fn get_update_op_target(op: &UpdateOp<'_>) -> Option<XrefId> {
         UpdateOp::Conditional(o) => Some(o.target),
         UpdateOp::Boundary(o) => Some(o.target),
         UpdateOp::I18nExpression(o) => Some(o.target),
+        UpdateOp::DeferWhen(o) => Some(o.defer),
+        UpdateOp::Control(o) => Some(o.target),
         // These ops don't have the DependsOnSlotContextTrait
         UpdateOp::ListEnd(_)
         | UpdateOp::Advance(_)
@@ -226,9 +216,7 @@ fn get_update_op_target(op: &UpdateOp<'_>) -> Option<XrefId> {
         | UpdateOp::Binding(_)
         | UpdateOp::AnimationBinding(_)
         | UpdateOp::Variable(_)
-        | UpdateOp::Control(_)
-        | UpdateOp::Statement(_)
-        | UpdateOp::DeferWhen(_) => None,
+        | UpdateOp::Statement(_) => None,
     }
 }
 

@@ -696,6 +696,7 @@ fn propagate_slots_to_expressions(
                     update_slots_in_output_expression(value, slot_map);
                 }
             }
+            OutputStatement::TsIgnore => {}
             OutputStatement::DeclareFunction(func) => {
                 for stmt in func.statements.iter_mut() {
                     update_slots_in_output_statement(stmt, slot_map);

@@ -4,9 +4,11 @@
 //!
 //! Ported from Angular's `ml_parser/lexer.ts`.
 
-use super::entities::{decode_entity, get_named_entities};
+use super::entities::{decode_code_point, decode_entity, get_named_entities};
 use super::tags::{TagContentType, get_html_tag_definition};
-use crate::util::chars;
+use crate::parser::TemplateSyntax;
+use crate::transform::control_flow::{is_else_if_pattern, is_two_word_block_name};
+use crate::util::chars::{self, is_js_whitespace, js_trim};
 
 /// Supported block keywords for Angular control flow.
 /// Matches Angular's SUPPORTED_BLOCKS array from lexer.ts.
@@ -23,8 +25,6 @@ const SUPPORTED_BLOCKS: &[&str] = &[
     "loading",
     "boundary",
     "error",
-    // Lexed as Angular does; the parser has no `@content` block yet, so it is an
-    // unknown block ("Unrecognized block @content.").
     "content",
 ];
 
@@ -317,7 +317,11 @@ impl HtmlToken {
 /// Normalizes line endings in text content.
 /// Per HTML5 spec, CRLF and standalone CR are converted to LF.
 fn normalize_line_endings(text: &str) -> String {
-    text.replace("\r\n", "\n").replace('\r', "\n")
+    if text.contains('\r') {
+        text.replace("\r\n", "\n").replace('\r', "\n")
+    } else {
+        text.to_string()
+    }
 }
 
 /// Converts byte offsets to line:column positions, in one pass over the input.
@@ -346,17 +350,6 @@ fn offsets_to_positions(input: &str, offsets: &[u32]) -> Vec<(u32, u32)> {
         positions[i] = (line, col);
     }
     positions
-}
-
-/// Whether JavaScript's `String.prototype.trim` and `parseInt` skip `ch` as whitespace: Rust's whitespace but
-/// U+0085, which JavaScript does not count, and U+FEFF, which it does.
-fn is_js_whitespace(ch: char) -> bool {
-    (ch.is_whitespace() && ch != '\u{85}') || ch == '\u{feff}'
-}
-
-/// `text` without the whitespace JavaScript's `String.prototype.trim` removes at its ends.
-fn js_trim(text: &str) -> &str {
-    text.trim_matches(is_js_whitespace)
 }
 
 /// The value JavaScript's `parseInt(digits, radix)` gives, for the values a character can have: leading whitespace
@@ -555,12 +548,17 @@ pub struct HtmlLexer<'a> {
     entity_error: Option<EntityError>,
     /// Enable escape sequence processing (for inline template strings).
     escaped_string: bool,
+    /// Whether the line endings in the switch value of an ICU are normalized
+    /// (`i18nNormalizeLineEndingsInICUs`).
+    normalize_icu_line_endings: bool,
     /// Enable block tokenization (default: true).
     /// When enabled, standalone `}` characters become BLOCK_CLOSE tokens.
     tokenize_blocks: bool,
     /// Enable @let tokenization (default: true).
     /// When disabled, @let is treated as text or incomplete block.
     tokenize_let: bool,
+    /// The syntax to read.
+    syntax: TemplateSyntax,
     /// Characters to consider as leading trivia (for source map optimization).
     leading_trivia_chars: Option<Vec<char>>,
     /// Range start position (for processing a sub-range of input).
@@ -599,8 +597,10 @@ impl<'a> HtmlLexer<'a> {
             tag_stopped: false,
             entity_error: None,
             escaped_string: false,
+            normalize_icu_line_endings: false,
             tokenize_blocks: true, // default to true like Angular
             tokenize_let: true,    // default to true like Angular
+            syntax: TemplateSyntax::LATEST,
             leading_trivia_chars: None,
             range_start_pos: 0,
             range_end_pos: length,
@@ -636,6 +636,13 @@ impl<'a> HtmlLexer<'a> {
         self
     }
 
+    /// Normalizes the line endings in the switch value of an ICU, as everywhere else in a template.
+    #[must_use]
+    pub fn with_normalized_icu_line_endings(mut self, enabled: bool) -> Self {
+        self.normalize_icu_line_endings = enabled;
+        self
+    }
+
     /// Enables or disables block tokenization.
     pub fn with_blocks(mut self, enabled: bool) -> Self {
         self.tokenize_blocks = enabled;
@@ -645,6 +652,13 @@ impl<'a> HtmlLexer<'a> {
     /// Enables or disables @let tokenization.
     pub fn with_let(mut self, enabled: bool) -> Self {
         self.tokenize_let = enabled;
+        self
+    }
+
+    /// Sets the syntax to read (default: that of the latest Angular version).
+    #[must_use]
+    pub fn with_syntax(mut self, syntax: TemplateSyntax) -> Self {
+        self.syntax = syntax;
         self
     }
 
@@ -750,7 +764,7 @@ impl<'a> HtmlLexer<'a> {
                             let icu_switch = before(1) == Some(HtmlTokenType::ExpansionFormStart);
                             let icu_type = before(1) == Some(HtmlTokenType::RawText)
                                 && before(2) == Some(HtmlTokenType::ExpansionFormStart);
-                            !icu_switch && !icu_type
+                            (!icu_switch || self.normalize_icu_line_endings) && !icu_type
                         }
                         _ => false,
                     }
@@ -885,8 +899,25 @@ impl<'a> HtmlLexer<'a> {
         HtmlTokenizeResult { tokens: merge_text_tokens(tokens), errors: self.errors }
     }
 
+    /// The character at byte `pos` when it is ASCII and no backslash, which starts an escape. Most characters of a
+    /// template are, and the cursor reads such a character as it is.
+    #[inline]
+    fn plain_char_at(&self, pos: usize) -> Option<char> {
+        if pos >= self.length as usize {
+            return None;
+        }
+        self.input
+            .as_bytes()
+            .get(pos)
+            .filter(|&&byte| byte.is_ascii() && byte != b'\\')
+            .map(|&byte| byte.into())
+    }
+
     /// Peeks at the raw current character (no escape processing).
     fn raw_peek(&self) -> char {
+        if let Some(ch) = self.plain_char_at(self.index as usize) {
+            return ch;
+        }
         if self.index >= self.length {
             chars::EOF
         } else {
@@ -895,13 +926,20 @@ impl<'a> HtmlLexer<'a> {
     }
 
     /// Peeks at the current character (handles escape sequences when escaped_string is true).
+    #[inline]
     fn peek(&self) -> char {
         self.cursor_char_at(self.index as usize)
     }
 
     /// The character the cursor reads at byte `pos`: an escape is decoded, unless it starts right after a line
     /// continuation.
+    #[inline]
     fn cursor_char_at(&self, pos: usize) -> char {
+        self.plain_char_at(pos).unwrap_or_else(|| self.decoded_char_at(pos))
+    }
+
+    /// [`Self::cursor_char_at`] for any character.
+    fn decoded_char_at(&self, pos: usize) -> char {
         let ch = self.input.get(pos..self.length as usize).and_then(|s| s.chars().next());
         let Some(ch) = ch else { return chars::EOF };
         if !self.escaped_string || ch != '\\' || self.reads_raw_at(pos) {
@@ -933,9 +971,9 @@ impl<'a> HtmlLexer<'a> {
     fn push_attr_value_text(&mut self, start: u32, end: u32) {
         let text = &self.input[start as usize..end as usize];
         let normalized = self.normalize_plain_line_endings(text);
-        self.tokens.push(HtmlToken::with_part(
+        self.tokens.push(HtmlToken::new(
             HtmlTokenType::AttrValueText,
-            &normalized,
+            vec![normalized],
             start,
             end,
         ));
@@ -991,6 +1029,9 @@ impl<'a> HtmlLexer<'a> {
 
     /// The byte after the cursor character at `pos`: a whole escape, unless it is read as is.
     fn cursor_char_end(&self, pos: usize) -> usize {
+        if self.plain_char_at(pos).is_some() {
+            return pos + 1;
+        }
         let ch = self.input[pos..].chars().next().unwrap_or(chars::EOF);
         if !self.escaped_string || ch != '\\' || self.reads_raw_at(pos) {
             return pos + ch.len_utf8();
@@ -1205,6 +1246,14 @@ impl<'a> HtmlLexer<'a> {
 
     /// Advances the index and returns the current character, then skips a line continuation the cursor lands on.
     fn advance(&mut self) -> char {
+        if let Some(ch) = self.plain_char_at(self.index as usize)
+            && !matches!(ch, '\n' | '\r')
+        {
+            self.index += 1;
+            self.column += 1;
+            self.skip_line_continuation();
+            return ch;
+        }
         if self.index >= self.length {
             return chars::EOF;
         }
@@ -1254,11 +1303,32 @@ impl<'a> HtmlLexer<'a> {
         ch
     }
 
+    /// Advances over the printable ASCII characters before the next backslash or character that `is_special` holds for.
+    /// Each of them is one byte and one column wide, and starts no escape.
+    fn advance_over_plain(&mut self, is_special: impl Fn(u8) -> bool) {
+        let rest = &self.input.as_bytes()[self.index as usize..self.length as usize];
+        let is_plain =
+            |byte: &&u8| matches!(byte, b' '..=b'~') && **byte != b'\\' && !is_special(**byte);
+        let count = rest.iter().take_while(is_plain).count() as u32;
+        if count > 0 {
+            self.index += count;
+            self.column += count;
+            self.skip_line_continuation();
+        }
+    }
+
     /// Checks if the input starts with the given string at current position.
     fn starts_with(&self, s: &str) -> bool {
         if self.escaped_string {
             // Through the cursor, so an escaped `<` or `{` counts, as in Angular's `_attemptStr`
-            return s.chars().zip(0..).all(|(ch, i)| self.peek_at(i) == ch);
+            let mut pos = self.index as usize;
+            return s.chars().all(|ch| {
+                let matches = self.cursor_char_at(pos) == ch;
+                if matches && pos < self.length as usize {
+                    pos = self.next_cursor_pos(pos);
+                }
+                matches
+            });
         }
         self.input[self.index as usize..].starts_with(s)
     }
@@ -1290,12 +1360,25 @@ impl<'a> HtmlLexer<'a> {
     /// Checks if the current position is the start of a supported block.
     /// A block starts with `@` followed by a supported block keyword.
     fn is_block_start(&self) -> bool {
+        if self.peek() != '@' {
+            return false;
+        }
         // A plain prefix match, as Angular's `_isBlockStart` (`_peekStr`): `@iffy`
         // starts a block named `iffy`, which the parser reports as incomplete.
-        self.peek() == '@'
-            && SUPPORTED_BLOCKS
-                .iter()
-                .any(|name| name.chars().zip(1..).all(|(ch, i)| self.peek_at(i) == ch))
+        !self.syntax.text_at_signs
+            || SUPPORTED_BLOCKS.iter().any(|&name| {
+                name.chars().zip(1..).all(|(ch, i)| self.peek_at(i) == ch)
+                    && match name {
+                        "content" => self.syntax.content_blocks,
+                        "boundary" => self.syntax.boundary_blocks,
+                        _ => true,
+                    }
+            })
+    }
+
+    /// Whether the character after a `<` makes it a processing instruction (`<?`).
+    fn starts_processing_instruction(&self, next: char) -> bool {
+        next == '?' && self.syntax.processing_instructions
     }
 
     /// Scans a single token.
@@ -1349,8 +1432,10 @@ impl<'a> HtmlLexer<'a> {
             return;
         }
 
-        // Check for interpolation
-        if self.starts_with(self.interpolation_start) {
+        // Check for interpolation. Between the cases of an ICU there is none: Angular's `_tokenizeExpansionForm`
+        // reads a `{{` there as a case with an empty value.
+        let in_expansion_form = self.tokenize_icu && self.is_in_expansion_form();
+        if !in_expansion_form && self.starts_with(self.interpolation_start) {
             // Emit empty Text token before interpolation, as Angular's `_consumeWithInterpolation` starts one
             // This ensures interpolations are always surrounded by Text tokens for proper parsing
             // (Angular's lexer behavior - empty tokens get filtered at parser level)
@@ -1361,7 +1446,7 @@ impl<'a> HtmlLexer<'a> {
             if needs_text_before {
                 self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "", start, start));
             }
-            self.scan_interpolation(start);
+            self.scan_interpolation(HtmlTokenType::Interpolation, false, |_| false);
             // Emit empty Text token after interpolation
             let after_interp = self.index;
             self.tokens.push(HtmlToken::with_part(
@@ -1370,6 +1455,11 @@ impl<'a> HtmlLexer<'a> {
                 after_interp,
                 after_interp,
             ));
+            // The text goes on after it. Angular's `_isTextEnd` ends a text in a case of an ICU at
+            // no `@`, so what looks like a block or a `@let` there is text.
+            if self.peek() == '@' && self.is_in_expansion_case() {
+                self.scan_text(after_interp);
+            }
             return;
         }
 
@@ -1381,11 +1471,17 @@ impl<'a> HtmlLexer<'a> {
             // An underscore starts a name only for a selectorless component.
             if next == '/'
                 || next == '!'
-                || next == '?'
+                || self.starts_processing_instruction(next)
                 || next.is_ascii_alphabetic()
                 || (next == '_' && self.selectorless_enabled)
             {
                 self.scan_tag(start);
+                return;
+            }
+            // Between the cases of an ICU, it is a text of its own (Angular's `_consumeTagOpen` ends there).
+            if in_expansion_form {
+                self.advance();
+                self.tokens.push(HtmlToken::with_part(HtmlTokenType::Text, "<", start, self.index));
                 return;
             }
             // Otherwise, treat `<` as start of text
@@ -1415,7 +1511,7 @@ impl<'a> HtmlLexer<'a> {
                 }
                 // Whitespace allowed in name - continue
                 self.advance();
-            } else if chars::is_identifier_part(ch) {
+            } else if ch.is_ascii_alphanumeric() || ch == '_' {
                 spaces_in_name_allowed = true;
                 self.advance();
             } else {
@@ -1424,28 +1520,17 @@ impl<'a> HtmlLexer<'a> {
             }
         }
 
-        // Normalize whitespace: collapse multiple spaces/tabs into single space.
-        // Upstream `_getBlockName` only `.trim()`s, so a name like `else  if`
-        // keeps its double space in the "Incomplete block" message, `else\nif`
-        // fails its `/^else[^\S\r\n]+if/` else-if pattern (no newline allowed),
-        // and `default  never` fails the strict `=== 'default never'` check
-        // that accepts `@default never;`. Here they normalize to
-        // `else if`/`default never` and are accepted.
-        let raw = self.input[name_start as usize..self.index as usize].trim();
-        let mut result = String::with_capacity(raw.len());
-        let mut prev_was_whitespace = false;
-        for ch in raw.chars() {
-            if ch.is_whitespace() {
-                if !prev_was_whitespace {
-                    result.push(' ');
-                    prev_was_whitespace = true;
-                }
-            } else {
-                result.push(ch);
-                prev_was_whitespace = false;
+        // The other names keep their whitespace: `else\nif` is an unknown block.
+        let name = js_trim(&self.input[name_start as usize..self.index as usize]);
+        if self.syntax.normalized_block_names {
+            if is_else_if_pattern(name) {
+                return "else if".to_string();
+            }
+            if is_two_word_block_name(name, "default", "never") {
+                return "default never".to_string();
             }
         }
-        result
+        name.to_string()
     }
 
     /// Scans a block (@if, @for, etc.).
@@ -1464,12 +1549,11 @@ impl<'a> HtmlLexer<'a> {
             self.index,
         ));
 
-        // Skip whitespace
-        self.skip_whitespace();
-
-        // Check for parameters
+        // Check for parameters. The name took the whitespace after it: an empty name, which an `@`
+        // of an older version has, takes none, so `@ {` is an incomplete block.
         let mut params_unclosed = false;
-        if self.peek() == '(' {
+        let has_parameters = self.peek() == '(';
+        if has_parameters {
             self.advance(); // consume (
             if !self.scan_block_parameters() {
                 // As Angular, the block start stays a block start without parameters.
@@ -1480,19 +1564,27 @@ impl<'a> HtmlLexer<'a> {
             // Expect )
             if self.peek() == ')' {
                 self.advance();
+                // Skip whitespace before {
+                self.skip_whitespace();
             } else {
                 // Parameters were not properly closed
                 params_unclosed = true;
             }
         }
 
-        // Skip whitespace before {
-        self.skip_whitespace();
-
         // v22: `@default never;` (optionally `@default never(expr);`) is a switch
         // exhaustive check terminated by `;` rather than a `{ ... }` body. Emit
         // BlockOpenEnd + BlockClose so it parses as an empty, self-closed block.
-        if !params_unclosed && name == "default never" && self.peek() == ';' {
+        let default_never_allowed = if has_parameters {
+            self.syntax.default_never_expression
+        } else {
+            self.syntax.default_never
+        };
+        if default_never_allowed
+            && !params_unclosed
+            && name == "default never"
+            && self.peek() == ';'
+        {
             let semi = self.index;
             self.advance(); // consume ;
             self.tokens.push(HtmlToken::empty(HtmlTokenType::BlockOpenEnd, semi, self.index));
@@ -1510,7 +1602,10 @@ impl<'a> HtmlLexer<'a> {
                 self.index,
             ));
             self.block_depth += 1;
-        } else if !params_unclosed && self.is_block_start() && (name == "case" || name == "default")
+        } else if !params_unclosed
+            && self.syntax.consecutive_cases
+            && self.is_block_start()
+            && (name == "case" || name == "default")
         {
             // Special handling for consecutive @case/@default blocks without braces.
             // Angular allows `@case ('foo') @case ('bar') { ... }` where the first
@@ -1541,62 +1636,15 @@ impl<'a> HtmlLexer<'a> {
             self.advance();
         }
 
-        // Check if we have valid identifier start
-        let first_char = self.peek();
-        let is_valid_name_start =
-            first_char.is_ascii_alphabetic() || first_char == '_' || first_char == '$';
-
-        // Invalid name start (digit, #, etc.) - emit INCOMPLETE_LET with empty name
-        if !is_valid_name_start {
-            // Emit INCOMPLETE_LET with empty name
-            self.tokens.push(HtmlToken::with_part(
-                HtmlTokenType::IncompleteLet,
-                "",
-                start,
-                self.index,
-            ));
-            return;
-        }
-
-        // Read variable name
+        // Read the variable name. As in Angular's `_getLetDeclarationName`, it cannot start with a
+        // digit, and it can be empty: `@let = 1;` is complete.
         let var_name_start = self.index;
-        while chars::is_identifier_part(self.peek()) {
-            self.advance();
+        if !self.peek().is_ascii_digit() {
+            while chars::is_identifier_part(self.peek()) {
+                self.advance();
+            }
         }
         let var_name = self.input[var_name_start as usize..self.index as usize].to_string();
-
-        // Check for invalid characters after name (backslash, #, newline without =)
-        let next = self.peek();
-        if next == '\\' || next == '#' {
-            // Invalid character after name - emit INCOMPLETE_LET
-            self.tokens.push(HtmlToken::with_part(
-                HtmlTokenType::IncompleteLet,
-                &var_name,
-                start,
-                self.index,
-            ));
-            return;
-        }
-
-        // Check for newline without = (skip whitespace first to see if there's an =)
-        if next == '\n' || next == '\r' {
-            let saved_index = self.index;
-
-            // Skip the newline
-            self.advance();
-            self.skip_whitespace();
-            if self.peek() != '=' {
-                // No = after whitespace - incomplete
-                self.tokens.push(HtmlToken::with_part(
-                    HtmlTokenType::IncompleteLet,
-                    &var_name,
-                    start,
-                    saved_index,
-                ));
-                return;
-            }
-            // Continue - we found = after newline
-        }
 
         // Save start position for the name token
         let name_end = self.index;
@@ -1801,6 +1849,7 @@ impl<'a> HtmlLexer<'a> {
     /// read is dropped, and the lexer recovers as Angular's `tokenize` does (see `recover_at_bad_escape`).
     fn advance_while_no_bad_escape(&mut self, pred: impl Fn(char) -> bool) -> bool {
         loop {
+            self.advance_over_plain(|byte| !pred(byte.into()));
             if self.recover_at_bad_escape() {
                 return true;
             }
@@ -1816,6 +1865,7 @@ impl<'a> HtmlLexer<'a> {
     fn skip_whitespace(&mut self) {
         while chars::is_whitespace(self.peek()) {
             self.advance();
+            self.advance_over_plain(|byte| byte != b' ');
         }
     }
 
@@ -1825,120 +1875,105 @@ impl<'a> HtmlLexer<'a> {
         if self.peek() == '<' {
             let next = self.peek_at(1);
             // If the next character is alphabetic, !, / or ? then it is a tag start
-            next.is_ascii_alphabetic() || next == '/' || next == '!' || next == '?'
+            next.is_ascii_alphabetic()
+                || next == '/'
+                || next == '!'
+                || self.starts_processing_instruction(next)
         } else {
             false
         }
     }
 
-    /// Scans an interpolation.
-    fn scan_interpolation(&mut self, start: u32) {
-        // Skip start delimiter
-        for _ in 0..self.interpolation_start.len() {
+    /// Scans an interpolation, whose start marker is at the cursor, as Angular's `_consumeInterpolation`: up to its
+    /// end marker outside quotes, or before a tag start (kept by Angular for backward compatibility), a NUL (which
+    /// its cursor peeks as EOF) or where `ends` says. Once in a `//` comment, no quote starts, but the end marker
+    /// still counts.
+    ///
+    /// Returns false when Angular's cursor throws, with the interpolation lost: at the end of the input after a `//`
+    /// or a backslash, or in a tag (`in_tag`) at a bad escape.
+    fn scan_interpolation(
+        &mut self,
+        token_type: HtmlTokenType,
+        in_tag: bool,
+        ends: impl Fn(&Self) -> bool,
+    ) -> bool {
+        let start = self.index;
+        for _ in 0..self.interpolation_start.chars().count() {
             self.advance();
         }
-
-        // Find end delimiter, handling quoted strings and comments
-        // Angular behavior:
-        // - `}}` ends the interpolation unless we're inside a quoted string
-        // - `//` starts a comment that lasts until `}}` (quotes in comments are ignored)
-        // - Mismatched quotes will capture everything up to EOF
         let expr_start = self.index;
+        let mut expr_end = None;
         let mut in_quote: Option<char> = None;
         let mut in_comment = false;
-
-        // A NUL ends the interpolation, even inside a quote, as in Angular.
-        while self.index < self.length && self.peek() != chars::EOF {
-            let ch = self.peek();
-
-            // Check for tag start - break out of interpolation
-            // (This is for backward compatibility with Angular's behavior)
-            if self.is_tag_start() {
-                // End interpolation token without the closing marker
-                let expr = &self.input[expr_start as usize..self.index as usize];
-                let normalized_expr = self.normalize_plain_line_endings(expr);
-                let parts = vec![self.interpolation_start.to_string(), normalized_expr];
-                self.tokens.push(HtmlToken::new(
-                    HtmlTokenType::Interpolation,
-                    parts,
-                    start,
-                    self.index,
-                ));
-                return;
+        while self.index < self.length && self.peek() != chars::EOF && !ends(self) {
+            if in_tag && self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
+                return false;
             }
-
-            // When not in a quote, check for end delimiter first
-            // (comments don't prevent }} from ending the interpolation)
-            if in_quote.is_none() && self.starts_with(self.interpolation_end) {
+            if self.is_tag_start() {
                 break;
             }
-
-            // Handle escape sequences - skip the escaped char
-            if ch == '\\' {
-                self.advance(); // skip backslash
-                if self.index < self.length {
-                    self.advance(); // skip escaped char
+            if in_quote.is_none() {
+                if self.starts_with(self.interpolation_end) {
+                    expr_end = Some(self.index);
+                    for _ in 0..self.interpolation_end.chars().count() {
+                        self.advance();
+                    }
+                    // Moving past the end onto a bad escape throws before the interpolation token is made.
+                    if in_tag && self.stop_attr_value_at_bad_escape(self.index, self.index) {
+                        return false;
+                    }
+                    break;
                 }
-                continue;
-            }
-
-            // If we're in a quote, check for quote end
-            if let Some(quote_char) = in_quote {
-                if ch == quote_char {
-                    in_quote = None;
-                }
-                self.advance();
-                continue;
-            }
-
-            // Not in a quote - check for // comment start
-            // (once in comment, quotes are ignored until we hit }})
-            if !in_comment && self.starts_with("//") {
-                in_comment = true;
-                self.advance();
-                self.advance();
-                // Like Angular, also take the character after `//` before checking again.
-                if self.peek() == '\\' {
+                // The character after the `//` is read below, so an end marker or a quote right after it does not count.
+                if self.starts_with("//") {
+                    in_comment = true;
                     self.advance();
+                    self.advance();
+                    if self.stop_interpolation_at_end(in_tag) {
+                        return false;
+                    }
+                }
+            }
+            let ch = self.advance();
+            if ch == '\\' {
+                // The next character is escaped.
+                if self.stop_interpolation_at_end(in_tag) {
+                    return false;
                 }
                 self.advance();
-                continue;
-            }
-
-            // Check for quote start (only when not in a comment)
-            if !in_comment && (ch == '"' || ch == '\'' || ch == '`') {
+            } else if Some(ch) == in_quote {
+                in_quote = None;
+            } else if !in_comment && in_quote.is_none() && matches!(ch, '"' | '\'' | '`') {
                 in_quote = Some(ch);
-                self.advance();
-                continue;
             }
-
-            self.advance();
+            // No name ends it, unless the end marker starts like one.
+            let end = self.interpolation_end.as_bytes().first().copied();
+            self.advance_over_plain(|byte| {
+                !(byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'$' | b'.'))
+                    || end.is_none_or(|b| b == byte)
+            });
         }
 
-        let expr = &self.input[expr_start as usize..self.index as usize];
-
-        // Skip end delimiter if present
-        let has_end = self.starts_with(self.interpolation_end);
-        if has_end {
-            for _ in 0..self.interpolation_end.len() {
-                self.advance();
-            }
+        // The parts are [start marker, expression, end marker], without the end marker when there is none.
+        let expr = &self.input[expr_start as usize..expr_end.unwrap_or(self.index) as usize];
+        let mut parts =
+            vec![self.interpolation_start.to_string(), self.normalize_plain_line_endings(expr)];
+        if expr_end.is_some() {
+            parts.push(self.interpolation_end.to_string());
         }
+        self.tokens.push(HtmlToken::new(token_type, parts, start, self.index));
+        true
+    }
 
-        // Create interpolation token with parts: [startMarker, expression, endMarker]
-        // Normalize line endings in the expression (CRLF -> LF, CR -> LF)
-        let normalized_expr = self.normalize_plain_line_endings(expr);
-        let parts = if has_end {
-            vec![
-                self.interpolation_start.to_string(),
-                normalized_expr,
-                self.interpolation_end.to_string(),
-            ]
-        } else {
-            vec![self.interpolation_start.to_string(), normalized_expr]
-        };
-
-        self.tokens.push(HtmlToken::new(HtmlTokenType::Interpolation, parts, start, self.index));
+    /// At the end of the input, reports what Angular's cursor throws when `_consumeInterpolation` moves past it, which
+    /// also stops the tag it is in. Returns whether the cursor was there.
+    fn stop_interpolation_at_end(&mut self, in_tag: bool) -> bool {
+        if self.index < self.length {
+            return false;
+        }
+        self.error(EOF_ERROR);
+        self.tag_stopped |= in_tag;
+        true
     }
 
     /// Scans a tag.
@@ -2043,6 +2078,7 @@ impl<'a> HtmlLexer<'a> {
                 close_start,
                 self.index,
             ));
+            self.scan_tag_content(&prefix, &name);
         } else if self.peek() == '>' {
             let close_start = self.index;
             self.advance();
@@ -2052,24 +2088,7 @@ impl<'a> HtmlLexer<'a> {
                 return;
             }
             self.tokens.push(HtmlToken::empty(HtmlTokenType::TagOpenEnd, close_start, self.index));
-
-            // Check if this tag has raw or escapable raw text content
-            // Use get_html_tag_definition().get_content_type(prefix) to handle
-            // namespace-aware content types (e.g., svg:title is parsable, html:title is escapable raw)
-            let lower_name = name.to_lowercase();
-            let ns_prefix = if prefix.is_empty() { None } else { Some(prefix.as_str()) };
-            let content_type = get_html_tag_definition(&lower_name).get_content_type(ns_prefix);
-            match content_type {
-                TagContentType::RawText => {
-                    self.scan_raw_text_with_tag_close(&prefix, &name, false);
-                }
-                TagContentType::EscapableRawText => {
-                    self.scan_raw_text_with_tag_close(&prefix, &name, true);
-                }
-                TagContentType::Parsable => {
-                    // Normal parsable content, no special handling needed
-                }
-            }
+            self.scan_tag_content(&prefix, &name);
         } else if self.peek() == '/' {
             // `/` without `>` following - Angular consumes the `/` and fails on `>`
             // which marks the tag as incomplete
@@ -2092,19 +2111,34 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
+    /// Scans the raw text after an open tag whose content is raw or escapable raw text. As Angular's
+    /// `_consumeTagOpen`, that is after a self-closed one (`<style/>`) too: its text runs to the next end tag of that
+    /// name.
+    fn scan_tag_content(&mut self, prefix: &str, name: &str) {
+        // The content type depends on the written prefix: `<svg:title>` is parsable, `<title>` is not.
+        let ns_prefix = if prefix.is_empty() { None } else { Some(prefix) };
+        let consume_entities = match get_html_tag_definition(name).get_content_type(ns_prefix) {
+            TagContentType::RawText => false,
+            TagContentType::EscapableRawText => true,
+            TagContentType::Parsable => return,
+        };
+        let close = HtmlToken::with_prefix_name(HtmlTokenType::TagClose, prefix, name, 0, 0);
+        self.scan_raw_text_with_tag_close(name, close, consume_entities);
+    }
+
     /// Scans raw text content until the closing tag.
     /// For RAW_TEXT (script/style): entities are NOT decoded.
     /// For ESCAPABLE_RAW_TEXT (title/textarea): entities ARE decoded.
     ///
-    /// `tag_name` is the opening tag's local name as written. The closing tag is
-    /// matched against it ignoring case — upstream uses `closingTagName =
-    /// parts[1]` for ordinary elements — and the close token is emitted with the
-    /// opening tag's `[prefix, name]` parts, so `</script>` closes the element
-    /// named `:svg:script`.
+    /// `tag_name` is the name in the closing tag, which is matched against it ignoring case:
+    /// the opening tag's local name as written for ordinary elements — upstream uses
+    /// `closingTagName = parts[1]` — and the full name for components. `close` is the token of
+    /// the closing tag, without its position. It has the opening tag's parts, so `</script>`
+    /// closes the element named `:svg:script`.
     fn scan_raw_text_with_tag_close(
         &mut self,
-        prefix: &str,
         tag_name: &str,
+        close: HtmlToken,
         consume_entities: bool,
     ) {
         let token_type =
@@ -2167,13 +2201,7 @@ impl<'a> HtmlLexer<'a> {
                     // Emit the closing tag with the opening tag's parts, like
                     // upstream's `_endToken(openToken.parts)`.
                     self.advance(); // consume >
-                    self.tokens.push(HtmlToken::with_prefix_name(
-                        HtmlTokenType::TagClose,
-                        prefix,
-                        tag_name,
-                        saved_index,
-                        self.index,
-                    ));
+                    self.tokens.push(HtmlToken { start: saved_index, end: self.index, ..close });
                     return;
                 } else {
                     // Not the matching closing tag - revert and include in content
@@ -2217,7 +2245,6 @@ impl<'a> HtmlLexer<'a> {
                 // Angular's lexer ALWAYS emits a text token before a valid entity, even if empty.
                 // This ensures entities are surrounded by text tokens (like interpolations).
                 // We emit the text token first, then try to scan the entity.
-                // If entity scanning fails, we pop the text token and treat & as regular text.
                 let text = &self.input[text_start as usize..self.index as usize];
                 let normalized = self.normalize_plain_line_endings(text);
                 self.tokens.push(HtmlToken::with_part(
@@ -2246,11 +2273,13 @@ impl<'a> HtmlLexer<'a> {
                     }
                     return;
                 } else {
-                    // Not a valid entity - pop the text token we just emitted and
-                    // treat & as regular text. scan_entity() has reverted index to &.
-                    self.tokens.pop();
-                    // Just advance past & and continue accumulating text
+                    // An `&` that starts no entity is a text token of its own. Only tokens of
+                    // text outside raw text are merged at the end, so it stays one, and the
+                    // parser makes a text node of each. scan_entity() has reverted index to &.
+                    let start = self.index;
                     self.advance();
+                    self.tokens.push(HtmlToken::with_part(token_type, "&", start, self.index));
+                    text_start = self.index;
                 }
             } else {
                 self.advance();
@@ -2301,6 +2330,7 @@ impl<'a> HtmlLexer<'a> {
                 close_start,
                 self.index,
             ));
+            self.scan_component_content(&component_name, &prefix, &tag_name);
         } else if self.peek() == '>' {
             let close_start = self.index;
             self.advance();
@@ -2309,26 +2339,7 @@ impl<'a> HtmlLexer<'a> {
                 close_start,
                 self.index,
             ));
-
-            // Check if the tag suffix indicates raw or escapable raw text
-            // For component tags like <MyComp:script> or <MyComp:title>
-            // But NOT when there's a namespace prefix like svg: or math:
-            // Use get_html_tag_definition().get_content_type(prefix) to handle
-            // namespace-aware content types (e.g., svg:title is parsable, html:title is escapable raw)
-            let lower_tag = tag_name.to_lowercase();
-            let ns_prefix = if prefix.is_empty() { None } else { Some(prefix.as_str()) };
-            let content_type = get_html_tag_definition(&lower_tag).get_content_type(ns_prefix);
-            match content_type {
-                TagContentType::RawText => {
-                    self.scan_component_raw_text(&component_name, &prefix, &tag_name, false);
-                }
-                TagContentType::EscapableRawText => {
-                    self.scan_component_raw_text(&component_name, &prefix, &tag_name, true);
-                }
-                TagContentType::Parsable => {
-                    // Normal parsable content, no special handling needed
-                }
-            }
+            self.scan_component_content(&component_name, &prefix, &tag_name);
         } else if self.peek() == '<' || self.peek() == chars::EOF {
             // Incomplete component - find the most recent COMPONENT_OPEN_START token
             for token in self.tokens.iter_mut().rev() {
@@ -2340,89 +2351,21 @@ impl<'a> HtmlLexer<'a> {
         }
     }
 
-    /// Scans raw text content for a component until its closing tag.
-    fn scan_component_raw_text(
-        &mut self,
-        component_name: &str,
-        prefix: &str,
-        tag_name: &str,
-        consume_entities: bool,
-    ) {
-        let token_type =
-            if consume_entities { HtmlTokenType::EscapableRawText } else { HtmlTokenType::RawText };
-
-        let content_start = self.index;
-
-        loop {
-            // Check if we're at the closing tag
-            if self.peek() == '<' && self.peek_at(1) == '/' {
-                let saved_index = self.index;
-
-                self.advance(); // <
-                self.advance(); // /
-                self.skip_whitespace();
-
-                // Check if closing tag matches: </ComponentName:prefix:tag> or </ComponentName:tag>
-                let close_name_start = self.index;
-                while !chars::is_whitespace(self.peek())
-                    && self.peek() != '>'
-                    && self.peek() != chars::EOF
-                {
-                    self.advance();
-                }
-                let close_name = &self.input[close_name_start as usize..self.index as usize];
-
-                // Build the expected closing tag name
-                let expected_close = if prefix.is_empty() {
-                    format!("{}:{}", component_name, tag_name)
-                } else {
-                    format!("{}:{}:{}", component_name, prefix, tag_name)
-                };
-
-                self.skip_whitespace();
-
-                // Upstream `_consumeRawTextWithTagClose` matches the close with
-                // `_attemptStrCaseInsensitive` for components too.
-                if close_name.eq_ignore_ascii_case(&expected_close) && self.peek() == '>' {
-                    // Found the closing tag - emit content
-                    let content = &self.input[content_start as usize..saved_index as usize];
-                    let normalized = self.normalize_plain_line_endings(content);
-                    self.tokens.push(HtmlToken::with_part(
-                        token_type,
-                        &normalized,
-                        content_start,
-                        saved_index,
-                    ));
-
-                    // Emit the closing component tag
-                    self.advance(); // consume >
-                    self.tokens.push(HtmlToken::new(
-                        HtmlTokenType::ComponentClose,
-                        vec![component_name.to_string(), prefix.to_string(), tag_name.to_string()],
-                        saved_index,
-                        self.index,
-                    ));
-                    return;
-                }
-
-                // Not our closing tag - continue scanning
-            }
-
-            if self.index >= self.length {
-                // EOF reached - emit whatever content we have
-                let content = &self.input[content_start as usize..self.index as usize];
-                let normalized = self.normalize_plain_line_endings(content);
-                self.tokens.push(HtmlToken::with_part(
-                    token_type,
-                    &normalized,
-                    content_start,
-                    self.index,
-                ));
-                return;
-            }
-
-            self.advance();
-        }
+    /// Scans the raw text after a component tag whose host tag has raw or escapable raw text
+    /// (`<MyComp:script>`, `<MyComp:title/>`, but not `<MyComp:svg:title>`), as for an element.
+    fn scan_component_content(&mut self, component_name: &str, prefix: &str, tag_name: &str) {
+        let ns_prefix = if prefix.is_empty() { None } else { Some(prefix) };
+        let consume_entities = match get_html_tag_definition(tag_name).get_content_type(ns_prefix) {
+            TagContentType::RawText => false,
+            TagContentType::EscapableRawText => true,
+            TagContentType::Parsable => return,
+        };
+        let parts = [component_name, prefix, tag_name];
+        let full_name =
+            parts.into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(":");
+        let parts = parts.into_iter().map(str::to_string).collect();
+        let close = HtmlToken::new(HtmlTokenType::ComponentClose, parts, 0, 0);
+        self.scan_raw_text_with_tag_close(&full_name, close, consume_entities);
     }
 
     /// Scans a component name with optional namespace and tag name.
@@ -2561,10 +2504,13 @@ impl<'a> HtmlLexer<'a> {
     /// cursor moves to past the `:`.
     fn split_prefix(&self, start: u32, end: u32) -> (&'a str, &'a str) {
         let (start, end) = (start as usize, end as usize);
+        if memchr::memchr2(b':', b'\\', &self.input.as_bytes()[start..end]).is_none() {
+            return ("", &self.input[start..end]);
+        }
         let mut pos = start;
         while pos < end {
             let ch = self.cursor_char_at(pos);
-            if ch == ':' && pos > start {
+            if ch == ':' && (pos > start || self.syntax.drops_leading_colon) {
                 return (
                     &self.input[start..pos],
                     &self.input[self.next_cursor_pos(pos).min(end)..end],
@@ -2735,7 +2681,10 @@ impl<'a> HtmlLexer<'a> {
             self.skip_whitespace();
 
             // As Angular's `_consumeTagOpen`, a `//` or `/*` here starts a comment, before any attribute ends the tag.
-            if self.peek() == '/' && matches!(self.peek_at(1), '/' | '*') {
+            if self.syntax.tag_comments
+                && self.peek() == '/'
+                && matches!(self.peek_at(1), '/' | '*')
+            {
                 self.scan_in_element_comment();
                 if self.tag_stopped {
                     return;
@@ -2774,7 +2723,7 @@ impl<'a> HtmlLexer<'a> {
 
             // Scan attribute name - Angular's permissive bracket parsing for Tailwind-style classes
             let attr_start = self.index;
-            let starts_with_bracket = self.peek() == '[';
+            let starts_with_bracket = self.syntax.bracketed_attribute_names && self.peek() == '[';
             let mut open_brackets: i32 = 0;
 
             while self.index < self.length {
@@ -2817,6 +2766,9 @@ impl<'a> HtmlLexer<'a> {
                 }
 
                 self.advance();
+                self.advance_over_plain(|byte| {
+                    Self::is_name_end(byte.into()) || matches!(byte, b'[' | b']')
+                });
             }
 
             let attr_full_name = &self.input[attr_start as usize..self.index as usize];
@@ -2827,11 +2779,12 @@ impl<'a> HtmlLexer<'a> {
                 break;
             }
 
-            // If we started with `[` but have unbalanced brackets (open_brackets > 0),
-            // the tag is incomplete because a newline interrupted the attribute name
-            if starts_with_bracket && open_brackets > 0 {
-                // Mark the tag as incomplete
-                self.mark_tag_incomplete();
+            // With a `[` left open, only a newline ends the name: at the end of the input, Angular's cursor throws out
+            // of `_consumeTagOpen`. The name is lost, the tag left as it is.
+            if starts_with_bracket && open_brackets > 0 && self.index >= self.length {
+                self.error(EOF_ERROR);
+                self.tag_stopped = true;
+                return;
             }
 
             let (prefix, name) = self.split_prefix(attr_start, self.index);
@@ -2997,7 +2950,8 @@ impl<'a> HtmlLexer<'a> {
                 }
                 if self.starts_with(self.interpolation_start) {
                     self.push_attr_value_text(text_start, self.index);
-                    if !self.scan_unquoted_value_interpolation() {
+                    let ends = |lexer: &Self| Self::is_name_end(lexer.peek());
+                    if !self.scan_interpolation(HtmlTokenType::AttrValueInterpolation, true, ends) {
                         return;
                     }
                     text_start = self.index;
@@ -3026,62 +2980,6 @@ impl<'a> HtmlLexer<'a> {
             // Angular ends the text token it is in, so an empty value has one too.
             self.push_attr_value_text(text_start, self.index);
         }
-    }
-
-    /// Scans an interpolation in an unquoted attribute value, as Angular's `_consumeInterpolation` with `isNameEnd`
-    /// as the premature end: it stops at the interpolation end, or before a character that ends the value. A
-    /// backslash makes it skip the next character, and in a backtick string the interpolation end does not count.
-    /// Returns false when it stopped at a bad escape, with the interpolation lost.
-    fn scan_unquoted_value_interpolation(&mut self) -> bool {
-        let interp_start = self.index;
-        for _ in 0..self.interpolation_start.chars().count() {
-            self.advance();
-        }
-        let expr_start = self.index;
-        let mut in_quote = false;
-        let mut has_end = false;
-        let mut expr_end = self.index;
-        while !Self::is_name_end(self.peek()) {
-            if self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
-                return false;
-            }
-            if !in_quote && self.starts_with(self.interpolation_end) {
-                expr_end = self.index;
-                for _ in 0..self.interpolation_end.chars().count() {
-                    self.advance();
-                }
-                // Moving past the end onto a bad escape throws before the interpolation token is made.
-                if self.stop_attr_value_at_bad_escape(self.index, self.index) {
-                    return false;
-                }
-                has_end = true;
-                break;
-            }
-            let ch = self.advance();
-            if ch == '\\' {
-                if self.index < self.length {
-                    self.advance();
-                }
-            } else if ch == '`' {
-                in_quote = !in_quote;
-            }
-        }
-        if !has_end {
-            expr_end = self.index;
-        }
-        let expr = &self.input[expr_start as usize..expr_end as usize];
-        let mut parts =
-            vec![self.interpolation_start.to_string(), self.normalize_plain_line_endings(expr)];
-        if has_end {
-            parts.push(self.interpolation_end.to_string());
-        }
-        self.tokens.push(HtmlToken::new(
-            HtmlTokenType::AttrValueInterpolation,
-            parts,
-            interp_start,
-            self.index,
-        ));
-        true
     }
 
     /// In a tag, Angular's cursor throws a `CursorError` when it moves onto a bad escape, which `_consumeTagOpen`
@@ -3171,81 +3069,10 @@ impl<'a> HtmlLexer<'a> {
                 // Emit any accumulated text first (or empty text token if at start of interpolation)
                 self.push_attr_value_text(text_start, self.index);
 
-                // Handle interpolation inside attribute value
-                let interp_start = self.index;
-                for _ in 0..self.interpolation_start.len() {
-                    self.advance();
+                let ends = |lexer: &Self| lexer.peek() == quote;
+                if !self.scan_interpolation(HtmlTokenType::AttrValueInterpolation, true, ends) {
+                    return;
                 }
-
-                // Track quote state inside interpolation (Angular's _consumeInterpolation logic)
-                let mut in_interp_quote: Option<char> = None;
-                let expr_start = self.index;
-
-                // Angular's loop structure:
-                // - prematureEndPredicate (attribute quote check) is in the while condition
-                // - interpolation end `}}` is only checked when NOT in a quote
-                while self.peek() != chars::EOF && self.peek() != quote {
-                    if self.stop_attr_value_at_bad_escape(expr_start, expr_start) {
-                        return;
-                    }
-                    // Check for interpolation end ONLY when not in a quote
-                    if in_interp_quote.is_none() && self.starts_with(self.interpolation_end) {
-                        break;
-                    }
-
-                    // Read character and advance (matches Angular's flow)
-                    let ch = self.advance();
-
-                    // Handle backslash escapes - ALWAYS skip next char after backslash
-                    // This matches Angular's behavior at lines 1222-1224 of lexer.ts
-                    if ch == '\\' {
-                        if self.index < self.length {
-                            self.advance(); // skip escaped char
-                        }
-                        continue;
-                    }
-
-                    // Track quote state
-                    if let Some(q) = in_interp_quote {
-                        if ch == q {
-                            in_interp_quote = None;
-                        }
-                    } else if ch == '"' || ch == '\'' || ch == '`' {
-                        // Entering a new quoted string
-                        in_interp_quote = Some(ch);
-                    }
-                }
-                let expr = &self.input[expr_start as usize..self.index as usize];
-
-                let has_end = self.starts_with(self.interpolation_end);
-                if has_end {
-                    for _ in 0..self.interpolation_end.len() {
-                        self.advance();
-                    }
-                    // Moving past the end onto a bad escape throws before the interpolation token is made.
-                    if self.stop_attr_value_at_bad_escape(self.index, self.index) {
-                        return;
-                    }
-                }
-
-                // For interpolations that are cut off by the quote but have the closing marker,
-                // include the closing marker in parts
-                let parts = if has_end {
-                    vec![
-                        self.interpolation_start.to_string(),
-                        expr.to_string(),
-                        self.interpolation_end.to_string(),
-                    ]
-                } else {
-                    vec![self.interpolation_start.to_string(), expr.to_string()]
-                };
-
-                self.tokens.push(HtmlToken::new(
-                    HtmlTokenType::AttrValueInterpolation,
-                    parts,
-                    interp_start,
-                    self.index,
-                ));
 
                 // Emit empty text token after interpolation
                 text_start = self.index;
@@ -3292,6 +3119,10 @@ impl<'a> HtmlLexer<'a> {
                 }
             } else {
                 self.advance();
+                let interpolation = self.interpolation_start.as_bytes().first().copied();
+                self.advance_over_plain(|byte| {
+                    matches!(byte, b'"' | b'\'' | b'&') || interpolation.is_none_or(|b| b == byte)
+                });
             }
         }
 
@@ -3619,6 +3450,11 @@ impl<'a> HtmlLexer<'a> {
             self.error("Unexpected character \"EOF\"");
             return;
         }
+        let condition = if self.normalize_icu_line_endings {
+            self.normalize_plain_line_endings(&condition)
+        } else {
+            condition
+        };
         self.tokens.push(HtmlToken::with_part(
             HtmlTokenType::RawText,
             &condition,
@@ -3779,7 +3615,11 @@ impl<'a> HtmlLexer<'a> {
                 // Upstream `_isTagStart` has no `_` case, so mid-text `<_C` stays
                 // text even in selectorless mode; a component only tokenizes at a
                 // token boundary (the dispatch check in `scan_next_token`).
-                if next == '/' || next == '!' || next == '?' || next.is_ascii_alphabetic() {
+                if next == '/'
+                    || next == '!'
+                    || self.starts_processing_instruction(next)
+                    || next.is_ascii_alphabetic()
+                {
                     break;
                 }
                 // Otherwise, `<` is just text, continue
@@ -3851,6 +3691,11 @@ impl<'a> HtmlLexer<'a> {
             }
 
             self.advance();
+            let interpolation = self.interpolation_start.as_bytes().first().copied();
+            self.advance_over_plain(|byte| {
+                matches!(byte, b'{' | b'}' | b'@' | b'<' | b'&')
+                    || interpolation.is_none_or(|b| b == byte)
+            });
         }
 
         // Emit remaining text
@@ -3904,17 +3749,11 @@ impl<'a> HtmlLexer<'a> {
             let is_hex = self.peek() == 'x' || self.peek() == 'X';
             let hex_marker = if is_hex { Some(advance!()) } else { None }; // consume 'x' or 'X'
 
-            // Consume digits (the characters the cursor reads, so escaped ones count)
+            // Consume digits (the characters the cursor reads, so escaped ones count). As Angular's
+            // `isDigitEntityEnd`, the letters of a hexadecimal number count in a decimal one too: its value is that of
+            // the digits before them.
             let mut num_str = String::new();
-            while self.index < self.length {
-                let ch = self.peek();
-                if is_hex {
-                    if !ch.is_ascii_hexdigit() {
-                        break;
-                    }
-                } else if !ch.is_ascii_digit() {
-                    break;
-                }
+            while self.index < self.length && self.peek().is_ascii_hexdigit() {
                 num_str.push(advance!());
             }
 
@@ -3922,13 +3761,11 @@ impl<'a> HtmlLexer<'a> {
                 let num_str = num_str.as_str();
                 advance!(); // consume ';'
 
-                // Parse and decode
-                let code_point =
-                    if is_hex { u32::from_str_radix(num_str, 16) } else { num_str.parse::<u32>() }
-                        .ok();
-                // Angular's `String.fromCodePoint` throws for no digits or a value past
+                // Parse and decode. Angular's `String.fromCodePoint` throws for no digits or a value past
                 // U+10FFFF: an unknown entity, reported after the `;`.
-                if code_point.is_none_or(|code_point| code_point > 0x0010_FFFF) {
+                let radix = if is_hex { 16 } else { 10 };
+                let Some(decoded) = parse_int_prefix(num_str, radix).and_then(decode_code_point)
+                else {
                     let entity_str = self.cursor_text(start, self.index);
                     let msg = format!(
                         "Unknown entity \"{entity_str}\" - use the \"&#<decimal>;\" or  \"&#x<hex>;\" syntax"
@@ -3939,24 +3776,16 @@ impl<'a> HtmlLexer<'a> {
                     self.line = start_line;
                     self.column = start_col;
                     return false;
-                }
-                if let Some(ch) = code_point.and_then(char::from_u32) {
-                    let decoded = ch.to_string();
-                    let marker = hex_marker.map(String::from).unwrap_or_default();
-                    let original = format!("&#{marker}{num_str};");
-                    self.tokens.push(HtmlToken::new(
-                        HtmlTokenType::EncodedEntity,
-                        vec![decoded, original],
-                        start,
-                        self.index,
-                    ));
-                    return true;
-                }
-                // Invalid code point - revert
-                self.index = start;
-                self.line = start_line;
-                self.column = start_col;
-                return false;
+                };
+                let marker = hex_marker.map(String::from).unwrap_or_default();
+                let original = format!("&#{marker}{num_str};");
+                self.tokens.push(HtmlToken::new(
+                    HtmlTokenType::EncodedEntity,
+                    vec![decoded, original],
+                    start,
+                    self.index,
+                ));
+                return true;
             }
 
             // Numeric entity doesn't end with semicolon - this is an error

@@ -55,8 +55,9 @@ fn transform(files: &[(&str, &str)], mut options: TransformOptions) -> Transform
     oxc_angular_compiler::transform_angular_file(&allocator, &path, source, Some(&options), None)
 }
 
-/// `(kind, class, base)` of each NG2016 for `main.ts`, in order, and the
-/// other error messages.
+/// `(kind, class, base)` of each NG2016 for `main.ts`, in order, with
+/// ` (NG2006)` after the kind for a base without a decorator, and the other
+/// error messages.
 fn ng2016_of(
     files: &[(&str, &str)],
     result: &TransformResult,
@@ -80,6 +81,10 @@ fn ng2016_of(
         let start = label.offset() as usize;
         assert_eq!(&source[start..start + label.len() as usize], class);
         // The help is the base's, as in the same-file check.
+        if d.code.to_string() == "NG2006" {
+            found.push((format!("{kind} (NG2006)"), class, base));
+            continue;
+        }
         assert!(
             message.ends_with(&format!(
                 "Either add an explicit constructor to {class} or change {base}'s constructor to \
@@ -211,7 +216,7 @@ fn which_bases_and_derived_classes_count() {
             ("base.ts", "export abstract class Base { constructor(x: string) {} }"),
             ("main.ts", C_EXTENDS_BASE),
         ],
-        &[],
+        &[("component (NG2006)", "C", "Base")],
     );
     assert_ng2016(
         &[
@@ -249,7 +254,11 @@ fn which_bases_and_derived_classes_count() {
                  @Directive({selector: '[x]', jit: true}) export class DJit extends Base {}",
             ),
         ],
-        &[("injectable", "CRoot", "BRoot"), ("component", "CUse", "BUse")],
+        &[
+            ("injectable", "CRoot", "BRoot"),
+            ("component (NG2006)", "CJit", "BJit"),
+            ("component", "CUse", "BUse"),
+        ],
     );
 }
 
@@ -458,38 +467,63 @@ fn mixins_and_const_aliases() {
     );
 }
 
-/// c12: a base from a package's `.d.ts` is not checked (ngtsc: nothing for a
-/// compiled base with `ɵfac`, NG2006 for one without, which oxc does not
-/// report).
+/// c12: a base in a declaration file, of a package or not, has no factory
+/// without `ɵfac`. What its parameters are is never checked.
 #[test]
 fn declaration_file_bases() {
+    let files = &[
+        ("node_modules/lib/package.json", r#"{"name": "lib", "types": "index.d.ts"}"#),
+        (
+            "node_modules/lib/index.d.ts",
+            "import * as i0 from '@angular/core';
+             declare abstract class Compiled {
+               constructor(x: string);
+               static ɵfac: i0.ɵɵFactoryDeclaration<Compiled, never>;
+               static ɵdir: i0.ɵɵDirectiveDeclaration<Compiled, never, never, {}, {}, never, never, true, never>;
+             }
+             declare abstract class Plain { constructor(x: string); }
+             declare abstract class Overloaded { constructor(); constructor(x: string); }
+             declare class Inherits extends Plain {}
+             declare const Mixed: {new (x: string): Plain};
+             declare class Mixin extends Mixed {}
+             export { Compiled, Plain as Renamed, Overloaded, Inherits, Mixed, Mixin };",
+        ),
+        ("node_modules/untyped/package.json", r#"{"name": "untyped", "main": "index.js"}"#),
+        ("node_modules/untyped/index.js", "export class Plain { constructor(x) {} }"),
+        (
+            "local.d.ts",
+            "export declare abstract class InDts { constructor(x: string); static ɵfac: any; }
+             export declare class Plain { private constructor(x?: string); }",
+        ),
+        ("base.ts", "import {Renamed} from 'lib'; export class Base extends Renamed {}"),
+        (
+            "main.ts",
+            "import {Component, Injectable} from '@angular/core';
+             import {Compiled, Renamed, Overloaded, Inherits, Mixed, Mixin} from 'lib';
+             import {InDts, Plain} from './local';
+             import {Plain as Untyped} from 'untyped';
+             import {Base} from './base';
+             @Component({selector: 'a', template: ''}) export class A extends Compiled {}
+             @Component({selector: 'b', template: ''}) export class B extends Renamed {}
+             @Component({selector: 'c', template: ''}) export class C extends Overloaded {}
+             @Component({selector: 'd', template: ''}) export class D extends InDts {}
+             @Injectable() export class E extends Plain {}
+             @Component({selector: 'f', template: ''}) export class F extends Inherits {}
+             @Component({selector: 'g', template: ''}) export class G extends Mixed {}
+             @Component({selector: 'h', template: ''}) export class H extends Mixin {}
+             @Component({selector: 'i', template: ''}) export class I extends Untyped {}
+             @Component({selector: 'j', template: ''}) export class J extends Base {}",
+        ),
+    ];
+    let no_decorator = "component (NG2006)";
     assert_ng2016(
+        files,
         &[
-            ("node_modules/lib/package.json", r#"{"name": "lib", "types": "index.d.ts"}"#),
-            (
-                "node_modules/lib/index.d.ts",
-                "import * as i0 from '@angular/core';
-                 export declare abstract class Compiled {
-                   constructor(x: string);
-                   static ɵfac: i0.ɵɵFactoryDeclaration<Compiled, never>;
-                   static ɵdir: i0.ɵɵDirectiveDeclaration<Compiled, never, never, {}, {}, never, never, true, never>;
-                 }
-                 export declare abstract class Plain { constructor(x: string); }
-                 export declare abstract class Empty { constructor(); }",
-            ),
-            ("local.d.ts", "export declare abstract class InDts { constructor(x: string); static ɵfac: any; }"),
-            (
-                "main.ts",
-                "import {Component} from '@angular/core';
-                 import {Compiled, Plain, Empty} from 'lib';
-                 import {InDts} from './local';
-                 @Component({selector: 'a', template: ''}) export class A extends Compiled {}
-                 @Component({selector: 'b', template: ''}) export class B extends Plain {}
-                 @Component({selector: 'c', template: ''}) export class C extends Empty {}
-                 @Component({selector: 'd', template: ''}) export class D extends InDts {}",
-            ),
+            (no_decorator, "B", "Plain"),
+            ("injectable (NG2006)", "E", "Plain"),
+            (no_decorator, "F", "Plain"),
+            (no_decorator, "J", "Plain"),
         ],
-        &[],
     );
 }
 
@@ -699,7 +733,7 @@ fn anonymous_default_class_bases() {
 }
 
 /// Files that import each other: a base file importing the derived file
-/// (c40), and an `extends` cycle across files, which ends with no error.
+/// (c40), and an `extends` cycle across files, which TypeScript reports (TS2506).
 #[test]
 fn import_cycles_terminate() {
     assert_ng2016(
@@ -721,19 +755,18 @@ fn import_cycles_terminate() {
         ],
         &[("component", "D", "Base")],
     );
-    assert_ng2016(
-        &[
-            ("a.ts", "import {B} from './b';\nexport abstract class A extends B {}"),
-            ("b.ts", "import {A} from './a';\nexport abstract class B extends A {}"),
-            (
-                "main.ts",
-                "import {Component} from '@angular/core';
+    let (found, other) = ng2016(&[
+        ("a.ts", "import {B} from './b';\nexport abstract class A extends B {}"),
+        ("b.ts", "import {A} from './a';\nexport abstract class B extends A {}"),
+        (
+            "main.ts",
+            "import {Component} from '@angular/core';
                  import {A} from './a';
                  @Component({selector: 'c', template: ''}) export class C extends A {}",
-            ),
-        ],
-        &[],
-    );
+        ),
+    ]);
+    assert!(found.is_empty(), "{found:?}");
+    assert_eq!(other, ["'A' is referenced directly or indirectly in its own base expression."]);
 }
 
 /// Bases oxc cannot follow give no error: an unresolvable module, a missing

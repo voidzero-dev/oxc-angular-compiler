@@ -37,6 +37,32 @@ fn hmr_reports_each_template_compiled_on_its_own() {
 }
 
 #[test]
+fn the_maps_of_a_result_are_in_source_order() {
+    let source: String = ["E", "B", "D", "A", "C", "F"].iter().fold(
+        "import { Component, Directive } from '@angular/core';\n\
+         import * as x from 'x';\nimport * as y from 'y';\nimport * as z from 'z';\n"
+            .to_string(),
+        |source, name| {
+            source
+                + &format!(
+                    "@Component({{selector: 'x-{name}', template: '',\n\
+                     hostDirectives: [z.Z, x.X, y.Y]}})\nexport class {name} {{}}\n"
+                )
+        },
+    );
+    let allocator = Allocator::default();
+    let options = TransformOptions { hmr: true, ..TransformOptions::default() };
+    let result = transform_angular_file(&allocator, "test.ts", &source, Some(&options), None);
+    let ids = ["test.ts@E", "test.ts@B", "test.ts@D", "test.ts@A", "test.ts@C", "test.ts@F"];
+    assert_eq!(result.template_updates.keys().collect::<Vec<_>>(), ids);
+    assert_eq!(result.component_decorators.keys().collect::<Vec<_>>(), ids);
+    for declaration in &result.dts_declarations {
+        let imports: Vec<_> = declaration.namespace_imports.keys().collect();
+        assert_eq!(imports, ["i0", "i1", "i2", "i3"], "{}", declaration.class_name);
+    }
+}
+
+#[test]
 fn no_template_updates_without_hmr() {
     let allocator = Allocator::default();
     let source = source();

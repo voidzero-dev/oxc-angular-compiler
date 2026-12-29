@@ -4,4 +4,4 @@ expression: result.code
 ---
 import * as i0 from "@angular/core";
 export class MyDir {}
-MyDir.ɵdir = /*@__PURE__*/ i0.ɵɵdefineDirective({ type: MyDir, selectors: [["", "myDir", ""]], inputs: { "fxFlexAlign.xs": "fxFlexAlignXs" }, standalone: false });
+MyDir.ɵdir = /*@__PURE__*/ i0.ɵɵdefineDirective({ type: MyDir, selectors: [["", "myDir", ""]], inputs: { "fxFlexAlign.xs": [0, "fxFlexAlignXs", "fxFlexAlign.xs"] }, standalone: false });

@@ -588,7 +588,7 @@ mod tests {
 
         // Check flags are correct: Optional(8) | SkipSelf(4) = 12
         assert!(
-            js.contains(",12)") || js.contains(", 12)"),
+            js.split_whitespace().collect::<String>().contains(",12)"),
             "Factory should pass flags = 12 (Optional | SkipSelf), got: {}",
             js
         );

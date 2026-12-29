@@ -22,9 +22,12 @@
 //! Oxc does the same when it can read every class an entry names: from this
 //! file alone ([`InjectorEntries::local_plans`]), or with cross-file analysis
 //! (`CrossFileAnalyzer::injector_plans`). Anything unknown stays as written.
+//!
 //! An entry also stays as written when a class it keeps is read through a
-//! `forwardRef`: written by itself, a class declared later would be read
-//! before it exists (ngtsc's output throws there).
+//! `forwardRef`, unless this file declares the class before the module: written
+//! by itself, a class declared later would be read before it exists (ngtsc's
+//! output throws there). When the `forwardRef` has a list, which the runtime takes for
+//! a class, each class of it gets its own.
 
 use std::borrow::Cow;
 
@@ -39,8 +42,14 @@ use rustc_hash::FxHashSet;
 use super::decorator::{NgModuleMetadata, find_ng_module_decorator};
 use super::module_with_providers::{MwpModule, static_method_ng_module, top_level_const_init};
 use crate::component::ImportedName;
-use crate::directive::{StringConsts, angular_core_identifier, find_angular_class_decorator};
-use crate::output::ast::{LiteralArrayExpr, OutputExpression, ReadPropExpr, ReadVarExpr};
+use crate::directive::{
+    Evaluator, RefKind, StringConsts, Value, class_decorator_config, find_angular_class_decorator,
+    unwrap_expression,
+};
+use crate::output::ast::{
+    ArrowFunctionBody, ArrowFunctionExpr, InvokeFunctionExpr, LiteralArrayExpr, OutputExpression,
+    ReadPropExpr, ReadVarExpr,
+};
 
 /// How deep `const` lists and imports are followed in this file.
 const MAX_DEPTH: u16 = 64;
@@ -64,6 +73,8 @@ pub enum EntryPlan {
     Unwrap,
     /// Write the classes it keeps, each by itself.
     Replace(Vec<ImportedName>),
+    /// The same, each in a `forwardRef`: a class may be declared later.
+    Forward(Vec<ImportedName>),
 }
 
 /// Per top-level entry of `imports` and of `exports`, what `ɵinj` does with
@@ -91,6 +102,33 @@ impl InjectorPlans {
     }
 }
 
+/// Whether a class is read through a `forwardRef`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Forward {
+    #[default]
+    No,
+    /// `forwardRef(() => A)`
+    Class,
+    /// `forwardRef(() => [A])`, which the runtime does not read.
+    List,
+}
+
+impl Forward {
+    /// The same in a `forwardRef`.
+    pub fn forwarded(self) -> Self {
+        self.max(Self::Class)
+    }
+
+    /// The same of a class in a list that this is of.
+    pub fn in_list(self) -> Self {
+        if self == Self::No { Self::No } else { Self::List }
+    }
+
+    pub fn is_forward(self) -> bool {
+        self != Self::No
+    }
+}
+
 /// A class a top-level entry names, with lists flattened.
 #[derive(Debug, Clone)]
 pub struct ResolvedRef {
@@ -100,8 +138,7 @@ pub struct ResolvedRef {
     pub name: Option<ImportedName>,
     /// Reached through a `ModuleWithProviders`.
     pub is_mwp: bool,
-    /// Reached through a `forwardRef`.
-    pub forward: bool,
+    pub forward: Forward,
 }
 
 /// The plan of an `imports` entry naming `refs` (`None`: not known).
@@ -135,13 +172,15 @@ fn replace(refs: &[ResolvedRef]) -> EntryPlan {
     if kept.is_empty() {
         return EntryPlan::Drop;
     }
-    if kept.iter().any(|r| r.forward) {
+    let forward = kept.iter().map(|r| r.forward).max();
+    if forward == Some(Forward::Class) {
         return EntryPlan::Keep;
     }
-    kept.iter()
-        .map(|r| r.name.clone())
-        .collect::<Option<Vec<_>>>()
-        .map_or(EntryPlan::Keep, EntryPlan::Replace)
+    let names = kept.iter().map(|r| r.name.clone()).collect::<Option<Vec<_>>>();
+    names.map_or(EntryPlan::Keep, |names| match forward {
+        Some(Forward::List) => EntryPlan::Forward(names),
+        _ => EntryPlan::Replace(names),
+    })
 }
 
 /// One of the `imports` / `exports` / `declarations` lists, split the way
@@ -166,13 +205,10 @@ pub struct InjectorEntries<'s> {
 /// when it has none or its argument is not an object literal.
 pub fn injector_entries<'s>(
     class: &'s Class<'s>,
-    consts: &StringConsts<'_>,
+    consts: &StringConsts<'s>,
 ) -> Option<InjectorEntries<'s>> {
-    let decorator = find_ng_module_decorator(&class.decorators, Some(consts))?;
-    let Expression::CallExpression(call) = &decorator.expression else { return None };
-    let Expression::ObjectExpression(object) = call.arguments.first()?.as_expression()? else {
-        return None;
-    };
+    let object =
+        class_decorator_config(find_ng_module_decorator(&class.decorators, Some(consts))?)?;
     let mut entries = InjectorEntries {
         imports: List::default(),
         exports: List::default(),
@@ -200,6 +236,8 @@ pub fn injector_entries<'s>(
 }
 
 fn read_list<'s>(value: &'s Expression<'s>) -> List<'s> {
+    // The list may be in parentheses or an `as` cast.
+    let value = unwrap_expression(value);
     let Expression::ArrayExpression(array) = value else {
         return List {
             entries: vec![Some(InjectorEntry { expr: value, is_spread: false })],
@@ -244,19 +282,7 @@ fn forward_ref_target<'s>(
     expr: &'s Expression<'s>,
     consts: &StringConsts<'_>,
 ) -> Option<&'s Expression<'s>> {
-    let Expression::CallExpression(call) = expr else { return None };
-    let Expression::Identifier(callee) = call.callee.get_inner_expression() else { return None };
-    angular_core_identifier(&callee.name, Some(consts), &["forwardRef"])?;
-    match call.arguments.first()?.as_expression()?.get_inner_expression() {
-        Expression::ArrowFunctionExpression(arrow) => arrow.get_expression(),
-        Expression::FunctionExpression(function) => {
-            match function.body.as_ref()?.statements.as_slice() {
-                [Statement::ReturnStatement(ret)] => ret.argument.as_ref(),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
+    crate::directive::try_unwrap_forward_ref(expr, Some(consts))
 }
 
 /// What a class of this file is to an NgModule's lists, by its Angular
@@ -339,31 +365,75 @@ fn top_level_class<'s>(program: &'s Program<'s>, name: &str) -> Option<&'s Class
 struct LocalRef<'s> {
     class: &'s Class<'s>,
     is_mwp: bool,
-    forward: bool,
+    forward: Forward,
 }
 
 /// The classes and `const` lists of the compiled file. Anything that leaves
 /// the file is not known.
-struct LocalGraph<'s, 'c, 'k> {
+struct LocalGraph<'s, 'c> {
     program: &'s Program<'s>,
-    consts: &'c StringConsts<'k>,
+    /// Of the class whose lists are read.
+    consts: &'c StringConsts<'s>,
+    /// Whether that class is in a function or namespace, whose names only the evaluator knows.
+    nested: bool,
 }
 
-impl<'s> LocalGraph<'s, '_, '_> {
+impl<'s> LocalGraph<'s, '_> {
     /// The classes of this file `expr` names, with `const` lists, a
-    /// `forwardRef` and a `ModuleWithProviders` read through. `None` when
-    /// any part of it is not a class of this file.
+    /// `forwardRef` and a `ModuleWithProviders` read through, or those of its
+    /// value (`OBJ.list`, `flag ? [A] : []`). `None` when any part of it is
+    /// not a class of this file.
     fn refs(&self, expr: &'s Expression<'s>) -> Option<Vec<LocalRef<'s>>> {
         let mut out = Vec::new();
-        self.collect(expr, false, false, &mut Vec::new(), &mut out, 0)?;
+        if !self.nested
+            && self.collect(expr, false, Forward::No, &mut Vec::new(), &mut out, 0).is_some()
+        {
+            return Some(out);
+        }
+        out.clear();
+        let value = Evaluator::this_file(self.consts).evaluate(expr);
+        self.collect_value(&value, &mut out)?;
         Some(out)
+    }
+
+    fn collect_value(&self, value: &Value<'s>, out: &mut Vec<LocalRef<'s>>) -> Option<()> {
+        // Whether each is in a `ModuleWithProviders`, and in a `forwardRef`.
+        let mut rest = vec![(value, false, Forward::No)];
+        while let Some((value, is_mwp, forward)) = rest.pop() {
+            match value {
+                Value::Array(items) => {
+                    let forward = forward.in_list();
+                    rest.extend(items.iter().rev().map(|item| (item, is_mwp, forward)));
+                }
+                Value::Object(_) => rest.push((&value.prop("ngModule")?.value, true, forward)),
+                Value::Forward(target) => rest.push((target, is_mwp, forward.forwarded())),
+                Value::Reference { name, kind: RefKind::Class(found) } => {
+                    let class = if self.nested {
+                        let name =
+                            found.id.as_ref().filter(|id| id.name.as_str() == name)?.name.as_str();
+                        match Evaluator::this_file(self.consts).evaluate_name(name) {
+                            Value::Reference { kind: RefKind::Class(class), .. } => class,
+                            _ => return None,
+                        }
+                    } else {
+                        top_level_class(self.program, name)?
+                    };
+                    if !std::ptr::eq(class, *found) {
+                        return None;
+                    }
+                    out.push(LocalRef { class, is_mwp, forward });
+                }
+                _ => return None,
+            }
+        }
+        Some(())
     }
 
     fn collect(
         &self,
         expr: &'s Expression<'s>,
         is_mwp: bool,
-        forward: bool,
+        forward: Forward,
         lists: &mut Vec<&'s str>,
         out: &mut Vec<LocalRef<'s>>,
         depth: u16,
@@ -380,7 +450,7 @@ impl<'s> LocalGraph<'s, '_, '_> {
                         ArrayExpressionElement::Elision(_) => return None,
                         _ => element.to_expression(),
                     };
-                    self.collect(element, is_mwp, forward, lists, out, depth)?;
+                    self.collect(element, is_mwp, forward.in_list(), lists, out, depth)?;
                 }
             }
             Expression::Identifier(id) => {
@@ -413,7 +483,7 @@ impl<'s> LocalGraph<'s, '_, '_> {
             }
             Expression::CallExpression(call) => {
                 if let Some(target) = forward_ref_target(expr.get_inner_expression(), self.consts) {
-                    return self.collect(target, is_mwp, true, lists, out, depth);
+                    return self.collect(target, is_mwp, forward.forwarded(), lists, out, depth);
                 }
                 // `X.forRoot()`, with `X` a class of this file.
                 let Expression::StaticMemberExpression(member) = call.callee.get_inner_expression()
@@ -471,10 +541,11 @@ impl<'s> LocalGraph<'s, '_, '_> {
             if is_component {
                 // A component that is not standalone is an error in
                 // `imports`: keep it.
-                match field(&fields, "standalone").map(Expression::get_inner_expression) {
-                    None => {}
-                    Some(Expression::BooleanLiteral(b)) if b.value => {}
-                    Some(Expression::BooleanLiteral(_)) => return Some(true),
+                match field(&fields, "standalone")
+                    .map(|value| Evaluator::this_file(self.consts).evaluate(value))
+                {
+                    None | Some(Value::Bool(true)) => {}
+                    Some(Value::Bool(false)) => return Some(true),
                     Some(_) => {
                         unknown = true;
                         continue;
@@ -494,9 +565,11 @@ impl<'s> LocalGraph<'s, '_, '_> {
     }
 
     /// `refs` as `ɵinj` sees them, `kept` telling what stays of a class
-    /// whose kind is known.
+    /// whose kind is known. A `forwardRef` doesn't matter for a class
+    /// declared before `module`.
     fn resolved(
         &self,
+        module: &Class<'s>,
         refs: &[LocalRef<'s>],
         kept: impl Fn(&LocalRef<'s>, LocalKind<'s>) -> Option<bool>,
     ) -> Vec<ResolvedRef> {
@@ -505,13 +578,27 @@ impl<'s> LocalGraph<'s, '_, '_> {
                 kept: local_kind(r.class, self.consts).and_then(|kind| kept(r, kind)),
                 name: r.class.id.as_ref().map(|id| ImportedName::Local(id.name.to_string())),
                 is_mwp: r.is_mwp,
-                forward: r.forward,
+                forward: if r.class.span.start < module.span.start {
+                    Forward::No
+                } else {
+                    r.forward
+                },
             })
             .collect()
     }
 }
 
 impl<'s> InjectorEntries<'s> {
+    /// Forgets the entries that name more than an import of the file. A nested class may have
+    /// other bindings of the names.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn retain_imported(&mut self, consts: &StringConsts<'s>) {
+        let evaluator = Evaluator::this_file(consts);
+        for entry in self.imports.entries.iter_mut().chain(&mut self.exports.entries) {
+            entry.take_if(|entry| !evaluator.evaluate(entry.expr).is_import());
+        }
+    }
+
     /// The top-level `imports` entries, in order.
     #[cfg_attr(not(feature = "cross_file_elision"), allow(dead_code))]
     pub(crate) fn imports(&self) -> &[Option<InjectorEntry<'s>>] {
@@ -530,13 +617,15 @@ impl<'s> InjectorEntries<'s> {
     /// out (only directives, components and pipes can be declared), and so
     /// is a component that `imports` or `declarations` also name, as ngtsc
     /// requires of an exported class. Another component stays, as its
-    /// providers may be needed.
+    /// providers may be needed. `nested`: `module` is in a function or namespace.
     pub(crate) fn local_plans(
         &self,
+        module: &Class<'s>,
         program: &'s Program<'s>,
-        consts: &StringConsts<'_>,
+        consts: &StringConsts<'s>,
+        nested: bool,
     ) -> InjectorPlans {
-        let graph = LocalGraph { program, consts };
+        let graph = LocalGraph { program, consts, nested };
         let refs = |entry: &Option<InjectorEntry<'s>>| graph.refs(entry.as_ref()?.expr);
         let imports = self
             .imports
@@ -544,7 +633,7 @@ impl<'s> InjectorEntries<'s> {
             .iter()
             .map(|entry| {
                 let resolved = refs(entry).map(|refs| {
-                    graph.resolved(&refs, |r, kind| match kind {
+                    graph.resolved(module, &refs, |r, kind| match kind {
                         LocalKind::DirectiveOrPipe => Some(false),
                         LocalKind::Component(_) => graph.may_export_providers(r.class),
                         LocalKind::NgModule(_) => Some(true),
@@ -572,7 +661,7 @@ impl<'s> InjectorEntries<'s> {
                     return EntryPlan::Drop;
                 }
                 let resolved = refs(entry).map(|refs| {
-                    graph.resolved(&refs, |r, kind| match kind {
+                    graph.resolved(module, &refs, |r, kind| match kind {
                         LocalKind::DirectiveOrPipe => Some(false),
                         LocalKind::Component(_) => Some(!in_scope.contains(&r.class.span.start)),
                         LocalKind::NgModule(_) => Some(true),
@@ -622,9 +711,10 @@ fn apply_list<'a>(
     if plans.len() != list.entries.len() || plans.iter().all(|plan| *plan == EntryPlan::Keep) {
         return;
     }
-    let mut write = |names: &[ImportedName], out: &mut OxcVec<'a, OutputExpression<'a>>| {
+    let mut write = |names: &[ImportedName], forward, out: &mut OxcVec<'a, _>| {
         for name in names {
-            out.push(name_expr(allocator, name, namespace));
+            let class = name_expr(allocator, name, namespace);
+            out.push(if forward { forward_ref(allocator, class, namespace) } else { class });
         }
     };
     match raw {
@@ -642,7 +732,8 @@ fn apply_list<'a>(
                         }
                         entry => array.entries.push(entry),
                     },
-                    EntryPlan::Replace(names) => write(names, &mut array.entries),
+                    EntryPlan::Replace(names) => write(names, false, &mut array.entries),
+                    EntryPlan::Forward(names) => write(names, true, &mut array.entries),
                 }
             }
         }
@@ -651,7 +742,8 @@ fn apply_list<'a>(
             let mut entries = OxcVec::new_in(&allocator);
             match &plans[0] {
                 EntryPlan::Drop => {}
-                EntryPlan::Replace(names) => write(names, &mut entries),
+                EntryPlan::Replace(names) => write(names, false, &mut entries),
+                EntryPlan::Forward(names) => write(names, true, &mut entries),
                 EntryPlan::Keep | EntryPlan::Unwrap => return,
             }
             *expr = OutputExpression::LiteralArray(Box::new_in(
@@ -661,6 +753,36 @@ fn apply_list<'a>(
         }
         _ => {}
     }
+}
+
+/// `i0.forwardRef(() => class)`
+fn forward_ref<'a>(
+    allocator: &'a Allocator,
+    class: OutputExpression<'a>,
+    namespace: &mut dyn FnMut(&str) -> Ident<'a>,
+) -> OutputExpression<'a> {
+    let name = ImportedName::Module {
+        specifier: crate::r3::CORE.to_string(),
+        name: "forwardRef".to_string(),
+    };
+    let arrow = OutputExpression::ArrowFunction(Box::new_in(
+        ArrowFunctionExpr {
+            params: OxcVec::new_in(&allocator),
+            body: ArrowFunctionBody::Expression(Box::new_in(class, &allocator)),
+            source_span: None,
+        },
+        &allocator,
+    ));
+    OutputExpression::InvokeFunction(Box::new_in(
+        InvokeFunctionExpr {
+            fn_expr: Box::new_in(name_expr(allocator, &name, namespace), &allocator),
+            args: OxcVec::from_iter_in([arrow], &allocator),
+            pure: false,
+            optional: false,
+            source_span: None,
+        },
+        &allocator,
+    ))
 }
 
 /// `Name`, or `iN.Name` for a class of another module.

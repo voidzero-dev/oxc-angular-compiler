@@ -7,6 +7,7 @@
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
     CompilationMode, TransformOptions,
+    linker::link,
     output::emitter::JsEmitter,
     parser::html::HtmlParser,
     pipeline::{emit::compile_template, ingest::ingest_component},
@@ -229,4 +230,36 @@ fn template_nullish_and_logical_parens_survive() {
     let code = compile_tpl(r"<div>{{ (a ? b : c) ?? d }}</div>");
     assert!(code.contains("??ctx.d"), "got:\n{code}");
     assert!(code.contains("((ctx.a?ctx.b:ctx.c)??ctx.d)"), "ternary ?? parens, got:\n{code}");
+}
+
+/// Babel, which prints the output of Angular's linker, puts parentheses around an arrow function
+/// that is a condition. ngtsc doesn't (a bug of the TypeScript printer), and there the arrow
+/// function returns the ternary.
+#[test]
+fn linked_arrow_function_as_condition_is_parenthesized() {
+    let template = "<b (a)='(() => a) ? b : c' (b)='((v) => v) ? () => b : () => c' (c)='f((() => a) ? b : c)'></b>";
+    let source = format!(
+        r#"import * as i0 from "@angular/core";
+export class X {{
+  static ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "22.3.4", type: X, isStandalone: true, selector: "app-x", ngImport: i0, template: "{template}", isInline: true }});
+}}"#
+    );
+    let allocator = Allocator::default();
+    let result = link(&allocator, &source, "x.mjs");
+    let linked: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
+    for expected in [
+        "return((()=>ctx.a)?ctx.b:ctx.c);",
+        "return(((v)=>v)?()=>ctx.b:()=>ctx.c);",
+        "returnctx.f(((()=>ctx.a)?ctx.b:ctx.c));",
+    ] {
+        assert!(linked.contains(expected), "missing `{expected}` in\n{linked}");
+    }
+
+    let compiled = compile(&format!(
+        "import {{Component}} from '@angular/core';
+@Component({{selector: 'app-x', template: \"{template}\"}})
+export class X {{ [k: string]: any; }}
+"
+    ));
+    assert!(compiled.contains("return(()=>ctx.a?ctx.b:ctx.c);"), "{compiled}");
 }

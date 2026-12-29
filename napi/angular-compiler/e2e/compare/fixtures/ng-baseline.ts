@@ -137,7 +137,12 @@ export function componentSource(fixture: Fixture): string {
 }
 
 /** What ngtsc compiles for a fixture. */
-type NgtscCompilation = { source: string; filePath: string; mode: NgtscMode }
+type NgtscCompilation = {
+  source: string
+  filePath: string
+  mode: NgtscMode
+  experimentalDecorators?: boolean
+}
 
 /**
  * What the runner's test functions compile with ngtsc for a fixture, or `undefined` for a fixture
@@ -157,7 +162,9 @@ export function ngtscCompilation(fixture: Fixture): NgtscCompilation | undefined
       fixtureType === 'full-transform'
         ? ngtscFilePath(fixture.filePath || `${fixture.category}/${fixture.name}.ts`)
         : join(dirname(FIXTURE_TSCONFIG_PATH), 'fixtures', fixture.category, `${fixture.name}.ts`)
-    return source ? { source, filePath, mode: referenceNgtscMode(fixture, source) } : undefined
+    const mode = referenceNgtscMode(fixture, source ?? '')
+    const { experimentalDecorators } = fixture
+    return source ? { source, filePath, mode, experimentalDecorators } : undefined
   }
   const source = componentSource(fixture)
   const filePath = fixture.filePath || `fixtures/${fixture.category}/${fixture.name}.component.ts`
@@ -165,16 +172,21 @@ export function ngtscCompilation(fixture: Fixture): NgtscCompilation | undefined
 }
 
 /**
- * The baseline key of a compilation: a hash of its mode, path and source. The path is relative to
+ * The baseline key of a compilation: a hash of its options, path and source. The path is relative to
  * the project root, except on a case-insensitive file system, where ngtsc embeds the absolute
  * path in i18n message names.
  */
-export function ngBaselineKey({ source, filePath, mode }: NgtscCompilation): string {
+export function ngBaselineKey({
+  source,
+  filePath,
+  mode,
+  experimentalDecorators,
+}: NgtscCompilation): string {
   const path = ts.sys.useCaseSensitiveFileNames
     ? relative(dirname(FIXTURE_TSCONFIG_PATH), filePath)
     : filePath
   return createHash('sha256')
-    .update(JSON.stringify([mode, path, source]))
+    .update(JSON.stringify([mode, path, source, experimentalDecorators]))
     .digest('hex')
 }
 
@@ -188,6 +200,10 @@ export async function compileReference(fixture: Fixture): Promise<CompilerOutput
   if (saved) {
     return { ...saved, compilationTimeMs: 0 }
   }
-  const { source, filePath, mode } = compilation
-  return compileWithNgtsc(source, filePath, { tsconfigPath: FIXTURE_TSCONFIG_PATH, mode })
+  const { source, filePath, mode, experimentalDecorators } = compilation
+  return compileWithNgtsc(source, filePath, {
+    tsconfigPath: FIXTURE_TSCONFIG_PATH,
+    mode,
+    experimentalDecorators,
+  })
 }

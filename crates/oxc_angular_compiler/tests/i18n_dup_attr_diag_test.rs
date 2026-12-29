@@ -13,6 +13,9 @@
 //!    at the same `Arc<ParseSourceFile>` instead of one copy of the template per
 //!    error endpoint.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use std::sync::Arc;
 
 use oxc_allocator::Allocator;
@@ -21,6 +24,7 @@ use oxc_angular_compiler::transform::html_to_r3::{
     HtmlToR3Transform, TransformOptions as R3Options,
 };
 use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+use parser_error::without_parser_position;
 
 fn compile(template: &str) -> String {
     let (diagnostics, code) = compile_with_errors(template);
@@ -330,33 +334,35 @@ fn template_errors_share_one_source_file() {
     assert_eq!(&*first.content, template.as_str());
     assert_eq!(&*first.url, "template");
 
-    // Messages and offsets as before the change (the errors of the first two elements).
+    // Messages, offsets and order as ngtsc's (the errors of the first two elements).
     let unit = u32::try_from(UNIT.len()).unwrap();
     let first_errors: Vec<(String, u32, u32)> = result
         .errors
         .iter()
         .filter(|e| e.span.start.offset < unit)
-        .map(|e| (e.msg.clone(), e.span.start.offset, e.span.end.offset))
+        .map(|e| (without_parser_position(&e.msg), e.span.start.offset, e.span.end.offset))
         .collect();
     let second_errors: Vec<(String, u32, u32)> = result
         .errors
         .iter()
         .filter(|e| (unit..2 * unit).contains(&e.span.start.offset))
-        .map(|e| (e.msg.clone(), e.span.start.offset - unit, e.span.end.offset - unit))
+        .map(|e| {
+            (without_parser_position(&e.msg), e.span.start.offset - unit, e.span.end.offset - unit)
+        })
         .collect();
     let lexer =
         "Lexer Error: Invalid character [#] at column 0 in expression [#] at column 1 in [#]";
     let expected = vec![
         ("Unexpected token ')' at column 2 in [x)]".to_string(), 10, 12),
-        (format!("Unexpected token {lexer}"), 31, 32),
-        (lexer.to_string(), 31, 32),
-        ("Empty expressions are not allowed".to_string(), 31, 32),
         (
             "Unexpected end of input, expected identifier, keyword, or string at the end of the expression [let]"
                 .to_string(),
             14,
             25,
         ),
+        (format!("Unexpected token {lexer}"), 31, 32),
+        (lexer.to_string(), 31, 32),
+        ("Empty expressions are not allowed".to_string(), 31, 32),
     ];
     assert_eq!(first_errors, expected);
     assert_eq!(second_errors, expected);

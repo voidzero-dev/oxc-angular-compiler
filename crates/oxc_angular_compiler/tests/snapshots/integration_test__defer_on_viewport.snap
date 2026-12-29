@@ -9,10 +9,18 @@ function TestComponent_Defer_0_Template(rf,ctx) {
     i0.ɵɵtext(2," ");
   }
 }
+function TestComponent_DeferPlaceholder_1_Template(rf,ctx) {
+  if ((rf & 1)) {
+    i0.ɵɵtext(0," ");
+    i0.ɵɵelement(1,"p");
+    i0.ɵɵtext(2," ");
+  }
+}
 function TestComponent_Template(rf,ctx) {
   if ((rf & 1)) {
-    i0.ɵɵdomTemplate(0,TestComponent_Defer_0_Template,3,0);
-    i0.ɵɵdefer(1,0);
-    i0.ɵɵdeferOnViewport(null);
+    i0.ɵɵdomTemplate(0,TestComponent_Defer_0_Template,3,0)(1,TestComponent_DeferPlaceholder_1_Template,
+        3,0);
+    i0.ɵɵdefer(2,0,null,null,1);
+    i0.ɵɵdeferOnViewport(1,-1);
   }
 }

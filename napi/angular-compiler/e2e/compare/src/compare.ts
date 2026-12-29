@@ -1631,8 +1631,8 @@ export function compareClassMetadata(
  * - `$localize\`...\`` vs `$localize(__makeTemplateObject(cooked, raw), ...)`, comparing the
  *   cooked and raw strings and the substitutions
  * - `pure: true` in `ɵɵdefinePipe`, which is the default
- * - Closure-only i18n metadata that Oxc does not emit: the `goog.getMsg` variable names
- *   (`MSG_EXTERNAL_<id>$$<file>` in Angular) and the `original_code` argument of `goog.getMsg`
+ * - the names of the `goog.getMsg` variables, `MSG_EXTERNAL_<id>$$<file>`: Angular takes the
+ *   file relative to its root dirs
  *
  * String contents, including whitespace inside them, must match exactly.
  */
@@ -1702,20 +1702,6 @@ function canonicalizeNode(node: unknown, closureNames: Map<string, string>): unk
         substitutions: canonicalizeNode(args.slice(1), closureNames),
       }
     }
-  }
-
-  // goog.getMsg(message, params, { original_code: {...} }): the third argument is Closure-only.
-  const callee = child(ast.callee)
-  if (
-    ast.type === 'CallExpression' &&
-    callee?.type === 'MemberExpression' &&
-    child(callee.object)?.name === 'goog' &&
-    child(callee.property)?.name === 'getMsg' &&
-    args.length === 3 &&
-    args[2].type === 'ObjectExpression' &&
-    children(args[2].properties).some((property) => child(property.key)?.name === 'original_code')
-  ) {
-    return canonicalizeNode({ ...ast, arguments: args.slice(0, 2) }, closureNames)
   }
 
   // Closure translation variable names: compare them by order of appearance.

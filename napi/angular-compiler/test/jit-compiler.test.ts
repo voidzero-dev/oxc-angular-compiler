@@ -18,6 +18,10 @@
  * - In dev, the compiler is prebundled from the start, and the virtual module
  *   imports that prebundled copy, unless the config excludes it from
  *   prebundling.
+ * - `useDefineForClassFields: false` in the tsconfig reaches the classes the
+ *   transform lowers: built and dev-served, field initializers run after the
+ *   parameter properties are assigned. A class without a decorator, in a file
+ *   without one, still passes the dependencies of its base class on.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
@@ -42,7 +46,9 @@ import { angular, type PluginOptions } from '../vite-plugin/index.js'
 const VIRTUAL_IMPORT = "import 'virtual:@oxc-angular/jit-compiler';"
 
 const roots: string[] = []
-afterAll(() => roots.forEach((root) => rmSync(root, { recursive: true, force: true })))
+afterAll(() =>
+  roots.forEach((root) => rmSync(root, { recursive: true, force: true, maxRetries: 5 })),
+)
 
 function tempRoot(prefix: string): string {
   // realpath.native: macOS /var -> /private/var, as Vite reports ids.
@@ -312,8 +318,22 @@ export const appConfig: ApplicationConfig = { providers: [] };
     expectMapped(directiveResult, directive, ['b */', 'use strict', 'run'])
 
     // Compiled: the compiler output keeps the comment on the import's line.
+    // With TypeScript's `importHelpers`: the declared helpers would go above the comment.
     const licensed = `/* @license x */ ${component}`
-    const compiled = (await transform(plugin, licensed, join(root, 'src/licensed.component.ts')))!
+    const helpersRoot = tempRoot('import-helpers')
+    writeFileSync(
+      join(helpersRoot, 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { target: 'ES2022', importHelpers: true } }),
+    )
+    const imports = await setup(
+      { jit: true, liveReload: false, tsconfig: join(helpersRoot, 'tsconfig.json') },
+      helpersRoot,
+    )
+    const licensedFile = join(helpersRoot, 'src/licensed.component.ts')
+    const compiled = (await transform(imports, licensed, licensedFile))!
+    expect(compiled.code).toContain('from "tslib"')
+    const declared = (await transform(plugin, licensed, join(root, 'src/licensed.component.ts')))!
+    expect(declared.code).toMatch(new RegExp(`^${VIRTUAL_IMPORT}\nvar __decorate = `))
     const lines = compiled.code.split('\n')
     expect(lines[0]).toBe(`/* @license x */ ${VIRTUAL_IMPORT}`)
     expect(lines[1]).toMatch(/^import \{ Component \} from "@angular\/core";/)
@@ -472,6 +492,14 @@ describe('JIT build', () => {
     expect(typeof exports.app).toBe('function')
   }, 60_000)
 
+  it('leaves a file that the app imports with `?raw` to Vite', async () => {
+    const root = partialLibraryApp()
+    write(join(root, 'src/note.txt'), 'a note')
+    write(join(root, 'src/main.ts'), "export { default as app } from './note.txt?raw';\n")
+
+    expect((await evaluate(root, await buildApp(root))).app).toBe('a note')
+  }, 60_000)
+
   it('keeps a pragma that shares its line with code', async () => {
     const root = partialLibraryApp()
     write(join(root, 'src/main.ts'), "export { view } from './view';\n")
@@ -620,6 +648,25 @@ describe('JIT dev server', () => {
     }
   }, 60_000)
 
+  it('leaves a file that the app imports with `?raw` to Vite', async () => {
+    const root = partialLibraryApp()
+    write(join(root, 'src/note.txt'), 'a note')
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      cacheDir: join(root, '.vite'),
+      server: { middlewareMode: true, ws: false },
+      plugins: [angular({ jit: true, liveReload: false })],
+    })
+    try {
+      const note = await server.environments.client.transformRequest('/src/note.txt?raw')
+      expect(note!.code).toContain('export default "a note"')
+    } finally {
+      await server.close()
+    }
+  }, 60_000)
+
   it('imports the compiler itself when the config excludes it from prebundling', async () => {
     const root = partialLibraryApp()
     const server = await createServer({
@@ -639,6 +686,109 @@ describe('JIT dev server', () => {
       await environment.depsOptimizer!.scanProcessing
       const { discovered, optimized } = environment.depsOptimizer!.metadata
       expect(Object.keys({ ...discovered, ...optimized })).not.toContain('@angular/compiler')
+    } finally {
+      await server.close()
+    }
+  }, 60_000)
+})
+
+/** The Angular CLI's default: field initializers read injected services. */
+function classFieldsApp(useDefineForClassFields?: boolean): string {
+  const root = tempRoot('class-fields')
+  linkPackages(root, { '@angular/core': CORE, '@angular/compiler': COMPILER, tslib: TSLIB })
+  write(join(root, 'package.json'), JSON.stringify({ type: 'module' }))
+  write(
+    join(root, 'tsconfig.json'),
+    JSON.stringify({ compilerOptions: { target: 'ES2022', useDefineForClassFields } }),
+  )
+  write(
+    join(root, 'src/main.ts'),
+    `import { Component, Injectable, Injector, Input } from '@angular/core';
+
+@Injectable()
+export class Service {
+  value = 42;
+}
+
+class Base {
+  get inherited(): number {
+    return 1;
+  }
+}
+
+@Component({ selector: 'app-root', template: '' })
+export class App extends Base {
+  field = this.service?.value;
+  @Input() decorated = this.field;
+  override inherited!: number;
+  constructor(private service: Service) {
+    super();
+  }
+}
+
+const app = Injector.create({ providers: [App, Service] }).get(App);
+export const values = [app.field, app.decorated, app.inherited];
+`,
+  )
+  return root
+}
+
+describe('JIT class fields', () => {
+  it("runs a built component's initializers after its parameter properties", async () => {
+    const root = classFieldsApp(false)
+    const { values } = await evaluate(root, await buildApp(root))
+    expect(values).toEqual([42, 42, 1])
+
+    const native = classFieldsApp()
+    const defined = await evaluate(native, await buildApp(native))
+    expect(defined.values).toEqual([undefined, undefined, undefined])
+  }, 60_000)
+
+  it('keeps the dependencies inherited through a class without a decorator', async () => {
+    const root = classFieldsApp(false)
+    write(
+      join(root, 'src/base.ts'),
+      `import { Injectable } from '@angular/core';
+@Injectable() export class Http { name = 'http'; }
+@Injectable() export class Base { constructor(readonly http: Http) {} }
+`,
+    )
+    write(
+      join(root, 'src/middle.ts'),
+      `import { Base } from './base';
+export class Middle extends Base { names = [this.http?.name]; }
+`,
+    )
+    write(
+      join(root, 'src/main.ts'),
+      `import { Injectable, Injector } from '@angular/core';
+import { Http } from './base';
+import { Middle } from './middle';
+@Injectable() export class Users extends Middle {}
+export const values = Injector.create({ providers: [Http, Users] }).get(Users).names;
+`,
+    )
+    const { values } = await evaluate(root, await buildApp(root))
+    expect(values).toEqual(['http'])
+  }, 60_000)
+
+  it("runs a dev-served component's initializers after them too", async () => {
+    const root = classFieldsApp(false)
+    const server = await createServer({
+      root,
+      configFile: false,
+      logLevel: 'silent',
+      cacheDir: join(root, '.vite'),
+      server: { middlewareMode: true, ws: false },
+      plugins: [angular({ jit: true, liveReload: false })],
+    })
+    try {
+      const client = await server.environments.client.transformRequest('/src/main.ts')
+      expect(client!.code).toMatch(
+        /this\.service = service;\s*this\.field = this\.service\?\.value;/,
+      )
+      const { values } = await server.ssrLoadModule('/src/main.ts')
+      expect(values).toEqual([42, 42, 1])
     } finally {
       await server.close()
     }

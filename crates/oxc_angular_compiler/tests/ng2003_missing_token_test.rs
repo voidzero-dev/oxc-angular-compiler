@@ -85,7 +85,10 @@ fn expected(
         labels.push((text.to_string(), Some(message.to_string())));
     }
     Ng2003 {
-        message: format!("No suitable injection token for parameter '{param}' of class '{class}'."),
+        message: format!(
+            "No suitable injection token for parameter '{param}' of class '{class}'. \
+             Find more at https://angular.dev/errors/NG2003"
+        ),
         help: help.to_string(),
         labels,
     }
@@ -198,6 +201,32 @@ fn type_only_imports() {
     }
 }
 
+/// A type called like a namespace import is the class the module has as
+/// `export =`.
+#[test]
+fn namespace_imports() {
+    let (errors, others, _) = full(
+        "import * as Foo from 'foo';
+import def, * as Bar from 'foo';
+@Component({template: ''}) export class A { constructor(foo: Foo) {} }
+@Component({template: ''}) export class B { constructor(foo: Bar | null) {} }
+@Component({template: ''}) export class C { constructor(foo: Foo.Inner, @Inject(T) bar: Bar) {} }",
+    );
+    assert_eq!(others, Vec::<String>::new());
+    let namespace =
+        "This type corresponds with a namespace, which cannot be used as injection token.";
+    let import = "The namespace import occurs here.";
+    assert_eq!(
+        errors,
+        [
+            expected("foo", "A", "foo", INJECT_HELP, Some(("Foo", namespace)))
+                .and("* as Foo", import),
+            expected("foo", "B", "foo", INJECT_HELP, Some(("Bar", namespace)))
+                .and("def, * as Bar", import),
+        ]
+    );
+}
+
 /// A destructured parameter is named by its index and the error points at
 /// the pattern; a rest parameter and a parameter property by their name.
 #[test]
@@ -279,7 +308,7 @@ fn checked_class_kinds() {
     );
     let classes: Vec<&str> = diags
         .iter()
-        .map(|d| d.message.rsplit("of class '").next().unwrap().trim_end_matches("'."))
+        .map(|d| d.message.rsplit("of class '").next().unwrap().split_once("'. ").unwrap().0)
         .collect();
     assert_eq!(classes, ["C1", "C2", "D1", "P1", "M1", "C3"]);
     assert!(other.is_empty(), "{other:?}");

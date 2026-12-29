@@ -2,6 +2,11 @@
 //! their mapping at their new place and injected text is unmapped, as in
 //! ngtsc's `afterDeclarations` emit.
 
+#[path = "utils/scaling.rs"]
+mod scaling;
+
+use std::time::Instant;
+
 use oxc_angular_compiler::{
     DtsInjectDeclaration, inject_dts_declarations, inject_dts_declarations_with_identity_map,
     inject_dts_declarations_with_map,
@@ -235,34 +240,33 @@ fn puts_the_import_above_the_jsdoc_of_the_first_class() {
     }
 }
 
-/// The map shift is linear in the file and the splices: a 2 MB `.d.ts`
-/// with 11000 classes, on many lines and on one line, takes well under a
-/// second in release (it took minutes when every splice rescanned the file
-/// up to it).
+/// The map shift is linear in the file and the splices, on many lines and on
+/// one line: a 2 MB `.d.ts` with 11000 classes takes well under a second in
+/// release (it took minutes when every splice rescanned the file up to it).
 #[test]
 fn shifts_the_map_of_a_large_file_quickly() {
-    let classes = 11_000;
-    let names: Vec<String> = (0..classes).map(|i| format!("Component{i}")).collect();
-    let declarations: Vec<DtsInjectDeclaration> = names.iter().map(|name| decl(name)).collect();
     for separator in ["\n", " "] {
-        let source: String = names
-            .iter()
-            .map(|name| {
-                format!(
-                    "/** The {name}. */{separator}export declare class {name} {{{separator}    \
-                     value: string;{separator}    other(x: number): Record<string, number>;\
-                     {separator}    readonly items: ReadonlyArray<{{ id: number; label: string }}>;\
-                     {separator}}}{separator}"
-                )
-            })
-            .collect();
-        assert!(source.len() > 2_000_000, "{}", source.len());
-        let start = std::time::Instant::now();
-        let result = inject_dts_declarations_with_identity_map(&source, &declarations);
-        let elapsed = start.elapsed();
-        assert_eq!(result.code.matches("static ɵfac").count(), classes);
-        assert_identity(&source, &result.code, result.mappings.as_deref().unwrap());
-        assert!(elapsed.as_secs() < 20, "took {elapsed:?}");
+        scaling::assert_linear_time(500, |classes| {
+            let names: Vec<String> = (0..classes).map(|i| format!("Component{i}")).collect();
+            let declarations: Vec<_> = names.iter().map(|name| decl(name)).collect();
+            let source: String = names
+                .iter()
+                .map(|name| {
+                    format!(
+                        "/** The {name}. */{separator}export declare class {name} {{{separator}    \
+                         value: string;{separator}    other(x: number): Record<string, number>;\
+                         {separator}    readonly items: ReadonlyArray<{{ id: number; label: string }}>;\
+                         {separator}}}{separator}"
+                    )
+                })
+                .collect();
+            let start = Instant::now();
+            let result = inject_dts_declarations_with_identity_map(&source, &declarations);
+            let elapsed = start.elapsed();
+            assert_eq!(result.code.matches("static ɵfac").count(), classes);
+            assert_identity(&source, &result.code, result.mappings.as_deref().unwrap());
+            elapsed
+        });
     }
 }
 

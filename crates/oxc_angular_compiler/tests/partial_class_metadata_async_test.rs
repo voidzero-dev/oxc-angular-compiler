@@ -141,7 +141,7 @@ fn async_class_metadata_emits_resolve_deferred_deps_and_resolve_metadata() {
     // resolveMetadata: arrow taking (LazyA, LazyB) — the *param* names.
     assert!(js.contains("resolveMetadata:"), "expected resolveMetadata field, got: {js}");
     assert!(
-        js.contains("(LazyA,LazyB)") || js.contains("(LazyA, LazyB)"),
+        js.split_whitespace().collect::<String>().contains("(LazyA,LazyB)"),
         "expected resolveMetadata params (LazyA, LazyB), got: {js}"
     );
 }

@@ -7,7 +7,7 @@
 //! This phase handles:
 //! - `style.propName` bindings → StyleProperty
 //! - `class.className` bindings → ClassName
-//! - `!important` suffix removal
+//! - `!important` suffix removal, and before v22.3.2 `style!x` and `class!x`
 //! - camelCase to kebab-case conversion for CSS properties
 //! - Unit suffix parsing (e.g., `style.width.px`)
 //!
@@ -19,6 +19,7 @@ use crate::component::AngularVersion;
 use crate::ir::enums::BindingKind;
 use crate::ir::ops::{BindingOp, UpdateOp};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
+use crate::pipeline::phases::parse_extracted_styles::hyphenate;
 use crate::styles::namespace_style_binding_name;
 
 const STYLE_DOT: &str = "style.";
@@ -47,8 +48,8 @@ pub fn parse_host_style_properties(job: &mut ComponentCompilationJob<'_>) {
     }
 }
 
-/// Turns one host property binding named `style.x`, `style!x`, `class.x` or
-/// `class!x` into a style or class binding, as Angular's
+/// Turns one host property binding named `style.x` or `class.x` (before v22.3.2
+/// `style!x` or `class!x`, too) into a style or class binding, as Angular's
 /// `parseHostStyleProperties` does.
 fn parse_host_style_binding<'a>(
     binding: &mut BindingOp<'a>,
@@ -62,7 +63,8 @@ fn parse_host_style_binding<'a>(
 
     // Delete any `!important` suffixes from the binding name, whatever it binds
     // (`[style!important]` is a `[style]` binding).
-    if let Some(name) = binding.name.as_str().strip_suffix(BANG_IMPORTANT) {
+    let reads_bang = angular_version.is_some_and(|v| v.reads_bang_host_bindings());
+    if reads_bang && let Some(name) = binding.name.as_str().strip_suffix(BANG_IMPORTANT) {
         binding.name = Ident::from(allocator.alloc_str(name));
     }
     let name = binding.name.as_str();
@@ -82,11 +84,12 @@ fn parse_host_style_binding<'a>(
         let (property, unit) = parse_property(&hyphenated);
         binding.name = Ident::from(allocator.alloc_str(property));
         binding.unit = unit.map(|u| Ident::from(allocator.alloc_str(u)));
-    } else if name.starts_with(STYLE_BANG) {
+    } else if reads_bang && name.starts_with(STYLE_BANG) {
         binding.kind = BindingKind::StyleProperty;
         binding.name = Ident::from("style");
-    } else if let Some(class_name) =
-        name.strip_prefix(CLASS_DOT).or_else(|| name.strip_prefix(CLASS_BANG))
+    } else if let Some(class_name) = name
+        .strip_prefix(CLASS_DOT)
+        .or_else(|| name.strip_prefix(CLASS_BANG).filter(|_| reads_bang))
     {
         binding.kind = BindingKind::ClassName;
         // From v22.2.3 / v22.3.0-next.2 a class name keeps its dots
@@ -103,20 +106,6 @@ fn parse_host_style_binding<'a>(
 /// Checks whether property name is a custom CSS property (starts with --).
 fn is_css_custom_property(name: &str) -> bool {
     name.starts_with("--")
-}
-
-/// Converts camelCase to kebab-case.
-fn hyphenate(value: &str) -> String {
-    let mut result = String::with_capacity(value.len() + 5);
-    for (i, c) in value.chars().enumerate() {
-        if c.is_ascii_uppercase() && i > 0 {
-            result.push('-');
-            result.push(c.to_ascii_lowercase());
-        } else {
-            result.push(c);
-        }
-    }
-    result
 }
 
 /// Cuts a name at its first `!important` (`stripImportant`).

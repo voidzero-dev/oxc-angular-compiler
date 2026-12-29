@@ -8,6 +8,13 @@ const __dirname = fileURLToPath(new URL('.', import.meta.url))
 const FIXTURE_APP = join(__dirname, '../app/src/app')
 
 /**
+ * The dev server's watcher drops a change that follows another change to the
+ * same file within 50ms, and a hot swap or an error can be on screen sooner
+ * than that. Wait this long before editing a file a second time.
+ */
+export const WATCHER_THROTTLE_MS = 200
+
+/**
  * Write strategies that mimic how different tools / editors save files.
  * Used to guard against watcher implementations that miss certain patterns
  * (e.g., a per-file `node:fs.watch` on macOS dropping single fast in-place
@@ -102,10 +109,14 @@ export class FileModifier {
 
   /**
    * Restore all modified files to their original content.
+   *
+   * @param whenTold Called before each of them. Resolves once the page is told of it.
    */
-  async restoreAll(): Promise<void> {
+  async restoreAll(whenTold: () => Promise<void>): Promise<void> {
     for (const [filename] of this.originalContents) {
+      const isTold = whenTold()
       await this.restoreFile(filename)
+      await isTold
     }
   }
 }
@@ -250,6 +261,17 @@ export class HmrDetector {
   }
 }
 
+/** What to call when the dev server sends something to a page. */
+const messageListeners = new WeakMap<Page, () => void>()
+
+/** Resolves when the dev server has sent something to `page`, or after 2 seconds. */
+function nextMessage(page: Page): Promise<void> {
+  return new Promise((resolve) => {
+    messageListeners.set(page, resolve)
+    setTimeout(resolve, 2000)
+  })
+}
+
 // Custom test fixtures
 type HmrTestFixtures = {
   fileModifier: FileModifier
@@ -258,12 +280,21 @@ type HmrTestFixtures = {
 }
 
 export const test = base.extend<HmrTestFixtures>({
+  // A hook may open the page before the test asks for the other fixtures.
+  page: async ({ page }, use) => {
+    page.on('websocket', (socket) => {
+      socket.on('framereceived', () => messageListeners.get(page)?.())
+    })
+    await use(page)
+  },
+
   // File modification utility with automatic cleanup
-  fileModifier: async ({ page: _ }, use) => {
+  fileModifier: async ({ page }, use) => {
     const modifier = new FileModifier()
     await use(modifier)
-    // Always restore files after test
-    await modifier.restoreAll()
+    // Always restore files after test, and before the page is closed: without one, Vite keeps a
+    // reload for the next page, which is that of another test.
+    await modifier.restoreAll(() => nextMessage(page))
   },
 
   // HMR detection utility

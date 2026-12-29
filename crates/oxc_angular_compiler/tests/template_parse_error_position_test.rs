@@ -4,6 +4,9 @@
 //! transformed, and `file:line:column` in the help text for inline templates and
 //! `templateUrl` files alike.
 
+#[path = "utils/parser_error.rs"]
+mod parser_error;
+
 use std::collections::HashMap;
 
 use oxc_allocator::Allocator;
@@ -12,6 +15,7 @@ use oxc_angular_compiler::{
     compile_template_to_js, transform_angular_file,
 };
 use oxc_diagnostics::OxcDiagnostic;
+use parser_error::without_parser_position;
 
 const INCOMPLETE_IF: &str = "Incomplete block \"if\". If you meant to write the @ character, \
                              you should use the \"&#64;\" HTML entity instead.";
@@ -296,7 +300,7 @@ export class Cut {}
         panic!("expected one diagnostic, got {diagnostics:?}");
     };
     assert_eq!(
-        diagnostic.message,
+        without_parser_position(&diagnostic.message),
         "Unexpected end of expression:  a +  at the end of the expression [ a + ]"
     );
     assert_eq!(labelled(diagnostic, source), ["{{ a + }}"]);
@@ -532,7 +536,7 @@ fn messages_and_positions(diagnostics: &[OxcDiagnostic], file: &str) -> Vec<(Str
         .map(|diagnostic| {
             let help = diagnostic.help.as_deref().unwrap_or_default();
             let position = help.strip_prefix(file).and_then(|rest| rest.strip_prefix(':'));
-            (diagnostic.message.to_string(), position.unwrap_or(help).to_string())
+            (without_parser_position(&diagnostic.message), position.unwrap_or(help).to_string())
         })
         .collect()
 }

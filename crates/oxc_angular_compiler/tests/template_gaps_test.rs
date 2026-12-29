@@ -54,7 +54,7 @@ fn non_bindable_child_keeps_i18n_attribute() {
     assert_output(
         r#"<div ngNonBindable><span i18n-title title="t"></span></div>"#,
         &[
-            r#"constMSG_EXTERNAL_7440718924492475745$$_X_A_TS_0=goog.getMsg("t");"#,
+            r#"constMSG_EXTERNAL_7440718924492475745$$_X_A_TS_0=/*@ts-ignore*/goog.getMsg("t");"#,
             "(i18n_0=$localize`t`);",
             r#"return[["title",i18n_0]];"#,
             r#"i0.ɵɵelementStart(0,"div");i0.ɵɵdisableBindings();i0.ɵɵelement(1,"span",0);i0.ɵɵenableBindings();i0.ɵɵelementEnd();"#,
@@ -71,7 +71,7 @@ fn non_bindable_child_keeps_i18n_attribute_meaning_and_id() {
     assert_output(
         r#"<div ngNonBindable><span i18n-title="m|d@@cid" title="t" other="o"></span></div>"#,
         &[
-            r#"constMSG_EXTERNAL_cid$$_X_A_TS_0=goog.getMsg("t");"#,
+            r#"constMSG_EXTERNAL_cid$$_X_A_TS_0=/*@ts-ignore*/goog.getMsg("t");"#,
             "(i18n_0=$localize`:m|d@@cid:t`);",
             r#"return[["title",i18n_0,"other","o"]];"#,
         ],
@@ -87,7 +87,7 @@ fn non_bindable_host_and_child_both_keep_i18n_attributes() {
         r#"<div ngNonBindable i18n-title title="t"><span i18n-title title="u"></span></div>"#,
         &[
             r#"goog.getMsg("t");"#,
-            r#"constMSG_EXTERNAL_8825970302962523199$$_X_A_TS_1=goog.getMsg("u");"#,
+            r#"constMSG_EXTERNAL_8825970302962523199$$_X_A_TS_1=/*@ts-ignore*/goog.getMsg("u");"#,
             "(i18n_1=$localize`u`);",
             r#"return[["title",i18n_0],["title",i18n_1]];"#,
             r#"i0.ɵɵelementStart(0,"div",0);i0.ɵɵdisableBindings();i0.ɵɵelement(1,"span",1);"#,
@@ -114,7 +114,7 @@ fn non_bindable_ng_template_child_keeps_i18n_attribute() {
     assert_output(
         r#"<div ngNonBindable><ng-template i18n-title title="t"></ng-template></div>"#,
         &[
-            r#"constMSG_EXTERNAL_7440718924492475745$$_X_A_TS_0=goog.getMsg("t");"#,
+            r#"constMSG_EXTERNAL_7440718924492475745$$_X_A_TS_0=/*@ts-ignore*/goog.getMsg("t");"#,
             r#"return[["title",i18n_0]];"#,
             r#"i0.ɵɵelement(1,"ng-template",0);"#,
         ],
@@ -129,7 +129,7 @@ fn non_bindable_child_drops_element_i18n_but_keeps_attribute_message() {
     assert_output(
         r#"<div ngNonBindable><span i18n i18n-title title="t">hi</span></div>"#,
         &[
-            r#"constMSG_EXTERNAL_7440718924492475745$$_X_A_TS_0=goog.getMsg("t");"#,
+            r#"constMSG_EXTERNAL_7440718924492475745$$_X_A_TS_0=/*@ts-ignore*/goog.getMsg("t");"#,
             r#"return[["title",i18n_0]];"#,
             r#"i0.ɵɵelementStart(1,"span",0);i0.ɵɵtext(2,"hi");i0.ɵɵelementEnd();"#,
         ],
@@ -253,7 +253,7 @@ fn svg_ng_template_with_i18n_content() {
         r#"<svg><ng-template i18n>hello</ng-template></svg>"#,
         &[
             r#"functionX__svg_ng_template_1_Template(rf,ctx){if((rf&1)){i0.ɵɵi18n(0,0);}}"#,
-            r#"constMSG_EXTERNAL_3964919876711037238$$_X_A_TS_0=goog.getMsg("hello");"#,
+            r#"constMSG_EXTERNAL_3964919876711037238$$_X_A_TS_0=/*@ts-ignore*/goog.getMsg("hello");"#,
             "return[i18n_0];",
             r#"i0.ɵɵtemplate(1,X__svg_ng_template_1_Template,1,0,"ng-template");"#,
         ],

@@ -442,3 +442,25 @@ fn only_angular_initializer_apis_get_synthetic_decorators() {
         "{md}"
     );
 }
+
+/// Only the handlers of `@Component` and `@Directive` list signal members in
+/// ngtsc. In another class they are an error (NG8110), and it still emits.
+#[test]
+fn signal_members_of_other_classes_are_not_listed() {
+    let metadata = |decorators: &str| {
+        let source = format!(
+            "import {{ Directive, Injectable, NgModule, Pipe, Service, input, model, viewChild }} from '@angular/core';
+{decorators} export class C {{ a = input(1); b = model(1); c = viewChild('c'); }}
+"
+        );
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "test.ts", &source, None, None);
+        metadata_region(&result.code).replace(char::is_whitespace, "")
+    };
+    for decorator in ["@Injectable()", "@Pipe({ name: 'c' })", "@NgModule({})", "@Service()"] {
+        let md = metadata(decorator);
+        assert!(md.contains("}],null,null)"), "{md}");
+    }
+    let listed = metadata("@Directive({})");
+    assert_eq!(listed.matches("isSignal:true").count(), 3, "{listed}");
+}

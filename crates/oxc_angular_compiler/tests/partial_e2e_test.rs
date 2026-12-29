@@ -198,23 +198,30 @@ export class P extends Base { transform(v: any) { return v; } }
 
 #[test]
 fn partial_use_class_keeps_empty_deps() {
-    // ngtsc: ɵɵngDeclareInjectable({..., useClass: Holder.cls(), deps: [] }),
-    // which links to `new (Holder.cls())()` rather than `Holder.cls().ɵfac`.
-    let (partial, linked) = partial_and_linked(
-        "import { Injectable } from '@angular/core';
-export const Holder: any = { cls: () => class {} };
-@Injectable({ providedIn: 'root', useClass: Holder.cls(), deps: [] })
+    // ngtsc: ɵɵngDeclareInjectable({..., useClass: Holder.cls, deps: [] }),
+    // which links to `new Holder.cls()` rather than `Holder.cls.ɵfac`.
+    let source = "import { Injectable } from '@angular/core';
+export const Holder: any = { cls: class {} };
+@Injectable({ providedIn: 'root', useClass: Holder.cls, deps: [] })
 export class F1 {}
-",
-    );
+";
+    let (partial, linked) = partial_and_linked(source);
     assert!(
-        partial.contains("providedIn:\"root\",useClass:Holder.cls(),deps:[]})"),
+        partial.contains("providedIn:\"root\",useClass:Holder.cls,deps:[]})"),
         "useClass should keep its empty deps, got:\n{partial}"
     );
     assert!(
-        linked.contains("new(Holder.cls())()"),
+        linked.contains("new(Holder.cls)()"),
         "linked useClass should be instantiated, got:\n{linked}"
     );
+    // ngtsc writes a call too, which its linker then rejects: "Unsupported
+    // expression, expected a `forwardRef()` call or a type reference".
+    let (partial, linked) = partial_and_linked(
+        &source.replace("cls: class {}", "cls: () => class {}").replace(".cls,", ".cls(),"),
+    );
+    let declaration = "providedIn:\"root\",useClass:Holder.cls(),deps:[]})";
+    assert!(partial.contains(declaration), "{partial}");
+    assert!(linked.contains(declaration), "the declaration should stay, got:\n{linked}");
 }
 
 #[test]

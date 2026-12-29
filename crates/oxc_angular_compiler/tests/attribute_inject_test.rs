@@ -5,7 +5,7 @@
 //! name up as a DI token at runtime.
 
 use oxc_allocator::Allocator;
-use oxc_angular_compiler::{TransformOptions, transform_angular_file};
+use oxc_angular_compiler::{CompilationMode, TransformOptions, transform_angular_file};
 
 /// The compiled code for `source`, without whitespace and with `'` as `"`.
 fn compile(source: &str) -> String {
@@ -116,20 +116,46 @@ export class M { constructor(@Attribute('title') t: string) {} }
         line.trim().to_string()
     };
     assert!(
-        factory_type("D").contains(r#"[{ attribute: "title", optional: true }]"#),
+        factory_type("D").contains(r#"[{ attribute: "title"; optional: true; }]"#),
         "{}",
         factory_type("D")
     );
     assert!(
-        factory_type("P").contains(r#"[{ attribute: "say \"hi\"" }]"#),
+        factory_type("P").contains(r#"[{ attribute: "say \"hi\""; }]"#),
         "{}",
         factory_type("P")
     );
     for class in ["S", "M"] {
         assert!(
-            factory_type(class).contains(r#"[{ attribute: "title" }]"#),
+            factory_type(class).contains(r#"[{ attribute: "title"; }]"#),
             "{}",
             factory_type(class)
         );
+    }
+}
+
+/// One parameter without a token makes the factory `ɵɵinvalidFactory()`, and
+/// its type then has no dependencies (ngtsc 19.2.17 to 22.3.4).
+#[test]
+fn factory_declaration_of_invalid_dependencies_is_never() {
+    let factory_type = |parameter: &str, compilation_mode| {
+        let source = format!(
+            "import {{ Injectable, Optional }} from '@angular/core';
+import {{ Svc }} from './svc';
+@Injectable() export class S {{ constructor(@Optional() a: Svc, {parameter}) {{}} }}"
+        );
+        let options = TransformOptions { compilation_mode, ..Default::default() };
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "s.ts", &source, Some(&options), None);
+        assert!(!result.has_errors(), "{:?}", result.diagnostics);
+        let members = &result.dts_declarations[0].members;
+        members.split("ɵɵFactoryDeclaration<S, ").nth(1).unwrap().split(">;").next().unwrap().into()
+    };
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        for parameter in ["b: string", "b: (Svc)", "b: Svc | string"] {
+            assert_eq!(factory_type(parameter, mode), "never", "{parameter}");
+        }
+        let valid: String = factory_type("b: Svc | null", mode);
+        assert_eq!(valid, "[{ optional: true; }, null]");
     }
 }

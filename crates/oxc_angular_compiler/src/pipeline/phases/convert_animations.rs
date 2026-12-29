@@ -18,8 +18,6 @@
 //! Ported from Angular's `template/pipeline/src/phases/convert_animations.ts`.
 
 use oxc_allocator::{Box, Vec as OxcVec};
-use oxc_diagnostics::OxcDiagnostic;
-use oxc_str::Ident;
 
 use crate::ast::expression::{AbsoluteSourceSpan, AngularExpression, EmptyExpr, ParseSpan};
 use crate::ast::r3::SecurityContext;
@@ -55,9 +53,11 @@ pub fn convert_animations(job: &mut ComponentCompilationJob<'_>) {
 
     // Collect view xrefs to avoid borrow issues
     let view_xrefs: Vec<_> = job.all_views().map(|v| v.xref).collect();
+    let mut has_interpolation = false;
+    let mut expression_refs = Vec::new();
 
     for view_xref in view_xrefs {
-        let mut missing_targets: Vec<Ident<'_>> = Vec::new();
+        let mut has_missing_target = false;
 
         if let Some(view) = job.view_mut(view_xref) {
             // Take every AnimationBinding out of the update list, in order.
@@ -66,9 +66,12 @@ pub fn convert_animations(job: &mut ComponentCompilationJob<'_>) {
             cursor.move_next();
             while let Some(op) = cursor.current_mut() {
                 if let UpdateOp::AnimationBinding(binding) = op {
-                    let target = binding.target;
-                    let name = binding.name;
-                    created.push((target, name, animation_create_op(allocator, binding)));
+                    match &*binding.expression {
+                        IrExpression::Interpolation(_) => has_interpolation = true,
+                        IrExpression::ExpressionRef(id) => expression_refs.push(*id),
+                        _ => {}
+                    }
+                    created.push((binding.target, animation_create_op(allocator, binding)));
                     cursor.remove_current();
                 } else {
                     cursor.move_next();
@@ -76,19 +79,12 @@ pub fn convert_animations(job: &mut ComponentCompilationJob<'_>) {
             }
 
             // Insert each one right after its target element in the create list.
-            for (target, name, op) in created {
+            for (target, op) in created {
                 let mut create_op = Some(op);
                 let mut cursor = view.create.cursor();
                 while cursor.move_next() {
-                    let is_target = match cursor.current() {
-                        Some(CreateOp::ElementStart(el)) => el.xref == target,
-                        Some(CreateOp::Element(el)) => el.xref == target,
-                        Some(CreateOp::Template(t)) => t.xref == target,
-                        Some(CreateOp::ContainerStart(c)) => c.xref == target,
-                        Some(CreateOp::Container(c)) => c.xref == target,
-                        _ => false,
-                    };
-                    if is_target {
+                    let xref = cursor.current().and_then(CreateOp::element_or_container_xref);
+                    if xref == Some(target) {
                         if let Some(op) = create_op.take() {
                             cursor.insert_after(op);
                         }
@@ -96,19 +92,23 @@ pub fn convert_animations(job: &mut ComponentCompilationJob<'_>) {
                     }
                 }
 
-                if let Some(op) = create_op {
-                    missing_targets.push(name);
-                    view.create.push(op);
-                }
+                // Such as an `<ng-content>`.
+                has_missing_target |= create_op.is_some();
             }
         }
 
-        // Add diagnostics for missing targets after releasing the view borrow
-        for name in missing_targets {
-            job.diagnostics.push(OxcDiagnostic::warn(format!(
-                "Animation target element not found for animation '{name}'"
-            )));
+        if has_missing_target {
+            job.emit_error("All attributes should have an element-like target.");
         }
+    }
+
+    // `transformExpressionsInExpression` of any later phase has no case for the interpolation of
+    // `animate.enter="{{ x }}"`.
+    has_interpolation |= expression_refs
+        .iter()
+        .any(|id| matches!(job.expressions.get(*id), AngularExpression::Interpolation(_)));
+    if has_interpolation {
+        job.emit_error("Unhandled expression kind: Interpolation");
     }
 }
 

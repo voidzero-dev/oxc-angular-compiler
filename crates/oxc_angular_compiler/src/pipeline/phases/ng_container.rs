@@ -45,6 +45,7 @@ pub fn generate_ng_container_ops(job: &mut ComponentCompilationJob<'_>) {
                                 next: elem.base.next,
                                 source_span: elem.base.source_span,
                             },
+                            whole_source_span: elem.whole_source_span,
                             xref: elem.xref,
                             slot: elem.slot,
                             attributes: elem.attributes,

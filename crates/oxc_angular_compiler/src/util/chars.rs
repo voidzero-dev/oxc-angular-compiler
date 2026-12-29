@@ -88,6 +88,11 @@ pub fn is_js_whitespace(c: char) -> bool {
     )
 }
 
+/// `text` without the whitespace JavaScript's `String.prototype.trim` removes at its ends.
+pub fn js_trim(text: &str) -> &str {
+    text.trim_matches(is_js_whitespace)
+}
+
 /// Checks if a character is a decimal digit (0-9).
 #[inline]
 pub fn is_digit(ch: char) -> bool {

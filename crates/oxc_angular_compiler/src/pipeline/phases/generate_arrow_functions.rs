@@ -16,6 +16,8 @@ use crate::ir::expression::{
 use crate::ir::ops::{CreateOp, Op};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
 
+type FxIndexSet<T> = indexmap::IndexSet<T, rustc_hash::FxBuildHasher>;
+
 /// Finds arrow functions written by the user and marks them as hoisted.
 ///
 /// Arrow functions in event listeners (Listener, TwoWayListener, Animation,
@@ -171,22 +173,17 @@ fn collect_arrow_functions_from_view<'a>(
 fn collect_hoisted_arrow_functions<'a>(
     create: &mut crate::ir::list::CreateOpList<'a>,
     update: &mut crate::ir::list::UpdateOpList<'a>,
-) -> std::vec::Vec<*mut ArrowFunctionExpr<'a>> {
+) -> FxIndexSet<*mut ArrowFunctionExpr<'a>> {
     // We use RefCell to allow mutable access from within the visitor closure
     use std::cell::RefCell;
-    let collected: RefCell<std::vec::Vec<*mut ArrowFunctionExpr<'a>>> =
-        RefCell::new(std::vec::Vec::new());
+    let collected: RefCell<FxIndexSet<*mut ArrowFunctionExpr<'a>>> = RefCell::default();
     let collect = |expr: &mut IrExpression<'a>, _flags: VisitorContextFlag| {
         if let IrExpression::ArrowFunction(arrow_fn) = expr
             && arrow_fn.hoisted
         {
             // Angular's `unit.functions` is a set: a `@boundary`'s `when` conditions are
             // reached twice (see `BoundaryUpdateOp::when_exprs`) but are one function.
-            let ptr = std::ptr::from_mut(arrow_fn.as_mut());
-            let mut collected = collected.borrow_mut();
-            if !collected.contains(&ptr) {
-                collected.push(ptr);
-            }
+            collected.borrow_mut().insert(std::ptr::from_mut(arrow_fn.as_mut()));
         }
     };
 

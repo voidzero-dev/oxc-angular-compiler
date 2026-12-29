@@ -11,27 +11,29 @@
 mod angular_expression;
 pub(crate) mod ir_expression;
 mod statements;
-mod utils;
+pub mod utils;
 
 use oxc_allocator::{Box, Vec as OxcVec};
 use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::Span;
 use oxc_str::Ident;
 use rustc_hash::FxHashMap;
 use std::cell::RefCell;
 
 use crate::AngularVersion;
 use crate::ast::expression::AngularExpression;
-use crate::ir::enums::BindingKind;
+use crate::ir::enums::{BindingKind, DeferOpModifierKind, DeferTriggerKind};
 use crate::ir::expression::{
     IrExpression, VisitorContextFlag, transform_expressions_in_create_op,
     transform_expressions_in_update_op,
 };
-use crate::ir::ops::{CreateOp, UpdateOp, XrefId};
+use crate::ir::ops::{ControlArguments, CreateOp, UpdateOp, XrefId};
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, FnParam, FunctionExpr, InvokeFunctionExpr,
     LiteralArrayExpr, LiteralExpr, LiteralValue, OutputExpression, OutputStatement, ReadPropExpr,
     ReadVarExpr, ReturnStatement, clone_output_statement,
 };
+use crate::parser::TemplateSyntax;
 use crate::pipeline::compilation::{
     ComponentCompilationJob, HostBindingCompilationJob, TemplateCompilationMode,
     ViewCompilationUnit,
@@ -86,7 +88,8 @@ fn convert_statement_ir_nodes<'a>(
         // Other statement types pass through (they don't contain WrappedIrNode)
         OutputStatement::DeclareVar(_)
         | OutputStatement::DeclareFunction(_)
-        | OutputStatement::If(_) => {
+        | OutputStatement::If(_)
+        | OutputStatement::TsIgnore => {
             // These shouldn't appear in listener handler_ops.
             // Emit a warning for unexpected statement types.
             diagnostics.push(OxcDiagnostic::warn(
@@ -117,9 +120,9 @@ fn convert_output_expr_ir_nodes<'a>(
     }
 }
 
-/// Version-dependent choices for reifying update ops.
+/// Version-dependent choices for reifying ops.
 #[derive(Debug, Clone, Copy)]
-struct UpdateReifyOptions {
+struct ReifyOptions {
     /// Whether to use standalone `ɵɵinterpolate*` (Angular 20+) or combined
     /// `ɵɵpropertyInterpolate*`/`ɵɵattributeInterpolate*` (Angular 19-).
     supports_value_interpolation: bool,
@@ -130,9 +133,17 @@ struct UpdateReifyOptions {
     keeps_trailing_empty_string: bool,
     /// Which template property names are ARIA bindings.
     aria: AriaBindings,
+    /// Whether `ɵɵdomTemplate` exists (v20.1.0-next.3+).
+    supports_dom_template: bool,
+    /// Whether `ɵɵlistener` takes `useCapture` before the global event target
+    /// (before v20.0.0-next.3).
+    listener_takes_use_capture: bool,
+    /// Whether a trigger without the element it names (`on hover(a)`) compiles, to `null`. It
+    /// came with triggers that need no `@placeholder` (v20.0.1+ / v20.1.0-next.0+).
+    unresolved_triggers: bool,
 }
 
-impl UpdateReifyOptions {
+impl ReifyOptions {
     /// The options for `version`; `None` means the latest version.
     fn new(version: Option<AngularVersion>) -> Self {
         Self {
@@ -141,6 +152,9 @@ impl UpdateReifyOptions {
             keeps_trailing_empty_string: version
                 .is_some_and(|v| !v.drops_trailing_empty_interpolation_string()),
             aria: AriaBindings::new(version),
+            supports_dom_template: version.is_none_or(|v| v.supports_dom_only_templates()),
+            listener_takes_use_capture: version.is_some_and(|v| !v.listener_drops_use_capture()),
+            unresolved_triggers: TemplateSyntax::of(version).triggers_without_placeholder,
         }
     }
 }
@@ -192,9 +206,45 @@ struct ReifyContext<'a> {
     /// Whether to use `ɵɵconditionalCreate` (Angular 20+) or `ɵɵtemplate` (Angular 19-).
     supports_conditional_create: bool,
     /// Version-dependent choices for update ops.
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
     /// Namespace identifier for `@angular/core` runtime imports (`i0.ɵɵ*`).
     core_namespace: &'a str,
+}
+
+/// Records the error of Angular's `reifyIrExpression` for an expression without content, as in
+/// `@defer (when )`.
+fn reject_empty(
+    expr: &IrExpression<'_>,
+    expressions: &ExpressionStore<'_>,
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    let is_empty = match expr {
+        IrExpression::Empty(_) => true,
+        IrExpression::Ast(ast) => matches!(**ast, AngularExpression::Empty(_)),
+        IrExpression::ExpressionRef(id) => {
+            matches!(expressions.get(*id), AngularExpression::Empty(_))
+        }
+        _ => false,
+    };
+    if is_empty {
+        diagnostics.push(OxcDiagnostic::error(
+            "AssertionError: Unsupported reification of ir.Expression kind: EmptyExpr",
+        ));
+    }
+}
+
+/// [`reject_empty`] for the value that the callback of an `[animate.*]` binding returns.
+fn reject_empty_result(
+    op: &UpdateOp<'_>,
+    expressions: &ExpressionStore<'_>,
+    diagnostics: &mut Vec<OxcDiagnostic>,
+) {
+    if let UpdateOp::Statement(op) = op
+        && let OutputStatement::Return(statement) = &op.statement
+        && let OutputExpression::WrappedIrNode(expr) = &statement.value
+    {
+        reject_empty(&expr.node, expressions, diagnostics);
+    }
 }
 
 /// Reifies IR expressions to Output AST.
@@ -224,7 +274,7 @@ pub fn reify(job: &mut ComponentCompilationJob<'_>) {
         }
     }
     let supports_conditional_create = job.supports_conditional_create();
-    let options = UpdateReifyOptions::new(job.angular_version);
+    let options = ReifyOptions::new(job.angular_version);
     let ctx = ReifyContext {
         view_fn_names,
         view_decls,
@@ -284,7 +334,7 @@ struct ArrowFunctionReifier<'a, 'b> {
     expressions: &'b ExpressionStore<'a>,
     root_xref: XrefId,
     mode: TemplateCompilationMode,
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
     pool: RefCell<&'b mut ConstantPool<'a>>,
     diagnostics: RefCell<&'b mut Vec<OxcDiagnostic>>,
 }
@@ -458,7 +508,8 @@ fn reify_view_to_stmts<'a>(
             ctx,
             diagnostics,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, create_instruction_span(op));
             create_stmts.push(s);
         }
     }
@@ -466,6 +517,14 @@ fn reify_view_to_stmts<'a>(
     {
         let reifier = arrow_reifier(allocator, expressions, root_xref, ctx, pool, diagnostics);
         for op in view.update.iter_mut() {
+            let expr = match op {
+                UpdateOp::DeferWhen(op) => Some(&op.condition),
+                UpdateOp::I18nExpression(op) => Some(&op.expression),
+                _ => None,
+            };
+            if let Some(expr) = expr {
+                reject_empty(expr, expressions, &mut reifier.diagnostics.borrow_mut());
+            }
             transform_expressions_in_update_op(
                 op,
                 &|expr, _flags| reifier.reify(expr),
@@ -486,12 +545,71 @@ fn reify_view_to_stmts<'a>(
             diagnostics,
             ctx.options,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, update_instruction_span(op, ctx.options));
             update_stmts.push(s);
         }
     }
 
     (create_stmts, update_stmts)
+}
+
+/// Maps the instruction call of a statement to `source_span` of the template.
+fn map_instruction(statement: &mut OutputStatement<'_>, source_span: Option<Span>) {
+    if source_span.is_some()
+        && let OutputStatement::Expression(statement) = statement
+        && let OutputExpression::InvokeFunction(call) = &mut statement.expr
+    {
+        call.source_span = source_span;
+    }
+}
+
+/// What Angular's `reify` maps the instruction of a create operation to. It has nothing for the
+/// operations that are not listed.
+fn create_instruction_span(op: &CreateOp<'_>) -> Option<Span> {
+    match op {
+        CreateOp::ElementStart(op) => op.base.source_span,
+        CreateOp::Element(op) => op.base.source_span,
+        CreateOp::ElementEnd(op) => op.base.source_span,
+        CreateOp::ContainerStart(op) => op.base.source_span,
+        CreateOp::Container(op) => op.base.source_span,
+        CreateOp::Text(op) => op.base.source_span,
+        CreateOp::Template(op) => op.base.source_span,
+        CreateOp::Conditional(op) => op.base.source_span,
+        CreateOp::ConditionalBranch(op) => op.base.source_span,
+        CreateOp::BoundaryCreate(op) => op.base.source_span,
+        CreateOp::BoundaryErrorCreate(op) => op.base.source_span,
+        CreateOp::RepeaterCreate(op) => op.base.source_span,
+        CreateOp::Projection(op) => op.base.source_span,
+        CreateOp::DeclareLet(op) => op.base.source_span,
+        CreateOp::Listener(op) => op.base.source_span,
+        CreateOp::TwoWayListener(op) => op.base.source_span,
+        CreateOp::Animation(op) => op.base.source_span,
+        CreateOp::AnimationString(op) => op.base.source_span,
+        CreateOp::AnimationListener(op) => op.base.source_span,
+        CreateOp::ControlCreate(op) => op.base.source_span,
+        CreateOp::Defer(op) => op.base.source_span,
+        CreateOp::DeferOn(op) => op.base.source_span,
+        CreateOp::EnableIncrementalHydrationRuntime(op) => op.base.source_span,
+        CreateOp::I18n(op) => op.base.source_span,
+        CreateOp::I18nStart(op) => op.base.source_span,
+        CreateOp::I18nEnd(op) => op.base.source_span,
+        _ => None,
+    }
+}
+
+/// What Angular's `reify` maps the instruction of an update operation to.
+fn update_instruction_span(op: &UpdateOp<'_>, options: ReifyOptions) -> Option<Span> {
+    match op {
+        // It has nothing for `ɵɵattribute`, unlike for Angular 19's `ɵɵattributeInterpolate1`.
+        UpdateOp::Attribute(attribute)
+            if options.supports_value_interpolation
+                || !matches!(*attribute.expression, IrExpression::Interpolation(_)) =>
+        {
+            None
+        }
+        _ => op.source_span(),
+    }
 }
 
 /// Reify a single create operation to a statement.
@@ -579,12 +697,13 @@ fn reify_create_op<'a>(
             let tag = tmpl.tag.as_ref();
             let attributes = tmpl.attributes;
             let local_refs_index = tmpl.local_refs_index;
-            // Block templates can't have directives so we can always generate them as DOM-only.
+            // Block templates can't have directives so we can always generate them as DOM-only,
+            // in the versions that have the instruction.
             // In DomOnly mode, all templates use domTemplate because there are no directive deps.
             // This matches Angular's reify.ts:
             //   op.templateKind === ir.TemplateKind.Block || unit.job.mode === TemplateCompilationMode.DomOnly
-            let use_dom_template =
-                tmpl.template_kind == crate::ir::enums::TemplateKind::Block || is_dom_only;
+            let is_block = tmpl.template_kind == crate::ir::enums::TemplateKind::Block;
+            let use_dom_template = is_dom_only || (is_block && ctx.options.supports_dom_template);
             if use_dom_template {
                 Some(create_dom_template_stmt(
                     &allocator,
@@ -665,11 +784,15 @@ fn reify_create_op<'a>(
                 .event_target
                 .as_ref()
                 .and_then(|target| GlobalEventTarget::from_str(target.as_str()));
+            if let Some(error) = unknown_event_target_error(listener) {
+                diagnostics.push(match listener.base.source_span {
+                    Some(span) => error.with_label(span),
+                    None => error,
+                });
+            }
             // Use domListener in DomOnly mode when not a host listener or animation listener
             let use_dom_listener =
                 is_dom_only && !listener.host_listener && !listener.is_animation_listener;
-            // use_capture is true when both host_listener and is_animation_listener are true
-            let use_capture = listener.host_listener && listener.is_animation_listener;
             if use_dom_listener {
                 Some(create_dom_listener_stmt_with_handler(
                     &allocator,
@@ -687,7 +810,7 @@ fn reify_create_op<'a>(
                     &listener.name,
                     handler_stmts,
                     event_target,
-                    use_capture,
+                    ctx.options.listener_takes_use_capture,
                     listener.handler_fn_name.as_ref(),
                     listener.consumes_dollar_event,
                 ))
@@ -869,6 +992,21 @@ fn reify_create_op<'a>(
             ))
         }
         CreateOp::DeferOn(defer_on) => {
+            if !ctx.options.unresolved_triggers
+                && defer_on.modifier != DeferOpModifierKind::Hydrate
+                && matches!(
+                    defer_on.trigger,
+                    DeferTriggerKind::Hover
+                        | DeferTriggerKind::Interaction
+                        | DeferTriggerKind::Viewport
+                )
+                && (defer_on.target_slot.is_none() || defer_on.target_slot_view_steps.is_none())
+            {
+                diagnostics.push(OxcDiagnostic::error(format!(
+                    "Slot or view steps not set in trigger reification for trigger kind {}",
+                    defer_on.trigger as u32
+                )));
+            }
             // Emit deferOn instruction based on trigger kind
             let options = defer_on.options.as_ref().map(|expr| {
                 convert_ir_expression(allocator, core_namespace, expr, expressions, root_xref)
@@ -1013,6 +1151,7 @@ fn reify_create_op<'a>(
             // The handler_ops contain a return statement with the expression
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
+                reject_empty_result(handler_op, expressions, diagnostics);
                 if let Some(stmt) = reify_update_op(
                     &allocator,
                     core_namespace,
@@ -1199,14 +1338,15 @@ fn reify_update_op<'a>(
     root_xref: XrefId,
     mode: TemplateCompilationMode,
     diagnostics: &mut Vec<OxcDiagnostic>,
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
 ) -> Option<OutputStatement<'a>> {
     let is_dom_only = mode == TemplateCompilationMode::DomOnly;
-    let UpdateReifyOptions {
+    let ReifyOptions {
         supports_value_interpolation,
         supports_dom_property,
         keeps_trailing_empty_string,
         aria,
+        ..
     } = options;
 
     match op {
@@ -1458,8 +1598,7 @@ fn reify_update_op<'a>(
             let expr = if let Some(ref processed) = cond.processed {
                 convert_ir_expression(allocator, core_namespace, processed, expressions, root_xref)
             } else {
-                diagnostics
-                    .push(OxcDiagnostic::error("AssertionError: Conditional test was not set."));
+                diagnostics.push(OxcDiagnostic::error("Conditional test was not set."));
                 return None;
             };
             let context_value = cond.context_value.as_ref().map(|cv| {
@@ -1613,7 +1752,25 @@ fn reify_update_op<'a>(
             );
             Some(create_animation_binding_stmt(allocator, core_namespace, &anim.name, expr))
         }
-        UpdateOp::Control(_) => Some(create_control_stmt(allocator, core_namespace)),
+        UpdateOp::Control(control) => {
+            let mut args = OxcVec::new_in(&allocator);
+            if control.arguments != ControlArguments::None {
+                args.push(convert_ir_expression(
+                    allocator,
+                    core_namespace,
+                    &control.expression,
+                    expressions,
+                    root_xref,
+                ));
+            }
+            if control.arguments == ControlArguments::ValueAndName {
+                args.push(OutputExpression::Literal(oxc_allocator::Box::new_in(
+                    LiteralExpr { value: LiteralValue::String(control.name), source_span: None },
+                    &allocator,
+                )));
+            }
+            Some(create_control_stmt(allocator, core_namespace, args))
+        }
         UpdateOp::Variable(var) => {
             // Emit variable declaration with initializer for update phase
             // All Variable ops use `const` (StmtModifier::Final), matching Angular's reify.ts
@@ -1792,7 +1949,7 @@ fn reify_interpolation<'a>(
 pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
     let allocator = job.allocator;
     let root_xref = job.root.xref;
-    let options = UpdateReifyOptions::new(job.angular_version);
+    let options = ReifyOptions::new(job.angular_version);
     let core_namespace = job.core_namespace.as_str();
     let mut diagnostics = Vec::new();
 
@@ -1811,7 +1968,10 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
         for op in job.root.update.iter_mut() {
             transform_expressions_in_update_op(
                 op,
-                &|expr, _flags| reifier.reify(expr),
+                &|expr, _flags| {
+                    reject_empty(expr, &job.expressions, &mut reifier.diagnostics.borrow_mut());
+                    reifier.reify(expr);
+                },
                 VisitorContextFlag::NONE,
             );
         }
@@ -1828,7 +1988,8 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
             &mut diagnostics,
             options,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, create_instruction_span(op));
             job.root.create_statements.push(s);
         }
     }
@@ -1874,7 +2035,8 @@ pub fn reify_host(job: &mut HostBindingCompilationJob<'_>) {
             &mut diagnostics,
             options,
         );
-        if let Some(s) = stmt {
+        if let Some(mut s) = stmt {
+            map_instruction(&mut s, update_instruction_span(op, options));
             job.root.update_statements.push(s);
         }
     }
@@ -1890,7 +2052,7 @@ fn reify_host_create_op<'a>(
     expressions: &ExpressionStore<'a>,
     root_xref: XrefId,
     diagnostics: &mut Vec<OxcDiagnostic>,
-    options: UpdateReifyOptions,
+    options: ReifyOptions,
 ) -> Option<OutputStatement<'a>> {
     match op {
         CreateOp::Listener(listener) => {
@@ -1945,6 +2107,8 @@ fn reify_host_create_op<'a>(
                 .event_target
                 .as_ref()
                 .and_then(|target| GlobalEventTarget::from_str(target.as_str()));
+            // Without a label: the listener has no position here.
+            diagnostics.extend(unknown_event_target_error(listener));
 
             // LegacyAnimation host listeners (from @HostListener('@trigger.phase') or
             // host: { '(@trigger.phase)': '...' }) must use ɵɵsyntheticHostListener so
@@ -1961,21 +2125,13 @@ fn reify_host_create_op<'a>(
                     listener.consumes_dollar_event,
                 ))
             } else {
-                // Plain ɵɵlistener path. Angular's reify (compiler/src/template/pipeline/
-                // src/phases/reify.ts) only differentiates synthetic vs non-synthetic via
-                // the function-name swap above; it does not pass a useCapture argument.
-                // After the ingest fix that aligns is_animation_listener with Angular's
-                // isLegacyAnimationListener (= phase != null), this expression is
-                // structurally always false here — kept for defence-in-depth and to make
-                // the relationship to the synthetic branch explicit.
-                let use_capture = listener.host_listener && listener.is_animation_listener;
                 Some(create_listener_stmt_with_handler(
                     &allocator,
                     core_namespace,
                     &listener.name,
                     handler_stmts,
                     event_target,
-                    use_capture,
+                    options.listener_takes_use_capture,
                     listener.handler_fn_name.as_ref(),
                     listener.consumes_dollar_event,
                 ))
@@ -2024,6 +2180,7 @@ fn reify_host_create_op<'a>(
             // host bindings (Angular reify.ts: `ng.animation(op.animationKind, ...)`).
             let mut handler_stmts = OxcVec::new_in(&allocator);
             for handler_op in anim.handler_ops.iter() {
+                reject_empty_result(handler_op, expressions, diagnostics);
                 // Host bindings use Full mode (not DomOnly)
                 if let Some(stmt) = reify_update_op(
                     &allocator,
@@ -2207,7 +2364,7 @@ fn reify_track_by<'a>(
                 root_xref,
                 TemplateCompilationMode::Full,
                 diagnostics,
-                UpdateReifyOptions::new(None),
+                ReifyOptions::new(None),
             ) {
                 statements.push(stmt);
             }
@@ -2223,6 +2380,11 @@ fn reify_track_by<'a>(
             || !matches!(statements.first(), Some(OutputStatement::Return(_)));
 
         if use_function {
+            // The type of `this` is not declared.
+            if matches!(statements.last(), Some(OutputStatement::Return(_))) {
+                let last = statements.len() - 1;
+                statements.insert(last, OutputStatement::TsIgnore);
+            }
             OutputExpression::Function(Box::new_in(
                 FunctionExpr { name: None, params, statements, source_span: None },
                 &allocator,

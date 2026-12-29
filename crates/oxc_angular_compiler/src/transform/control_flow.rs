@@ -15,6 +15,8 @@ use crate::ast::expression::{ASTWithSource, AngularExpression};
 use crate::ast::html::HtmlBlockParameter;
 use crate::ast::r3::R3Variable;
 use crate::parser::expression::BindingParser;
+use crate::util::chars::{is_js_whitespace, js_trim};
+use crate::util::parse_deferred_time;
 
 /// Allowed context variables in a @for loop.
 pub const ALLOWED_FOR_LOOP_LET_VARIABLES: &[&str] =
@@ -32,10 +34,10 @@ fn parse_as_alias(s: &str) -> Option<&str> {
         return None;
     }
     let after_as = &s[2..];
-    if after_as.is_empty() || !after_as.chars().next()?.is_whitespace() {
+    if after_as.is_empty() || !after_as.chars().next().is_some_and(is_js_whitespace) {
         return None;
     }
-    let value = after_as.trim_start();
+    let value = after_as.trim_start_matches(is_js_whitespace);
     let end = value.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(value.len());
     Some(&value[..end])
 }
@@ -46,16 +48,15 @@ fn parse_as_alias(s: &str) -> Option<&str> {
 /// and then "if" is treated as an else-if block. This means names like
 /// "else ifx" also match, which is intentional to mirror Angular's behavior.
 pub fn is_else_if_pattern(s: &str) -> bool {
-    if !s.starts_with("else") {
-        return false;
-    }
-    let after_else = &s[4..];
-    // `trim_start` skips newlines too, so `else\nif` matches here where the
-    // upstream regex rejects it — `get_block_name` already collapsed the
-    // newline to a space, so callers never see it (documented divergence).
-    let trimmed = after_else.trim_start();
-    // Must have whitespace between "else" and "if"
-    trimmed.len() < after_else.len() && trimmed.starts_with("if")
+    is_two_word_block_name(s, "else", "if")
+}
+
+/// Whether `s` matches `/^first[^\S\r\n]+second/`.
+pub(crate) fn is_two_word_block_name(s: &str, first: &str, second: &str) -> bool {
+    s.strip_prefix(first).is_some_and(|rest| {
+        let word = rest.trim_start_matches(|c| is_js_whitespace(c) && !matches!(c, '\r' | '\n'));
+        word.len() < rest.len() && word.starts_with(second)
+    })
 }
 
 /// Check if string is a valid JavaScript identifier: `^[a-zA-Z_$][a-zA-Z0-9_$]*$`
@@ -71,7 +72,7 @@ fn is_valid_js_identifier(s: &str) -> bool {
 /// Parse for-loop expression pattern: `^\s*([0-9A-Za-z_$]+)\s+of\s+([\S\s]+)`
 /// Returns (variable_name, collection_expression) if matched.
 fn parse_for_of_expression(s: &str) -> Option<(&str, &str)> {
-    let trimmed = s.trim_start();
+    let trimmed = s.trim_start_matches(is_js_whitespace);
 
     // Find the variable name (identifier)
     let var_end = trimmed
@@ -88,7 +89,7 @@ fn parse_for_of_expression(s: &str) -> Option<(&str, &str)> {
     let after_var = &trimmed[var_end..];
 
     // Must have whitespace, then "of", then whitespace
-    let trimmed_after = after_var.trim_start();
+    let trimmed_after = after_var.trim_start_matches(is_js_whitespace);
     if trimmed_after.len() == after_var.len() {
         return None; // No whitespace after variable
     }
@@ -98,13 +99,13 @@ fn parse_for_of_expression(s: &str) -> Option<(&str, &str)> {
     }
 
     let after_of = &trimmed_after[2..];
-    if after_of.is_empty() || !after_of.chars().next()?.is_whitespace() {
+    if after_of.is_empty() || !after_of.chars().next().is_some_and(is_js_whitespace) {
         return None; // No whitespace after "of"
     }
 
     // As `match[2].trim().length === 0` in Angular's `parseForLoopParameters`.
-    let expression = after_of.trim_start();
-    if expression.trim_end().is_empty() {
+    let expression = after_of.trim_start_matches(is_js_whitespace);
+    if js_trim(expression).is_empty() {
         return None;
     }
 
@@ -120,66 +121,24 @@ fn parse_track_expression(s: &str) -> Option<&str> {
         return None;
     }
     let after_track = &s[5..];
-    if after_track.is_empty() || !after_track.chars().next()?.is_whitespace() {
+    if after_track.is_empty() || !after_track.chars().next().is_some_and(is_js_whitespace) {
         return None;
     }
-    let expr = after_track.trim_start();
+    let expr = after_track.trim_start_matches(is_js_whitespace);
     Some(expr)
 }
 
-/// Parse "let" expression pattern: `^let\s+([\S\s]+)`
-/// Returns the expression after "let " if matched.
+/// Parse "let" expression pattern: `^let\s+([\S\s]*)`
+/// Returns the expression after "let " if matched, which may be empty.
 fn parse_let_expression(s: &str) -> Option<&str> {
     if !s.starts_with("let") {
         return None;
     }
     let after_let = &s[3..];
-    if after_let.is_empty() || !after_let.chars().next()?.is_whitespace() {
+    if after_let.is_empty() || !after_let.chars().next().is_some_and(is_js_whitespace) {
         return None;
     }
-    let expr = after_let.trim_start();
-    if expr.is_empty() {
-        return None;
-    }
-    Some(expr)
-}
-
-/// Parse time value pattern: `^\d+\.?\d*(ms|s)?$`
-/// Returns true if the string is a valid time value. Like Angular's `TIME_PATTERN`, it
-/// allows no whitespace around the value.
-fn is_valid_time_pattern(s: &str) -> bool {
-    if s.is_empty() {
-        return false;
-    }
-
-    let bytes = s.as_bytes();
-    let mut i = 0;
-
-    // Must start with digit
-    if !bytes[i].is_ascii_digit() {
-        return false;
-    }
-
-    // Consume digits
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-
-    // Optional decimal point and more digits
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-    }
-
-    // Optional unit (ms or s)
-    if i < bytes.len() {
-        let remaining = &s[i..];
-        remaining == "ms" || remaining == "s"
-    } else {
-        true
-    }
+    Some(after_let.trim_start_matches(is_js_whitespace))
 }
 
 /// An error in the parameters of an `@if`, `@else if` or `@for` block.
@@ -204,6 +163,8 @@ pub struct ConditionalParams<'a> {
     pub expression_alias: Option<R3Variable<'a>>,
     /// Parse errors.
     pub errors: std::vec::Vec<BlockParamError>,
+    /// The errors of the expression, which Angular's binding parser reports.
+    pub expression_errors: std::vec::Vec<BlockParamError>,
 }
 
 /// Parses the parameters of an @if or @else if block.
@@ -219,13 +180,19 @@ pub fn parse_conditional_params<'a>(
     block_name: &str,
 ) -> ConditionalParams<'a> {
     let mut errors = std::vec::Vec::new();
+    let mut expression_errors = std::vec::Vec::new();
 
     if parameters.is_empty() {
         errors.push(BlockParamError::new(
             block_start_span,
             "Conditional block does not have an expression",
         ));
-        return ConditionalParams { expression: None, expression_alias: None, errors };
+        return ConditionalParams {
+            expression: None,
+            expression_alias: None,
+            errors,
+            expression_errors,
+        };
     }
 
     // First parameter is the condition expression
@@ -243,7 +210,7 @@ pub fn parse_conditional_params<'a>(
         expr_str,
         first_param.span,
         0, // No prefix in conditional expression
-        &mut errors,
+        &mut expression_errors,
     ));
 
     // Process additional parameters for "as" alias
@@ -256,10 +223,15 @@ pub fn parse_conditional_params<'a>(
         // Check for "as" pattern: ^as\s+(.*)
         if let Some(alias_value) = parse_as_alias(param_str) {
             // Validate that "as" is only allowed on @if and @else if blocks
-            if block_name != "if" && !is_else_if_pattern(block_name) {
+            let syntax = binding_parser.syntax();
+            if block_name != "if" && !(syntax.else_if_alias && is_else_if_pattern(block_name)) {
                 errors.push(BlockParamError::new(
                     param.span,
-                    "\"as\" expression is only allowed on `@if` and `@else if` blocks",
+                    if syntax.else_if_alias {
+                        "\"as\" expression is only allowed on `@if` and `@else if` blocks"
+                    } else {
+                        "\"as\" expression is only allowed on the primary @if block"
+                    },
                 ));
                 continue;
             }
@@ -273,7 +245,7 @@ pub fn parse_conditional_params<'a>(
                 continue;
             }
 
-            let name_str = alias_value.trim();
+            let name_str = js_trim(alias_value);
 
             if is_valid_js_identifier(name_str) {
                 // Create the alias variable
@@ -305,7 +277,7 @@ pub fn parse_conditional_params<'a>(
         }
     }
 
-    ConditionalParams { expression, expression_alias, errors }
+    ConditionalParams { expression, expression_alias, errors, expression_errors }
 }
 
 /// Result of parsing @for loop parameters.
@@ -320,6 +292,8 @@ pub struct ForLoopParams<'a> {
     pub context_variables: Vec<'a, R3Variable<'a>>,
     /// Parse errors.
     pub errors: std::vec::Vec<BlockParamError>,
+    /// The errors of the expressions, which Angular's binding parser reports.
+    pub expression_errors: std::vec::Vec<BlockParamError>,
     /// Whether the core expression failed to parse (no parameters, unclosed parens, or missing "of").
     /// When true, secondary validations like missing track should be skipped.
     pub expression_parse_failed: bool,
@@ -343,6 +317,7 @@ pub fn parse_for_loop_parameters<'a>(
     block_start_span: Span,
 ) -> ForLoopParams<'a> {
     let mut errors = std::vec::Vec::new();
+    let mut expression_errors = std::vec::Vec::new();
 
     if parameters.is_empty() {
         errors
@@ -353,6 +328,7 @@ pub fn parse_for_loop_parameters<'a>(
             track_by: None,
             context_variables: create_default_context_variables(allocator, block_start_span),
             errors,
+            expression_errors,
             expression_parse_failed: true,
         };
     }
@@ -377,6 +353,7 @@ pub fn parse_for_loop_parameters<'a>(
             track_by: None,
             context_variables: create_default_context_variables(allocator, block_start_span),
             errors,
+            expression_errors,
             expression_parse_failed: true,
         };
     };
@@ -422,7 +399,7 @@ pub fn parse_for_loop_parameters<'a>(
         raw_expression_alloc,
         expression_param.span,
         expression_offset,
-        &mut errors,
+        &mut expression_errors,
     );
 
     // Create default context variables
@@ -454,7 +431,7 @@ pub fn parse_for_loop_parameters<'a>(
                     track_expr_str,
                     param.span,
                     track_offset,
-                    &mut errors,
+                    &mut expression_errors,
                 );
 
                 // Calculate keyword span (the "track" part)
@@ -465,14 +442,6 @@ pub fn parse_for_loop_parameters<'a>(
                     errors.push(BlockParamError::new(
                         block_start_span,
                         "@for loop must have a \"track\" expression",
-                    ));
-                }
-
-                // Validate no pipes in track expression
-                if contains_pipe(&track_expression.ast) {
-                    errors.push(BlockParamError::new(
-                        keyword_span,
-                        "Cannot use pipes in track expressions",
                     ));
                 }
 
@@ -514,6 +483,7 @@ pub fn parse_for_loop_parameters<'a>(
         track_by,
         context_variables,
         errors,
+        expression_errors,
         expression_parse_failed: false,
     }
 }
@@ -543,7 +513,7 @@ fn parse_let_parameter<'a>(
 
         // An empty part (as in `let i = $index,`) has no name, so it fails the
         // pattern check below, like in Angular.
-        let trimmed = part.trim();
+        let trimmed = js_trim(part);
 
         // Use full split (not splitn) to detect malformed patterns like "a=b=c"
         // which has 3 segments. Angular checks expressionParts.length === 2.
@@ -557,8 +527,8 @@ fn parse_let_parameter<'a>(
             continue;
         }
 
-        let name = parts[0].trim();
-        let variable_name = parts[1].trim();
+        let name = js_trim(parts[0]);
+        let variable_name = js_trim(parts[1]);
 
         if name.is_empty() || variable_name.is_empty() {
             errors.push(BlockParamError::new(
@@ -615,7 +585,9 @@ fn parse_let_parameter<'a>(
         let eq_pos_in_trimmed = trimmed.find('=').map_or(0, |pos| pos as u32);
         let value_text_start_in_trimmed = eq_pos_in_trimmed + 1; // after '='
         let value_leading_ws = trimmed[(value_text_start_in_trimmed as usize)..].len()
-            - trimmed[(value_text_start_in_trimmed as usize)..].trim_start().len();
+            - trimmed[(value_text_start_in_trimmed as usize)..]
+                .trim_start_matches(is_js_whitespace)
+                .len();
         let value_start = name_start + eq_pos_in_trimmed + 1 + value_leading_ws as u32;
         let value_span = Span::new(value_start, value_start + variable_name.len() as u32);
 
@@ -738,7 +710,7 @@ fn strip_optional_parentheses<'s>(
         if c == '(' {
             open_parens += 1;
             start = i + 1;
-        } else if !c.is_whitespace() {
+        } else if !is_js_whitespace(c) {
             break;
         }
     }
@@ -755,7 +727,7 @@ fn strip_optional_parentheses<'s>(
             if open_parens == 0 {
                 break;
             }
-        } else if !c.is_whitespace() {
+        } else if !is_js_whitespace(c) {
             break;
         }
     }
@@ -770,7 +742,7 @@ fn strip_optional_parentheses<'s>(
 }
 
 /// Checks if an expression contains a pipe (full recursive traversal matching Angular's visitor).
-fn contains_pipe(expr: &AngularExpression<'_>) -> bool {
+pub fn contains_pipe(expr: &AngularExpression<'_>) -> bool {
     match expr {
         AngularExpression::BindingPipe(_) => true,
         AngularExpression::Binary(b) => contains_pipe(&b.left) || contains_pipe(&b.right),
@@ -817,9 +789,10 @@ fn contains_pipe(expr: &AngularExpression<'_>) -> bool {
 // ============================================================================
 
 use crate::ast::r3::{
-    R3BoundDeferredTrigger, R3DeferredBlockTriggers, R3HoverDeferredTrigger, R3IdleDeferredTrigger,
-    R3ImmediateDeferredTrigger, R3InteractionDeferredTrigger, R3NeverDeferredTrigger,
-    R3TimerDeferredTrigger, R3ViewportDeferredTrigger,
+    R3BoundDeferredTrigger, R3DeferredBlockPlaceholder, R3DeferredBlockTriggers,
+    R3HoverDeferredTrigger, R3IdleDeferredTrigger, R3ImmediateDeferredTrigger,
+    R3InteractionDeferredTrigger, R3NeverDeferredTrigger, R3Node, R3TimerDeferredTrigger,
+    R3ViewportDeferredTrigger,
 };
 use crate::parser::expression::{Lexer, Token, TokenType};
 
@@ -835,10 +808,12 @@ pub struct DeferTriggerParseResult<'a> {
     pub defined_name: Option<&'a str>,
     /// Parse errors, in the order Angular reports them.
     pub errors: std::vec::Vec<DeferTriggerError>,
+    /// The errors of the triggers' expressions (`when` conditions and `viewport` options),
+    /// which Angular's binding parser reports.
+    pub expression_errors: std::vec::Vec<DeferTriggerError>,
 }
 
-/// An error produced while parsing `@defer` triggers, a trigger expression's
-/// (`when` condition or `viewport` options) included.
+/// An error produced while parsing the parameters of `@defer`.
 pub struct DeferTriggerError {
     /// Where the error is reported (an absolute template span).
     pub span: Span,
@@ -858,7 +833,7 @@ impl DeferTriggerError {
 
 /// Pattern `^keyword\s`.
 fn starts_with_keyword(s: &str, keyword: &str) -> bool {
-    s.strip_prefix(keyword).is_some_and(|rest| rest.starts_with(char::is_whitespace))
+    s.strip_prefix(keyword).is_some_and(|rest| rest.starts_with(is_js_whitespace))
 }
 
 /// Pattern `^first\s+second\s`.
@@ -866,7 +841,7 @@ fn starts_with_keyword_pair(s: &str, first: &str, second: &str) -> bool {
     let Some(after_first) = s.strip_prefix(first) else {
         return false;
     };
-    let trimmed = after_first.trim_start();
+    let trimmed = after_first.trim_start_matches(is_js_whitespace);
     // Must have at least one whitespace after the first keyword
     trimmed.len() != after_first.len() && starts_with_keyword(trimmed, second)
 }
@@ -876,11 +851,11 @@ fn is_hydrate_never_pattern(s: &str) -> bool {
     let Some(after_hydrate) = s.strip_prefix("hydrate") else {
         return false;
     };
-    let trimmed = after_hydrate.trim_start();
+    let trimmed = after_hydrate.trim_start_matches(is_js_whitespace);
     if trimmed.len() == after_hydrate.len() {
         return false; // No whitespace after "hydrate"
     }
-    trimmed.strip_prefix("never").is_some_and(|rest| rest.trim().is_empty())
+    trimmed.strip_prefix("never").is_some_and(|rest| js_trim(rest).is_empty())
 }
 
 /// Gets the index within an expression at which the trigger parameters start.
@@ -890,7 +865,7 @@ fn get_trigger_parameters_start(value: &str, start_position: usize) -> Option<us
     let mut has_found_separator = false;
 
     for (i, ch) in value.char_indices().skip_while(|(i, _)| *i < start_position) {
-        if ch.is_whitespace() {
+        if is_js_whitespace(ch) {
             has_found_separator = true;
         } else if has_found_separator {
             return Some(i);
@@ -900,6 +875,69 @@ fn get_trigger_parameters_start(value: &str, start_position: usize) -> Option<us
     None
 }
 
+/// The `minimum` time of a `@placeholder` block, from its parameters.
+///
+/// # Errors
+///
+/// With the one Angular's `parsePlaceholderBlock` throws: `createDeferredBlock` reports it at
+/// the start of the block, and then leaves the block out.
+pub fn parse_placeholder_parameters(
+    parameters: &[HtmlBlockParameter<'_>],
+) -> Result<Option<f64>, String> {
+    let mut minimum = None;
+    for param in parameters {
+        let expr = param.expression.as_str();
+        if !starts_with_keyword(expr, "minimum") {
+            return Err(format!("Unrecognized parameter in @placeholder block: \"{expr}\""));
+        }
+        set_deferred_time("placeholder", "minimum", expr, &mut minimum)?;
+    }
+    Ok(minimum)
+}
+
+/// The `after` and `minimum` times of a `@loading` block, like
+/// [`parse_placeholder_parameters`] (Angular's `parseLoadingBlock`).
+///
+/// # Errors
+///
+/// With the one `parseLoadingBlock` throws.
+pub fn parse_loading_parameters(
+    parameters: &[HtmlBlockParameter<'_>],
+) -> Result<(Option<f64>, Option<f64>), String> {
+    let mut after = None;
+    let mut minimum = None;
+    for param in parameters {
+        let expr = param.expression.as_str();
+        if starts_with_keyword(expr, "after") {
+            set_deferred_time("loading", "after", expr, &mut after)?;
+        } else if starts_with_keyword(expr, "minimum") {
+            set_deferred_time("loading", "minimum", expr, &mut minimum)?;
+        } else {
+            return Err(format!("Unrecognized parameter in @loading block: \"{expr}\""));
+        }
+    }
+    Ok((after, minimum))
+}
+
+/// Sets `time` to the time in the parameter `expr` (`minimum 500ms`), named `name`, of a
+/// `block` block. It can only be set once.
+fn set_deferred_time(
+    block: &str,
+    name: &str,
+    expr: &str,
+    time: &mut Option<f64>,
+) -> Result<(), String> {
+    if time.is_some() {
+        return Err(format!("@{block} block can only have one \"{name}\" parameter"));
+    }
+    let start = get_trigger_parameters_start(expr, 0);
+    *time = start.and_then(|start| parse_deferred_time(&expr[start..]));
+    if time.is_none() {
+        return Err(format!("Could not parse time value of parameter \"{name}\""));
+    }
+    Ok(())
+}
+
 /// Parses all triggers from @defer block parameters.
 /// Reference: Angular's r3_deferred_blocks.ts parsePrimaryTriggers function
 ///
@@ -907,6 +945,8 @@ fn get_trigger_parameters_start(value: &str, start_position: usize) -> Option<us
 /// `idle(<time>)` (v22+); before that `idle` takes no parameters.
 /// `supports_name` is whether it accepts a `name` parameter (v22.2+); before
 /// that it is an unknown trigger.
+/// `placeholder` is the block's `@placeholder`, the root element of which a trigger without
+/// parameters refers to.
 pub fn parse_defer_triggers<'a>(
     allocator: &'a Allocator,
     parameters: &[HtmlBlockParameter<'a>],
@@ -914,17 +954,35 @@ pub fn parse_defer_triggers<'a>(
     block_start_span: Span,
     supports_idle_timeout: bool,
     supports_name: bool,
+    placeholder: Option<&R3DeferredBlockPlaceholder<'a>>,
 ) -> DeferTriggerParseResult<'a> {
+    let missing_placeholder = if binding_parser.syntax().triggers_without_placeholder {
+        None
+    } else {
+        missing_placeholder_message(placeholder)
+    };
     let mut defined_name = None;
     let mut triggers = R3DeferredBlockTriggers::default();
     let mut prefetch_triggers = R3DeferredBlockTriggers::default();
     let mut hydrate_triggers = R3DeferredBlockTriggers::default();
     let mut errors = std::vec::Vec::new();
-    let on_trigger = |param: &TriggerParameter<'a>,
-                      triggers: &mut R3DeferredBlockTriggers<'a>,
-                      errors: &mut std::vec::Vec<DeferTriggerError>| {
-        parse_on_trigger(allocator, param, binding_parser, triggers, errors, supports_idle_timeout);
-    };
+    let mut expression_errors = std::vec::Vec::new();
+    let on_trigger =
+        |param: &TriggerParameter<'a>,
+         triggers: &mut R3DeferredBlockTriggers<'a>,
+         errors: &mut std::vec::Vec<DeferTriggerError>,
+         expression_errors: &mut std::vec::Vec<DeferTriggerError>| {
+            parse_on_trigger(
+                allocator,
+                param,
+                binding_parser,
+                triggers,
+                errors,
+                expression_errors,
+                supports_idle_timeout,
+                missing_placeholder,
+            );
+        };
 
     for param in parameters {
         let expr = param.expression.as_str();
@@ -934,17 +992,35 @@ pub fn parse_defer_triggers<'a>(
         // Match against patterns in the same order as Angular's TypeScript implementation
         // Reference: r3_deferred_blocks.ts parsePrimaryTriggers
         if starts_with_keyword(expr, "when") {
-            parse_when_trigger(&param, binding_parser, &mut triggers, &mut errors);
+            parse_when_trigger(
+                &param,
+                binding_parser,
+                &mut triggers,
+                &mut errors,
+                &mut expression_errors,
+            );
         } else if starts_with_keyword(expr, "on") {
-            on_trigger(&param, &mut triggers, &mut errors);
+            on_trigger(&param, &mut triggers, &mut errors, &mut expression_errors);
         } else if starts_with_keyword_pair(expr, "prefetch", "when") {
-            parse_when_trigger(&param, binding_parser, &mut prefetch_triggers, &mut errors);
+            parse_when_trigger(
+                &param,
+                binding_parser,
+                &mut prefetch_triggers,
+                &mut errors,
+                &mut expression_errors,
+            );
         } else if starts_with_keyword_pair(expr, "prefetch", "on") {
-            on_trigger(&param, &mut prefetch_triggers, &mut errors);
+            on_trigger(&param, &mut prefetch_triggers, &mut errors, &mut expression_errors);
         } else if starts_with_keyword_pair(expr, "hydrate", "when") {
-            parse_when_trigger(&param, binding_parser, &mut hydrate_triggers, &mut errors);
+            parse_when_trigger(
+                &param,
+                binding_parser,
+                &mut hydrate_triggers,
+                &mut errors,
+                &mut expression_errors,
+            );
         } else if starts_with_keyword_pair(expr, "hydrate", "on") {
-            on_trigger(&param, &mut hydrate_triggers, &mut errors);
+            on_trigger(&param, &mut hydrate_triggers, &mut errors, &mut expression_errors);
         } else if is_hydrate_never_pattern(expr) {
             parse_never_trigger(&param, &mut hydrate_triggers, &mut errors);
         } else if supports_name && starts_with_keyword(expr, "name") {
@@ -953,7 +1029,7 @@ pub fn parse_defer_triggers<'a>(
                 errors
                     .push(DeferTriggerError::new(span, "Cannot specify multiple name parameters"));
             } else {
-                let name = expr[4..].trim();
+                let name = js_trim(&expr[4..]);
                 if name.starts_with(['\'', '"']) || name.ends_with(['\'', '"']) {
                     errors.push(DeferTriggerError::new(
                         span,
@@ -981,7 +1057,14 @@ pub fn parse_defer_triggers<'a>(
         ));
     }
 
-    DeferTriggerParseResult { triggers, prefetch_triggers, hydrate_triggers, defined_name, errors }
+    DeferTriggerParseResult {
+        triggers,
+        prefetch_triggers,
+        hydrate_triggers,
+        defined_name,
+        errors,
+        expression_errors,
+    }
 }
 
 /// A `@defer` block name: `^[a-zA-Z_$][a-zA-Z0-9_$]*$`.
@@ -1085,6 +1168,7 @@ fn parse_when_trigger<'a>(
     binding_parser: &BindingParser<'a>,
     triggers: &mut R3DeferredBlockTriggers<'a>,
     errors: &mut std::vec::Vec<DeferTriggerError>,
+    expression_errors: &mut std::vec::Vec<DeferTriggerError>,
 ) {
     // This is here just to be safe, we shouldn't enter this function
     // in the first place if a block doesn't have the "when" keyword.
@@ -1098,16 +1182,16 @@ fn parse_when_trigger<'a>(
 
     // When no condition follows the keyword (`when ` with only whitespace after it),
     // Angular slices from index -1 and parses the trailing whitespace into an empty
-    // `when` trigger, which ngtsc then fails to compile ("Unsupported reification of
-    // ir.Expression kind: EmptyExpr"). Accept it without a trigger instead.
-    let Some(start) = get_trigger_parameters_start(param.expression, when_index + 1) else {
-        return;
-    };
+    // `when` trigger, which it then fails to compile ("Unsupported reification of
+    // ir.Expression kind: EmptyExpr").
+    let start = get_trigger_parameters_start(param.expression, when_index + 1)
+        .unwrap_or(param.expression.len());
     let condition = &param.expression[start..];
     let parsed = binding_parser
         .parse_binding(condition, Span::new(param.span.start + start as u32, param.span.end));
     // Angular reports the condition's errors at the whole parameter (`when cond`).
-    errors.extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));
+    expression_errors
+        .extend(parsed.errors.into_iter().map(|e| DeferTriggerError::new(param.span, e.msg)));
 
     let trigger = R3BoundDeferredTrigger {
         value: parsed.ast,
@@ -1126,7 +1210,9 @@ fn parse_on_trigger<'a>(
     binding_parser: &BindingParser<'a>,
     triggers: &mut R3DeferredBlockTriggers<'a>,
     errors: &mut std::vec::Vec<DeferTriggerError>,
+    expression_errors: &mut std::vec::Vec<DeferTriggerError>,
     supports_idle_timeout: bool,
+    missing_placeholder: Option<&'static str>,
 ) {
     // This is here just to be safe, we shouldn't enter this function
     // in the first place if a block doesn't have the "on" keyword.
@@ -1151,17 +1237,32 @@ fn parse_on_trigger<'a>(
         expression: param.expression,
         start,
         span: param.span,
-        tokens: Lexer::new(allocator, &param.expression[start..]).tokenize(),
+        tokens: Lexer::with_syntax(allocator, &param.expression[start..], binding_parser.syntax())
+            .tokenize(),
         index: 0,
         triggers,
         errors,
+        expression_errors,
         is_hydration_trigger,
         supports_idle_timeout,
+        missing_placeholder,
         prefetch_span: param.prefetch_span(),
         on_source_span: param.span_at(on_index, "on".len()),
         hydrate_span: param.hydrate_span(),
     };
     parser.parse();
+}
+
+/// The end of the error of a trigger without parameters (`"hover" trigger with no parameters
+/// can only be placed on an @defer that has a …`), unless `placeholder` has one root element.
+fn missing_placeholder_message(
+    placeholder: Option<&R3DeferredBlockPlaceholder<'_>>,
+) -> Option<&'static str> {
+    match placeholder.map(|placeholder| placeholder.children.as_slice()) {
+        None => Some("@placeholder block"),
+        Some([R3Node::Element(_)]) => None,
+        Some(_) => Some("@placeholder block with exactly one root element node"),
+    }
 }
 
 /// Reference and options of a `viewport` trigger.
@@ -1192,9 +1293,12 @@ struct OnTriggerParser<'p, 'a> {
     index: usize,
     triggers: &'p mut R3DeferredBlockTriggers<'a>,
     errors: &'p mut std::vec::Vec<DeferTriggerError>,
+    expression_errors: &'p mut std::vec::Vec<DeferTriggerError>,
     is_hydration_trigger: bool,
     /// Whether `idle` accepts a timeout parameter (Angular v22+).
     supports_idle_timeout: bool,
+    /// Why no trigger can go without parameters, if so (see [`missing_placeholder_message`]).
+    missing_placeholder: Option<&'static str>,
     prefetch_span: Option<Span>,
     on_source_span: Span,
     hydrate_span: Option<Span>,
@@ -1485,7 +1589,7 @@ impl<'a> OnTriggerParser<'_, 'a> {
         parameters: &[ParsedParameter<'_>],
     ) -> Result<(), String> {
         if self.is_hydration_trigger {
-            if name == "viewport" {
+            if name == "viewport" && self.binding_parser.syntax().viewport_options {
                 if parameters.len() > 1 {
                     return Err(format!(
                         "Hydration trigger \"{name}\" cannot have more than one parameter"
@@ -1496,6 +1600,12 @@ impl<'a> OnTriggerParser<'_, 'a> {
             }
         } else if parameters.len() > 1 {
             return Err(format!("\"{name}\" trigger can only have zero or one parameters"));
+        } else if let Some(missing) = self.missing_placeholder
+            && parameters.is_empty()
+        {
+            return Err(format!(
+                "\"{name}\" trigger with no parameters can only be placed on an @defer that has a {missing}"
+            ));
         }
         Ok(())
     }
@@ -1512,7 +1622,10 @@ impl<'a> OnTriggerParser<'_, 'a> {
 
         let (reference, options) = match parameters.first() {
             None => (None, None),
-            Some(param) if !param.expression.starts_with('{') => {
+            Some(param)
+                if !param.expression.starts_with('{')
+                    || !self.binding_parser.syntax().viewport_options =>
+            {
                 (Some(Ident::from(param.expression)), None)
             }
             Some(param) => {
@@ -1522,7 +1635,7 @@ impl<'a> OnTriggerParser<'_, 'a> {
                     Span::new(offset, offset + param.expression.len() as u32),
                 );
                 // Angular reports their errors at the trigger.
-                self.errors.extend(
+                self.expression_errors.extend(
                     parsed.errors.into_iter().map(|e| DeferTriggerError::new(source_span, e.msg)),
                 );
 
@@ -1680,28 +1793,6 @@ fn angular_ast_class_name(expr: &AngularExpression<'_>) -> &'static str {
     }
 }
 
-/// Parses a time value like "500ms" or "1.5s" to milliseconds.
-/// Returns f64 to preserve fractional precision (matching Angular's parseFloat behavior).
-fn parse_deferred_time(value: &str) -> Option<f64> {
-    if !is_valid_time_pattern(value) {
-        return None;
-    }
-
-    // Extract numeric part and unit
-    let (num_str, unit) = if value.ends_with("ms") {
-        (&value[..value.len() - 2], "ms")
-    } else if value.ends_with('s') {
-        (&value[..value.len() - 1], "s")
-    } else {
-        (value, "ms") // Default to milliseconds
-    };
-
-    let num: f64 = num_str.parse().ok()?;
-    let millis = if unit == "s" { num * 1000.0 } else { num };
-
-    Some(millis)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1784,6 +1875,7 @@ mod tests {
 
         // No unit defaults to ms
         assert_eq!(parse_deferred_time("500"), Some(500.0));
+        assert_eq!(parse_deferred_time("1.5"), Some(1.5));
 
         // Angular's `TIME_PATTERN` allows no whitespace (a parameter is the text of its
         // tokens, so it only has some after a lexer error, as in `timer(~ 1)`)
@@ -1793,5 +1885,6 @@ mod tests {
         // Invalid
         assert_eq!(parse_deferred_time("abc"), None);
         assert_eq!(parse_deferred_time(""), None);
+        assert_eq!(parse_deferred_time(".5s"), None);
     }
 }

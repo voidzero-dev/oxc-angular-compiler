@@ -577,7 +577,8 @@ fn host_binding_argument_is_evaluated() {
     assert!(errors.iter().all(|(msg, _)| !msg.contains("event")), "{errors:?}");
 }
 
-/// Before 22.3.0-rc.0 the namespaced attribute compiles.
+/// Before 22.3.0-rc.0 the namespaced attribute compiles. A host binding keeps the prefix
+/// in the name (ngtsc 22.2.4 prints the same), unlike a template binding.
 #[test]
 fn namespaced_host_attribute_compiles_before_22_3_rc() {
     let source = format!(
@@ -585,5 +586,5 @@ fn namespaced_host_attribute_compiles_before_22_3_rc() {
     );
     let (errors, code) = compile_source(&source, version("22.3.0-next.4"));
     assert!(errors.is_empty(), "{errors:?}");
-    assert!(code.contains(r#"i0.ɵɵattribute("onclick",ctx.x,null,"xlink")"#), "{code}");
+    assert!(code.contains(r#"i0.ɵɵattribute("xlink:onclick",ctx.x)"#), "{code}");
 }

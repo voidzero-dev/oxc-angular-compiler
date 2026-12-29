@@ -18,42 +18,40 @@
 //!
 //! ## Generated Code Pattern
 //!
+//! That of the latest version; [`HmrForm`] has the differences of the others.
+//!
 //! ```javascript
 //! // HMR Initialization (added after component class)
+//! const id = "src%2Fcmp.ts%40Cmp";
+//! function Cmp_HmrLoad(t) {
+//!   import(/* @vite-ignore */ i0.ɵɵgetReplaceMetadataURL(id, t, import.meta.url)).then(
+//!     (m) => m.default && i0.ɵɵreplaceMetadata(Cmp, m.default, [i0], [Dep, TOKEN], import.meta, id));
+//! }
 //! Cmp_HmrLoad(Date.now());
-//! import.meta.hot?.on("angular:component-update", async (timestamp) => {
-//!   const m = await import(/* @vite-ignore */ `/@ng/component?c=${componentId}&t=${timestamp}`);
-//!   ɵɵreplaceMetadata(ComponentClass, m.default);
-//! });
+//! import.meta.hot?.on("angular:component-update", (d) => d.id === id && Cmp_HmrLoad(d.timestamp));
 //!
 //! // HMR Update Module (served by Vite middleware)
-//! export default function Cmp_UpdateMetadata(Cmp, ɵɵnamespaces) {
-//!   const i0 = ɵɵnamespaces[0];
-//!   Cmp.ɵcmp = {
-//!     ...Cmp.ɵcmp,
-//!     decls: /* new template's slot count */,
-//!     vars: /* new template's binding count */,
-//!     consts: /* new template's consts, or null */,
-//!     ngContentSelectors: /* new template's selectors, or undefined */,
-//!     template: /* new template function */,
-//!     tView: null,
-//!   };
+//! export default function Cmp_UpdateMetadata(Cmp, ɵɵnamespaces, Dep, TOKEN) {
+//!   const ɵhmr0 = ɵɵnamespaces[0];
+//!   Cmp.ɵfac = /* the factory */;
+//!   Cmp.ɵcmp = /*@__PURE__*/ ɵhmr0.ɵɵdefineComponent({ /* with the new template */ });
 //! }
 //! ```
 
 mod dependencies;
+mod form;
 mod initializer;
 mod styles;
 mod update_module;
 
 pub use dependencies::{
-    ExtractedHmrDependencies, HmrDependencies, HmrDependencyCollector, HmrLocalDependency,
-    HmrMetadata, HmrNamespaceDependency, LocalDependency, extract_compiled_dependencies,
-    extract_hmr_dependencies,
+    HmrDependencies, HmrFunctionParameters, HmrLocalDependency, HmrMetadata,
+    HmrNamespaceDependency, HmrReads, extract_hmr_dependencies, top_level_names,
 };
+pub use form::HmrForm;
 pub use initializer::{HmrDefinition, compile_hmr_initializer, compile_hmr_update_callback};
 pub use styles::generate_style_update_module;
 pub use update_module::{
-    HmrTemplateFields, HmrUpdateModuleOptions, generate_hmr_update_module,
+    HmrTemplateFields, HmrUpdateFunction, HmrUpdateModuleOptions, generate_hmr_update_module,
     generate_hmr_update_module_from_js,
 };

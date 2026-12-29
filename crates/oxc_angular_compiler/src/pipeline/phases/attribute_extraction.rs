@@ -11,12 +11,16 @@
 
 use std::ptr::NonNull;
 
+use oxc_diagnostics::OxcDiagnostic;
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::ast::r3::SecurityContext;
 use crate::ir::enums::BindingKind;
 use crate::ir::expression::IrExpression;
-use crate::ir::ops::{CreateOp, CreateOpBase, ExtractedAttributeOp, UpdateOp, XrefId};
+use crate::ir::ops::{
+    ClassPropOp, ControlArguments, CreateOp, CreateOpBase, ExtractedAttributeOp, StylePropOp,
+    UpdateOp, XrefId,
+};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
 
 /// Extracts static attributes from elements into the consts array.
@@ -134,17 +138,9 @@ fn process_view_attributes<'a>(
         for op in view.update.iter() {
             match op {
                 UpdateOp::Attribute(attr_op) => {
-                    // Check if this attribute is extractable:
-                    // - Text attributes (static attributes from template) are always extractable
-                    // - Non-interpolation constant expressions are also extractable
-                    // Ported from Angular's attribute_extraction.ts line 194:
-                    //   let extractable = op.isTextAttribute || op.expression.isConstant();
-                    let is_interpolation =
-                        matches!(*attr_op.expression, IrExpression::Interpolation(_));
-                    let extractable = attr_op.is_text_attribute
-                        || (!is_interpolation && is_extractable_expression(&attr_op.expression));
-
-                    if extractable {
+                    // Only text attributes are extracted, not an empty `[attr.x]=""` or a
+                    // constant `[attr.x]="1"` (Angular's `extractAttributeOp`).
+                    if attr_op.is_text_attribute {
                         // Extract the value from the expression
                         // The expression may have come from a Binding op that was converted
                         // by the binding_specialization phase
@@ -225,6 +221,23 @@ fn process_view_attributes<'a>(
                     };
                     extracted_attrs.push((prop_op.target, extracted));
                 }
+                // Before v21.2.0-next.2 (see `specialize_control_properties`).
+                UpdateOp::Control(control) if control.arguments != ControlArguments::None => {
+                    let extracted = ExtractedAttributeOp {
+                        base: CreateOpBase::default(),
+                        target: control.target,
+                        binding_kind: BindingKind::Property,
+                        namespace: None,
+                        name: control.name,
+                        value: None,
+                        security_context: control.security_context,
+                        truthy_expression: false,
+                        i18n_context: None,
+                        i18n_message: None,
+                        trusted_value_fn: None,
+                    };
+                    extracted_attrs.push((control.target, extracted));
+                }
                 UpdateOp::TwoWayProperty(twp_op) => {
                     let extracted = ExtractedAttributeOp {
                         base: CreateOpBase::default(),
@@ -241,19 +254,30 @@ fn process_view_attributes<'a>(
                     };
                     extracted_attrs.push((twp_op.target, extracted));
                 }
-                // StyleProp and ClassProp bindings:
-                // In Angular TypeScript, these are only extracted in compatibility mode
-                // (TemplateDefinitionBuilder) when the expression is empty. We don't support
-                // compatibility mode, so we skip extraction for these binding types.
-                // The bindings themselves still work - they just don't generate extracted
-                // attributes for directive matching purposes.
-                UpdateOp::StyleProp(_) | UpdateOp::ClassProp(_) => {
-                    // In compatibility mode with empty expressions, these would be extracted.
-                    // Since we target modern Angular only, we skip this.
+                // An empty binding (`[class.x]=""`) is dropped later, but takes part in directive
+                // matching.
+                UpdateOp::StyleProp(StylePropOp { target, name, expression, .. })
+                | UpdateOp::ClassProp(ClassPropOp { target, name, expression, .. }) => {
+                    if expression.is_empty() {
+                        let extracted = ExtractedAttributeOp {
+                            base: CreateOpBase::default(),
+                            target: *target,
+                            binding_kind: BindingKind::Property,
+                            namespace: None,
+                            name: *name,
+                            value: None,
+                            security_context: SecurityContext::Style,
+                            truthy_expression: false,
+                            i18n_context: None,
+                            i18n_message: None,
+                            trusted_value_fn: None,
+                        };
+                        extracted_attrs.push((*target, extracted));
+                    }
                 }
                 // Handle generic Binding ops (from ingest_control_flow_insertion_point)
-                // These are created for content projection and should be extracted if they're
-                // text attributes or have constant expressions.
+                // These are created for content projection and are extracted if they're text
+                // attributes.
                 UpdateOp::Binding(binding_op) => {
                     // Animation bindings are NOT extractable - they're handled separately
                     // by the property() instruction at runtime.
@@ -264,15 +288,7 @@ fn process_view_attributes<'a>(
                         continue;
                     }
 
-                    // Check if this binding is extractable:
-                    // - Text attributes (static attributes from template) are always extractable
-                    // - Non-interpolation constant expressions are also extractable
-                    let is_interpolation =
-                        matches!(*binding_op.expression, IrExpression::Interpolation(_));
-                    let extractable = binding_op.is_text_attribute
-                        || (!is_interpolation && is_extractable_expression(&binding_op.expression));
-
-                    if extractable {
+                    if binding_op.is_text_attribute {
                         // Create extracted attribute based on the binding kind
                         // Preserve Template kind for structural directive bindings
                         let extracted_kind = match binding_op.kind {
@@ -411,23 +427,6 @@ fn build_element_map<'a>(
     map
 }
 
-/// Checks if an expression is extractable (constant).
-/// An expression is extractable if it's:
-/// - Empty (text attribute without value)
-/// - A constant literal (string, number, boolean, null)
-fn is_extractable_expression(expr: &IrExpression<'_>) -> bool {
-    use crate::ast::expression::AngularExpression;
-
-    match expr {
-        IrExpression::Empty(_) => true,
-        IrExpression::Ast(ast_expr) => {
-            // Check if it's a constant literal primitive
-            matches!(ast_expr.as_ref(), AngularExpression::LiteralPrimitive(_))
-        }
-        _ => false,
-    }
-}
-
 /// Extracts the value from a binding expression and converts it to OutputExpr format.
 /// This is needed because binding expressions from control flow insertion points use
 /// AST LiteralPrimitive, but const_collection expects OutputExpr Literal format.
@@ -519,16 +518,8 @@ pub fn extract_attributes_for_host(job: &mut HostBindingCompilationJob<'_>) {
     for op in job.root.update.iter() {
         match op {
             UpdateOp::Attribute(attr_op) => {
-                // Check if this attribute is extractable:
-                // - Text attributes (static attributes) are always extractable
-                // - Non-interpolation constant expressions are also extractable
-                // Angular's extractAttributeOp (line 194): op.isTextAttribute || op.expression.isConstant()
-                let is_interpolation =
-                    matches!(*attr_op.expression, IrExpression::Interpolation(_));
-                let extractable = attr_op.is_text_attribute
-                    || (!is_interpolation && is_extractable_expression(&attr_op.expression));
-
-                if extractable {
+                // Only text attributes are extracted (Angular's `extractAttributeOp`).
+                if attr_op.is_text_attribute {
                     // Extract the value from the expression
                     let value = extract_value_from_binding_expr(allocator, &attr_op.expression);
 
@@ -587,13 +578,7 @@ pub fn extract_attributes_for_host(job: &mut HostBindingCompilationJob<'_>) {
                     continue;
                 }
 
-                // Check if this binding is extractable
-                let is_interpolation =
-                    matches!(*binding_op.expression, IrExpression::Interpolation(_));
-                let extractable = binding_op.is_text_attribute
-                    || (!is_interpolation && is_extractable_expression(&binding_op.expression));
-
-                if extractable {
+                if binding_op.is_text_attribute {
                     let value = extract_value_from_binding_expr(allocator, &binding_op.expression);
 
                     let extracted = ExtractedAttributeOp {
@@ -613,6 +598,16 @@ pub fn extract_attributes_for_host(job: &mut HostBindingCompilationJob<'_>) {
                     // Mark this op for removal
                     ops_to_remove.push(std::ptr::NonNull::from(op));
                 }
+            }
+            // Angular extracts the name of a class or style without a value
+            // (`"[class.x]": ""`) for the element of the binding, which a host has not.
+            UpdateOp::StyleProp(StylePropOp { expression, .. })
+            | UpdateOp::ClassProp(ClassPropOp { expression, .. })
+                if expression.is_empty() =>
+            {
+                job.diagnostics.push(OxcDiagnostic::error(
+                    "All attributes should have an element-like target.",
+                ));
             }
             _ => {}
         }

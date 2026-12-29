@@ -10,6 +10,11 @@
 //!
 //! The goal is to have 1:1 compatibility with Angular's ShadowCss implementation.
 
+#[path = "utils/scaling.rs"]
+mod scaling;
+
+use std::time::Instant;
+
 use oxc_angular_compiler::AngularVersion;
 use oxc_angular_compiler::styles::{
     finalize_component_style, shim_css_text, shim_css_text_for_version,
@@ -340,14 +345,28 @@ fn test_multibyte_utf8_preserved_in_css_values() {
 fn test_finalize_preserves_unicode() {
     // Full pipeline with Sass-compiled CSS containing actual bullet character
     let css = ".test:after { content: \"\u{2022}\"; }";
-    let result =
-        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None);
+    let result = finalize_component_style(
+        css,
+        true,
+        "_ngcontent-%COMP%",
+        "_nghost-%COMP%",
+        true,
+        None,
+        None,
+    );
     assert!(result.contains('\u{2022}'), "Bullet lost in full pipeline: {result}");
 
     // With @charset prefix from Sass
     let css = "@charset \"UTF-8\";\n.test:after { content: \"\u{2022}\"; }";
-    let result =
-        finalize_component_style(css, true, "_ngcontent-%COMP%", "_nghost-%COMP%", true, None);
+    let result = finalize_component_style(
+        css,
+        true,
+        "_ngcontent-%COMP%",
+        "_nghost-%COMP%",
+        true,
+        None,
+        None,
+    );
     assert!(result.contains('\u{2022}'), "Bullet lost with @charset: {result}");
 }
 
@@ -548,6 +567,26 @@ fn test_keep_sourcemapping_url_comments() {
 }
 
 #[test]
+fn test_keep_only_sourcemap_comments() {
+    for (css, expected) in [
+        ("/*#source*/.a{b:c}", ".a[_ngcontent-%COMP%]{b:c}"),
+        ("/* # source: internal notes */.a{b:c}", ".a[_ngcontent-%COMP%]{b:c}"),
+        ("/*# sourceMapURL=y */.a{b:c}", ".a[_ngcontent-%COMP%]{b:c}"),
+        ("/*# sourceURL=y */.a{b:c}", "/*# sourceURL=y */.a[_ngcontent-%COMP%]{b:c}"),
+        // Angular looks for `/*#` in the whole comment.
+        (".a{b:c}/*/*#sourceURL=*/", ".a[_ngcontent-%COMP%]{b:c}/*/*#sourceURL=*/"),
+        (
+            "/* x /*\n#\tsourceMappingURL=y */.a{b:c}",
+            "/* x /*\n#\tsourceMappingURL=y */.a[_ngcontent-%COMP%]{b:c}",
+        ),
+        // The line breaks of any other comment stay as they are.
+        ("/* a\r\nb\nc\r */.a{b:c}", "\r\n\n.a[_ngcontent-%COMP%]{b:c}"),
+    ] {
+        assert_eq!(ng_shim(css), expected, "{css:?}");
+    }
+}
+
+#[test]
 fn test_handle_adjacent_comments() {
     let result = shim("/* comment 1 */ /* comment 2 */ b {c}", "contenta");
     assert_eq!(result, "  b[contenta] {c}");
@@ -632,6 +671,16 @@ fn test_host_context_multiple_permutations() {
         result,
         ".one.two[hosta], .one.two   [hosta], .one   .two[hosta], .one   .two   [hosta], \
          .two   .one[hosta], .two   .one   [hosta] {}"
+    );
+}
+
+#[test]
+fn test_host_context_brace_in_attribute_value() {
+    // Expected value from the ShadowCss of 22.3.4.
+    let result = shim_with_host(":host-context([x=\"{\"], .b) a {}", "contenta", "hosta");
+    assert_css_eq!(
+        result,
+        "[x=\"{\"][hosta] a[contenta], [x=\"{\"] [hosta] a[contenta], .b[hosta] a[contenta], .b [hosta] a[contenta] {}"
     );
 }
 
@@ -1163,6 +1212,7 @@ fn test_comment_glued_stylesheet_stays_scoped_through_finalize() {
             "_nghost-%COMP%",
             minify,
             None,
+            None,
         );
         assert!(!result.contains("%COMMENT"), "placeholder leaked (minify={minify}):\n{result}");
         for selector in [".probe", ".widget", ".container.sticky-header"] {
@@ -1505,21 +1555,22 @@ fn test_escaped_brace_and_at_outside_string() {
 #[test]
 fn test_long_selector_list_scopes_in_linear_time() {
     // Finding whether a comma or combinator sits inside parentheses used to
-    // scan to the end of the selector each time, quadratic in its length: this
-    // ~250k-char list took 3.6s in a debug build, and takes about 0.1s now.
-    let items: Vec<String> = (0..10_000).map(|i| format!(".a{i} > .b:not(.x, .y)")).collect();
-    let selector = items.join(", ");
-    assert!(selector.len() > 200_000);
-    let expected = (0..10_000)
-        .map(|i| format!(".a{i}[_ngcontent-%COMP%]    > .b[_ngcontent-%COMP%]:not(.x, .y)"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let start = std::time::Instant::now();
-    let scoped = ng_shim(&format!("{selector} {{}}"));
-    let elapsed = start.elapsed();
-    assert_eq!(scoped, format!("{expected} {{}}"));
-    assert!(elapsed.as_secs() < 2, "scoping a 250k-char selector list took {elapsed:?}");
+    // scan to the end of the selector each time, quadratic in its length: a
+    // list of 10000 took 3.6s in a debug build, and takes about 0.1s now.
+    scaling::assert_linear_time(500, |count| {
+        let selector =
+            (0..count).map(|i| format!(".a{i} > .b:not(.x, .y)")).collect::<Vec<_>>().join(", ");
+        let expected = (0..count)
+            .map(|i| format!(".a{i}[_ngcontent-%COMP%]    > .b[_ngcontent-%COMP%]:not(.x, .y)"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let css = format!("{selector} {{}}");
+        let start = Instant::now();
+        let scoped = ng_shim(&css);
+        let elapsed = start.elapsed();
+        assert_eq!(scoped, format!("{expected} {{}}"));
+        elapsed
+    });
 }
 
 #[test]
@@ -1667,9 +1718,10 @@ fn test_legacy_polyfills_follow_angular_version() {
         ng_shim(css),
         "polyfill-unscoped-rule[_ngcontent-%COMP%] {content: '#menu > .bar';color: blue;}"
     );
-    assert_css_eq!(
+    // Angular keeps the rule itself too.
+    assert_eq!(
         shim_css_text_for_version(css, NG_CONTENT, NG_HOST, V21),
-        "#menu > .bar { color: blue; }"
+        "polyfill-unscoped-rule[_ngcontent-%COMP%] {content: '#menu > .bar';color: blue;}\n#menu > .bar {;color: blue;}"
     );
 
     assert_eq!(
@@ -1698,11 +1750,11 @@ fn test_legacy_polyfills_follow_angular_version() {
 fn test_finalize_component_style_threads_angular_version() {
     let css = "x::content y {}";
     assert_eq!(
-        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, None),
+        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, None, None),
         "x[_ngcontent-%COMP%]::content   y[_ngcontent-%COMP%] {}"
     );
     assert_css_eq!(
-        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, V21),
+        finalize_component_style(css, true, NG_CONTENT, NG_HOST, false, None, V21),
         "x[_ngcontent-%COMP%] y[_ngcontent-%COMP%] {}"
     );
 }
@@ -1849,7 +1901,9 @@ fn test_css_nesting_era_strips_rule_bodies() {
 #[test]
 fn test_newline_combinator_scopes_both_sides() {
     // Oxc deviation: Angular only splits on a space and emits `.foo\n.bar[c]`
-    // and `[h]:hover\n.child`, leaving `.foo` and `.child` unscoped.
+    // and `[h]:hover\n.child`, leaving `.foo` and `.child` unscoped. An app
+    // built by the Angular CLI has these results, too: its stylesheet bundler
+    // prints the selector as `.foo .bar` before the compiler reads it.
     assert_eq!(ng_shim(".foo\n.bar {}"), ".foo[_ngcontent-%COMP%]   .bar[_ngcontent-%COMP%] {}");
     assert_eq!(
         ng_shim(":host:hover\n.child {}"),
@@ -2294,7 +2348,6 @@ fn test_unclosed_comment_stays_as_text() {
         ("/*", "/*"),
         ("/**", "/**"),
         ("/*/", "/*/"),
-        ("a{} /*a*/ b{} /*", "a[_ngcontent-%COMP%]{}  b[_ngcontent-%COMP%]{} /*"),
         // And the rules after it are scoped.
         (".a{ color: red }/*x{", ".a[_ngcontent-%COMP%]{ color: red }/*x[_ngcontent-%COMP%]{"),
         ("x/*y{}", "x/*y[_ngcontent-%COMP%]{}"),
@@ -2311,6 +2364,17 @@ fn test_unclosed_comment_stays_as_text() {
                 "{css:?} at {version:?}"
             );
         }
+    }
+    // Before 21.2.6 a closed comment leaves a newline (checked with 21.2.0).
+    for (version, expected) in [
+        (None, "a[_ngcontent-%COMP%]{}  b[_ngcontent-%COMP%]{} /*"),
+        (V21, "a[_ngcontent-%COMP%]{} \n b[_ngcontent-%COMP%]{} /*"),
+    ] {
+        assert_eq!(
+            shim_css_text_for_version("a{} /*a*/ b{} /*", NG_CONTENT, NG_HOST, version),
+            expected,
+            "{version:?}"
+        );
     }
 }
 

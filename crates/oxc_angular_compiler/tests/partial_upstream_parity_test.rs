@@ -279,17 +279,17 @@ export class MyService {}
 #[test]
 fn change_detection_partial_emit_matches_upstream() {
     // Angular's partial compiler emits the symbolic enum member whenever
-    // `changeDetection` is specified (partial/component.ts:109-118). The
-    // version-dependent "omit the default" rule is applied later — at link /
-    // full-compile time, against the consuming app's Angular version — so the
-    // partial declaration must preserve the author's strategy verbatim.
+    // `changeDetection` is specified (partial/component.ts:109-118), named by
+    // its value. The version-dependent "omit the default" rule is applied
+    // later — at link / full-compile time, against the consuming app's Angular
+    // version.
     let allocator = Allocator::default();
     for (strategy, expected) in [
         ("Eager", "changeDetection:i0.ChangeDetectionStrategy.Eager"),
         ("OnPush", "changeDetection:i0.ChangeDetectionStrategy.OnPush"),
-        // `Default` must be preserved as-is, not normalized to `Eager`: a
-        // partial lib built for a pre-v22 Angular has no `Eager` member.
-        ("Default", "changeDetection:i0.ChangeDetectionStrategy.Default"),
+        // `Default` has the value of `Eager`, whose name ngtsc writes from
+        // 21.2 on (see `change_detection_is_named_by_its_value`).
+        ("Default", "changeDetection:i0.ChangeDetectionStrategy.Eager"),
     ] {
         let source = format!(
             "import {{ Component, ChangeDetectionStrategy }} from '@angular/core';\n\
@@ -301,5 +301,34 @@ fn change_detection_partial_emit_matches_upstream() {
             contains_collapsed(&code, expected),
             "partial changeDetection for {strategy} should match upstream's symbolic emit. Got:\n{code}"
         );
+    }
+}
+
+/// ngtsc 22.3.0 writes the same `host`, or none.
+#[test]
+fn an_empty_host_class_or_style_is_left_out() {
+    for (host, expected) in [
+        ("class: '', style: ''", None),
+        (
+            "class: '', style: 'top: 0', role: ''",
+            Some(r#"host:{attributes:{"role":""},styleAttribute:"top:0"}"#),
+        ),
+        ("style: '', '[id]': 'x'", Some(r#"host:{properties:{"id":"x"}}"#)),
+        ("class: 'a', style: ''", Some(r#"host:{classAttribute:"a"}"#)),
+    ] {
+        for decorator in ["Component({ template: '', ", "Directive({ "] {
+            let source = format!(
+                "import {{ Component, Directive }} from '@angular/core';\n\
+                 @{decorator}selector: '[x]', host: {{ {host} }} }}) export class X {{ x = 1; }}\n"
+            );
+            let code = compile_partial(&Allocator::default(), "x.ts", &source);
+            let code: String = code.split_whitespace().collect();
+            // The class metadata after it repeats the decorator.
+            let class = &code[..code.find("ngDeclareClassMetadata").unwrap()];
+            match expected {
+                Some(expected) => assert!(class.contains(expected), "{host}: {class}"),
+                None => assert!(!class.contains("host:"), "{host}: {class}"),
+            }
+        }
     }
 }

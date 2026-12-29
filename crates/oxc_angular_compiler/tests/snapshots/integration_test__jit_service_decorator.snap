@@ -5,6 +5,7 @@ expression: result.code
 import { Service } from "@angular/core";
 import { __decorate } from "tslib";
 let CounterService = class CounterService {
+	http;
 	constructor(http) {
 		this.http = http;
 	}

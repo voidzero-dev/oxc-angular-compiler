@@ -12,8 +12,6 @@
 export const JIT_COMPILER_MODULE = 'virtual:@oxc-angular/jit-compiler'
 export const RESOLVED_JIT_COMPILER_MODULE = `\0${JIT_COMPILER_MODULE}`
 
-const IMPORT_LINE = `import '${JIT_COMPILER_MODULE}';`
-
 const LINE_TERMINATOR = /[\n\r\u2028\u2029]/
 /** Whitespace other than a line terminator. */
 const INLINE_SPACE = /[^\S\n\r\u2028\u2029]/
@@ -116,10 +114,18 @@ interface SourceMapJson {
   [key: string]: unknown
 }
 
+/** `prependImport` of `JIT_COMPILER_MODULE`. */
+export function prependJitCompilerImport(
+  code: string,
+  map: string | null | undefined,
+): { code: string; map: string | null } {
+  return prependImport(`import '${JIT_COMPILER_MODULE}';`, code, map)
+}
+
 /**
- * `code` with the import of `JIT_COMPILER_MODULE` before its first statement
- * (see `firstStatement`), and `map` (the map from the transform's input to
- * `code`, as JSON) shifted to match.
+ * `code` with `importLine` before its first statement (see `firstStatement`),
+ * and `map` (the map from the transform's input to `code`, as JSON) shifted to
+ * match.
  *
  * - A statement at the start of its line: the import takes a line of its own
  *   before it, one empty generated line in the mappings.
@@ -130,7 +136,8 @@ interface SourceMapJson {
  * Every other position keeps its mapping: a segment's source fields are
  * relative to the segment before, and the segments keep their order.
  */
-export function prependJitCompilerImport(
+export function prependImport(
+  importLine: string,
   code: string,
   map: string | null | undefined,
 ): { code: string; map: string | null } {
@@ -143,14 +150,14 @@ export function prependJitCompilerImport(
   // The column where generated line `line` splits, or -1 for a new line `line`.
   let column = -1
   if (lineStart === 0 || code[lineStart - 1] === '\n') {
-    newCode = `${code.slice(0, lineStart)}${IMPORT_LINE}\n${code.slice(lineStart)}`
+    newCode = `${code.slice(0, lineStart)}${importLine}\n${code.slice(lineStart)}`
   } else if (offset === code.length) {
     // A file that ends on its shebang, comment or directive, with no newline.
-    newCode = `${code}\n${IMPORT_LINE}\n`
+    newCode = `${code}\n${importLine}\n`
     line++
   } else {
     column = offset - (code.lastIndexOf('\n', offset - 1) + 1)
-    newCode = `${code.slice(0, offset)}${IMPORT_LINE}\n${code.slice(offset)}`
+    newCode = `${code.slice(0, offset)}${importLine}\n${code.slice(offset)}`
   }
   if (!map) return { code: newCode, map: null }
   const json = JSON.parse(map) as SourceMapJson

@@ -1,5 +1,5 @@
 import { realpathSync } from 'node:fs'
-import { basename, dirname, join } from 'node:path'
+import { basename, dirname, join, resolve } from 'node:path'
 
 import type { Plugin } from 'vite'
 import { normalizePath } from 'vite'
@@ -20,9 +20,12 @@ import { normalizePath } from 'vite'
  * themselves, so the `.d.ts` files would still describe the original files.
  * Both JS and types then come from the original files. The Angular CLI has no
  * `fileReplacements` for libraries either (only its application builders do).
+ *
+ * `shared` is what all builds with the plugin share, by the folder of the build.
  */
 export function fileReplacementsPlugin(
   replacements: Record<string, string>,
+  shared = { declarationDirs: new Set<string>(), warnings: new Set<string>() },
 ): FileReplacementsPlugin {
   // Keyed the way Vite writes ids: real paths, unless `resolve.preserveSymlinks`.
   // So a `workspaceRoot` reached through a symlink (macOS `/tmp`) still
@@ -50,17 +53,21 @@ export function fileReplacementsPlugin(
   // `resolve.symlinks` (default true, i.e. real paths) decides instead.
   let bundlerPreservesSymlinks = false
 
-  // Whether a build that uses this plugin emits declarations, known before the
-  // first `resolveId`: tsdown says so for each format (its cjs JS build has no
-  // declarations plugin, its `.d.cts` comes from a separate pass without this
-  // plugin), a plain Rolldown or Vite build lists a declarations plugin. Once
-  // set, it stays set for this plugin instance.
-  let tsdownDts = false
-  let dtsPlugin = false
-  // Vite's dev server (and Vitest) emits no declarations, and passes only
+  // Whether the build emits declarations, or another one of its folder: only
+  // some builds of a library may, such as one of tsdown's formats. Known before
+  // the first `resolveId`: tsdown says so for each format (its cjs JS build has
+  // no declarations plugin, its `.d.cts` comes from a separate pass without this
+  // plugin), a plain Rolldown or Vite build lists a declarations plugin.
+  let cwd = resolve('.')
+  let ownDeclarations = false
+  // Vite's dev server (and Vitest) emits none, and passes only
   // `build.rolldownOptions` to `options`.
   let viteServe = false
-  let warned = false
+  const emitsDeclarations = () => !viteServe && (ownDeclarations || shared.declarationDirs.has(cwd))
+  function addDeclarations(dir: string): void {
+    ownDeclarations = true
+    shared.declarationDirs.add(dir)
+  }
 
   // Real paths with native separators, as the compiler's resolver writes them.
   let compilerMap: Record<string, string> | undefined
@@ -68,7 +75,7 @@ export function fileReplacementsPlugin(
   return {
     compilerReplacements() {
       // The same decision as `resolveId`, read when each file is compiled.
-      if (tsdownDts || dtsPlugin) return undefined
+      if (emitsDeclarations()) return undefined
       if (!compilerMap) {
         compilerMap = {}
         for (const [from, to] of Object.entries(replacements)) {
@@ -83,17 +90,12 @@ export function fileReplacementsPlugin(
       viteServe = config.command === 'serve'
     },
     tsdownConfigResolved(config) {
-      if (config.dts) tsdownDts = true
+      if (config.dts) addDeclarations(resolve(config.cwd ?? '.'))
     },
     async options(inputOptions) {
       bundlerPreservesSymlinks = inputOptions.resolve?.symlinks === false
-      // Builds that share this plugin can run at once (tsdown's formats, or
-      // parallel Rolldown builds), and only some list the declarations plugin
-      // (tsdown < 0.21.9 has no `tsdownConfigResolved`). So once one does,
-      // keep skipping: at worst a JS-only build also keeps the original files.
-      // Only ever set after the await, so a later-finishing check cannot clear it.
-      if (viteServe) dtsPlugin = false
-      else if (await hasDeclarationsPlugin(inputOptions.plugins)) dtsPlugin = true
+      cwd = resolve(inputOptions.cwd ?? '.')
+      if (!viteServe && (await hasDeclarationsPlugin(inputOptions.plugins))) addDeclarations(cwd)
     },
     resolveId: {
       // Ahead of other `enforce: 'pre'` resolvers listed before `angular()`:
@@ -108,9 +110,10 @@ export function fileReplacementsPlugin(
           this.environment?.config.resolve.preserveSymlinks ?? bundlerPreservesSymlinks
         const replacement = replacementsFor(preserveSymlinks).get(normalizePath(path))
         if (!replacement) return resolved
-        if (tsdownDts || dtsPlugin) {
-          if (!warned) {
-            warned = true
+        if (emitsDeclarations()) {
+          const key = `${cwd}\0fileReplacements`
+          if (!shared.warnings.has(key)) {
+            shared.warnings.add(key)
             this.warn(
               'fileReplacements is not applied in builds that emit declarations: type ' +
                 'declarations cannot follow the replacements (the Angular CLI has no ' +
@@ -138,7 +141,7 @@ export interface FileReplacementsPlugin extends Plugin, TsdownConfigResolvedHook
 
 /** The tsdown hook this plugin uses (Vite and Rolldown ignore it). */
 interface TsdownConfigResolvedHook {
-  tsdownConfigResolved?: (config: { dts?: unknown }) => void
+  tsdownConfigResolved?: (config: { cwd?: string; dts?: unknown }) => void
 }
 
 /**

@@ -26,7 +26,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(TMP, { recursive: true, force: true })
+  rmSync(TMP, { recursive: true, force: true, maxRetries: 5 })
 })
 
 /** Angular's linker, as the Angular CLI runs it on libraries. */

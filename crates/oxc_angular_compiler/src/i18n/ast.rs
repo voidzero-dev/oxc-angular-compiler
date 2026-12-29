@@ -2,8 +2,11 @@
 //!
 //! Ported from Angular's `i18n/i18n_ast.ts`.
 
+use std::hash::BuildHasher;
+
 use indexmap::IndexMap;
-use rustc_hash::FxHashMap;
+use oxc_span::Span;
+use rustc_hash::{FxBuildHasher, FxHashMap};
 
 use crate::i18n::serializer::format_i18n_placeholder_name;
 use crate::util::ParseSourceSpan;
@@ -32,13 +35,47 @@ pub struct MessageSpan {
     pub end_col: u32,
 }
 
+/// The placeholders of a message by name, in the order the message registered them
+/// (JavaScript object key order, see [`set_js_property`]).
+pub type MessagePlaceholders = IndexMap<String, MessagePlaceholder, FxBuildHasher>;
+
+/// Sets `map[key] = value` on a map with the key order of a JavaScript object.
+///
+/// The array
+/// indexes (`1`, `10`) come first, in ascending order, then the other keys in the order they
+/// were added. Angular keeps the cases and the placeholders of a message in such objects.
+pub fn set_js_property<V, S: BuildHasher>(map: &mut IndexMap<String, V, S>, key: String, value: V) {
+    match js_array_index(&key) {
+        Some(index) if !map.contains_key(&key) => {
+            let before = |key: &&String| js_array_index(key).is_some_and(|other| other < index);
+            let position = map.keys().take_while(before).count();
+            map.shift_insert(position, key, value);
+        }
+        _ => {
+            map.insert(key, value);
+        }
+    }
+}
+
+/// The array index a JavaScript object key is (`0`, `1`, ... with no leading zero, below
+/// 2^32 - 1), if any. Object key order lists these first.
+pub fn js_array_index(key: &str) -> Option<u32> {
+    if key.is_empty() || (key.len() > 1 && key.starts_with('0')) {
+        return None;
+    }
+    if !key.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    key.parse::<u32>().ok().filter(|&index| index != u32::MAX)
+}
+
 /// An i18n message containing translatable content.
 #[derive(Debug, Clone)]
 pub struct Message {
     /// Message AST nodes.
     pub nodes: Vec<Node>,
     /// Maps placeholder names to static content and their source spans.
-    pub placeholders: FxHashMap<String, MessagePlaceholder>,
+    pub placeholders: MessagePlaceholders,
     /// Maps placeholder names to messages (used for nested ICU messages).
     pub placeholder_to_message: FxHashMap<String, Message>,
     /// The meaning of the message (for disambiguation).
@@ -61,7 +98,7 @@ impl Message {
     /// Creates a new i18n message.
     pub fn new(
         nodes: Vec<Node>,
-        placeholders: FxHashMap<String, MessagePlaceholder>,
+        placeholders: MessagePlaceholders,
         placeholder_to_message: FxHashMap<String, Message>,
         meaning: String,
         description: String,
@@ -460,6 +497,108 @@ fn serialize_message(nodes: &[Node]) -> String {
     nodes.iter().map(|n| n.visit(&mut visitor, &mut ctx)).collect::<Vec<_>>().join("")
 }
 
+/// The span of a message in the template and those of its pieces, for the source map: the whole,
+/// then text, placeholder, text, ..., placeholder, text, as `$localize` has them. Nothing for an
+/// empty message.
+///
+/// Ported from Angular's `getSourceSpan` and `serializeI18nMessageForLocalize`.
+pub fn localize_spans(nodes: &[Node]) -> Vec<Span> {
+    let (Some(first), Some(last)) =
+        (nodes.first().and_then(Node::source_span), nodes.last().and_then(Node::source_span))
+    else {
+        return Vec::new();
+    };
+    let mut spans = LocalizeSpans(vec![Span::new(first.full_start.offset, last.end.offset)]);
+    for node in nodes {
+        spans.push_node(node);
+    }
+    if spans.ends_with_placeholder() || spans.0.len() == 1 {
+        spans.push_empty_text();
+    }
+    spans.0
+}
+
+/// Collects the result of [`localize_spans`].
+struct LocalizeSpans(Vec<Span>);
+
+impl LocalizeSpans {
+    fn ends_with_placeholder(&self) -> bool {
+        self.0.len() > 1 && self.0.len() % 2 == 1
+    }
+
+    /// The text between two placeholders in a row, or before the first or after the last one.
+    fn push_empty_text(&mut self) {
+        let end = self.0.last().map_or(0, |span| span.end);
+        self.0.push(Span::empty(end));
+    }
+
+    fn push_text(&mut self, span: Span) {
+        // With a comment in between, two texts are a single piece.
+        if self.0.len() % 2 == 1 {
+            self.0.push(span);
+        }
+    }
+
+    fn push_placeholder(&mut self, span: &ParseSourceSpan) {
+        let span = span.to_span();
+        if self.0.len() == 1 {
+            self.0.push(Span::empty(span.start));
+        } else if self.ends_with_placeholder() {
+            self.push_empty_text();
+        }
+        self.0.push(span);
+    }
+
+    /// A tag or a block: a placeholder for its start and, unless it is void, one for its end.
+    fn push_pair(
+        &mut self,
+        span: &ParseSourceSpan,
+        start: Option<&ParseSourceSpan>,
+        children: &[Node],
+        end: Option<&ParseSourceSpan>,
+        is_void: bool,
+    ) {
+        self.push_placeholder(start.unwrap_or(span));
+        if !is_void {
+            for child in children {
+                self.push_node(child);
+            }
+            self.push_placeholder(end.unwrap_or(span));
+        }
+    }
+
+    fn push_node(&mut self, node: &Node) {
+        match node {
+            Node::Text(text) => {
+                let span = &text.source_span;
+                self.push_text(Span::new(span.full_start.offset, span.end.offset));
+            }
+            Node::Container(container) => {
+                for child in &container.children {
+                    self.push_node(child);
+                }
+            }
+            Node::Icu(icu) => self.push_text(icu.source_span.to_span()),
+            Node::Placeholder(ph) => self.push_placeholder(&ph.source_span),
+            Node::IcuPlaceholder(ph) => self.push_placeholder(&ph.source_span),
+            Node::TagPlaceholder(ph) => self.push_pair(
+                &ph.source_span,
+                ph.start_source_span.as_ref(),
+                &ph.children,
+                ph.end_source_span.as_ref(),
+                ph.is_void,
+            ),
+            Node::BlockPlaceholder(ph) => self.push_pair(
+                &ph.source_span,
+                ph.start_source_span.as_ref(),
+                &ph.children,
+                ph.end_source_span.as_ref(),
+                false,
+            ),
+        }
+    }
+}
+
 /// Visitor that serializes i18n nodes to the message string stored for code generation.
 ///
 /// Placeholders are written as `{$NAME}` markers with their original names: `$localize` uses
@@ -737,7 +876,7 @@ mod tests {
             vec![Node::Text(Text::new("Hello World".to_string(), ParseSourceSpan::default()))];
         let msg = Message::new(
             nodes,
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),
@@ -759,7 +898,7 @@ mod tests {
         ];
         let msg = Message::new(
             nodes,
-            FxHashMap::default(),
+            Default::default(),
             FxHashMap::default(),
             String::new(),
             String::new(),

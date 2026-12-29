@@ -211,6 +211,13 @@ export interface Fixture {
    */
   ngtscMode?: NgtscMode
 
+  /**
+   * TypeScript's `experimentalDecorators` for the reference output (default: true). Set it to
+   * false for a fixture with custom decorators, which TypeScript then leaves in place like Oxc
+   * does, so that the class is compared.
+   */
+  experimentalDecorators?: boolean
+
   // Component metadata for full compilation testing
 
   /** The CSS selector that identifies this component in a template */

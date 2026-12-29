@@ -5,14 +5,18 @@
 //!
 //! Ported from Angular's `constant_pool.ts`.
 
+use std::hash::Hasher;
+use std::rc::Rc;
+
 use oxc_allocator::{Allocator, Box, Vec};
 use oxc_str::Ident;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::ir::expression::IrExpression;
 use crate::output::ast::{
     DeclareFunctionStmt, DeclareVarStmt, FunctionExpr, LiteralValue, OutputExpression,
-    OutputStatement, ReadVarExpr, StmtModifier, clone_output_statement,
+    OutputStatement, ReadVarExpr, StmtModifier, clone_output_statement, hash_equivalent_function,
+    statement_is_equivalent,
 };
 
 /// Strings at least this long (in UTF-16 code units, like JS `length`) are
@@ -29,17 +33,64 @@ const POOL_INCLUSION_LENGTH_THRESHOLD_FOR_STRINGS: usize = 50;
 /// gives each class its own pool (with `_c` names chained by the starting
 /// index), so the file transform carries these over with
 /// [`ConstantPool::take_shared`] and [`ConstantPool::inherit_shared`].
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Default)]
 pub struct SharedPool<'a> {
+    /// What the classes before the last one pooled. Every class reads it, so
+    /// it is handed on without a copy: a file may have thousands of classes.
+    earlier: Option<Rc<PooledNames<'a>>>,
+    /// What the last class pooled, until it is added to `earlier`.
+    last: PooledNames<'a>,
+}
+
+impl SharedPool<'_> {
+    /// What the classes so far pooled, for a class that may fail to compile:
+    /// `self` keeps it too.
+    #[must_use]
+    pub fn share(&mut self) -> Self {
+        let last = std::mem::take(&mut self.last);
+        match &mut self.earlier {
+            _ if last.is_empty() => {}
+            Some(earlier) => Rc::make_mut(earlier).extend(last),
+            None => self.earlier = Some(Rc::new(last)),
+        }
+        Self { earlier: self.earlier.clone(), last: PooledNames::default() }
+    }
+}
+
+/// The names a pool has for the literals and functions it holds, and those it
+/// claimed.
+#[derive(Debug, Default, Clone)]
+struct PooledNames<'a> {
     /// Literals pooled by `get_const_literal`, by key.
     literals: FxHashMap<String, PooledLiteral<'a>>,
-    /// Pure functions pooled by `pool_pure_function`, by key.
+    /// Pure functions pooled by `pool_pure_function` and regular expressions
+    /// pooled by `pool_regex`, by key.
     shared_constants: FxHashMap<String, Ident<'a>>,
-    /// Functions declared by `get_shared_function_reference`.
-    shared_functions: std::vec::Vec<&'a OutputStatement<'a>>,
+    /// Functions declared by `get_shared_function_reference`, by
+    /// [`shared_function_hash`].
+    shared_functions: FxHashMap<u64, std::vec::Vec<&'a OutputStatement<'a>>>,
     /// Names claimed by `unique_name` (`_forTrack`, `Cmp_Template`, ...), with
     /// their usage counts.
     claimed_names: FxHashMap<String, u32>,
+}
+
+impl PooledNames<'_> {
+    fn is_empty(&self) -> bool {
+        self.literals.is_empty()
+            && self.shared_constants.is_empty()
+            && self.shared_functions.is_empty()
+            && self.claimed_names.is_empty()
+    }
+
+    /// Adds the names of a later class.
+    fn extend(&mut self, later: Self) {
+        self.literals.extend(later.literals);
+        self.shared_constants.extend(later.shared_constants);
+        for (hash, functions) in later.shared_functions {
+            self.shared_functions.entry(hash).or_default().extend(functions);
+        }
+        self.claimed_names.extend(later.claimed_names);
+    }
 }
 
 /// A pool for deduplicating constant values.
@@ -59,18 +110,10 @@ pub struct ConstantPool<'a> {
     statements_before_values: std::vec::Vec<usize>,
     /// Counter for generating unique names (_c0, _c1, etc.).
     next_name_index: u32,
-    /// Claimed names for unique_name deduplication, including the names of
-    /// the earlier classes of the file. Maps base name to usage count.
-    claimed_names: FxHashMap<String, u32>,
-    /// Literals pooled by `get_const_literal`, by key.
-    literals: FxHashMap<String, PooledLiteral<'a>>,
-    /// Pure functions pooled by `pool_pure_function`, including the earlier
-    /// classes' of the file, by key.
-    shared_constants: FxHashMap<String, Ident<'a>>,
-    /// The functions declared by `get_shared_function_reference`, including
-    /// the earlier classes' of the file, whose statements may have left
-    /// `statements` already.
-    shared_functions: std::vec::Vec<&'a OutputStatement<'a>>,
+    /// The literals and functions pooled here, and the names claimed.
+    own: PooledNames<'a>,
+    /// Those of the earlier classes of the file.
+    inherited: Option<Rc<PooledNames<'a>>>,
     /// Long strings an earlier class of the file used inline once, shared by
     /// this pool. Their declaration and first use belong to that earlier class.
     inherited_fixups: std::vec::Vec<InheritedFixup<'a>>,
@@ -88,10 +131,8 @@ impl<'a> ConstantPool<'a> {
             values: Vec::new_in(&allocator),
             statements_before_values: std::vec::Vec::new(),
             next_name_index: 0,
-            claimed_names: FxHashMap::default(),
-            literals: FxHashMap::default(),
-            shared_constants: FxHashMap::default(),
-            shared_functions: std::vec::Vec::new(),
+            own: PooledNames::default(),
+            inherited: None,
             inherited_fixups: std::vec::Vec::new(),
             statements: Vec::new_in(&allocator),
         }
@@ -120,10 +161,8 @@ impl<'a> ConstantPool<'a> {
             values: Vec::new_in(&allocator),
             statements_before_values: std::vec::Vec::new(),
             next_name_index: starting_index,
-            claimed_names: FxHashMap::default(),
-            literals: FxHashMap::default(),
-            shared_constants: FxHashMap::default(),
-            shared_functions: std::vec::Vec::new(),
+            own: PooledNames::default(),
+            inherited: None,
             inherited_fixups: std::vec::Vec::new(),
             statements: Vec::new_in(&allocator),
         }
@@ -235,34 +274,34 @@ impl<'a> ConstantPool<'a> {
         self.values.get(index as usize)
     }
 
-    /// Pools a regular expression literal and returns its index.
-    ///
-    /// Only non-global regexes should be pooled (caller responsibility to check).
-    pub fn pool_regex(&mut self, body: &str, flags: Option<&str>) -> u32 {
-        // Create a key for deduplication
-        let key = format!("/{}/{}", body, flags.unwrap_or(""));
+    /// The name of the pure function or regular expression pooled as `key`, here
+    /// or by an earlier class of the file.
+    fn shared_constant(&self, key: &str) -> Option<Ident<'a>> {
+        let own = self.own.shared_constants.get(key);
+        own.or_else(|| self.inherited.as_ref()?.shared_constants.get(key)).copied()
+    }
 
-        // Check if already pooled (using strings map for simplicity)
-        if let Some(pooled) = self.strings.get(&key) {
-            return pooled.index;
+    /// Pools a regular expression literal and returns the constant's name.
+    ///
+    /// Only a regex without state should be pooled (the caller checks its flags).
+    /// An equal regex an earlier class of the file pooled is reused, as Angular's
+    /// `getSharedConstant` does; that class declares it.
+    pub fn pool_regex(&mut self, body: Ident<'a>, flags: Option<Ident<'a>>) -> Ident<'a> {
+        let key = format!("re:/{}/{}", body, flags.as_deref().unwrap_or(""));
+        if let Some(name) = self.shared_constant(&key) {
+            return name;
         }
 
         let index = self.values.len() as u32;
         let name = self.generate_name("_c");
-        let body_atom = Ident::from(self.allocator.alloc_str(body));
-        let flags_atom = flags.map(|f| Ident::from(self.allocator.alloc_str(f)));
-
         self.push_value(PooledConstant {
-            name: name.clone(),
+            name,
             value: PooledValue { index },
-            kind: PooledConstantKind::RegularExpression(RegexConstant {
-                body: body_atom,
-                flags: flags_atom,
-            }),
+            kind: PooledConstantKind::RegularExpression(RegexConstant { body, flags }),
         });
 
-        self.strings.insert(key, PooledValue { index });
-        index
+        self.own.shared_constants.insert(key, name);
+        name
     }
 
     /// Pools a pure function and returns its index and generated name.
@@ -292,8 +331,8 @@ impl<'a> ConstantPool<'a> {
         let key = format!("pf:{}:{}", num_args, body_key);
 
         // Check if already pooled
-        if let Some(name) = self.shared_constants.get(&key) {
-            return *name;
+        if let Some(name) = self.shared_constant(&key) {
+            return name;
         }
 
         let index = self.values.len() as u32;
@@ -315,7 +354,7 @@ impl<'a> ConstantPool<'a> {
             )),
         });
 
-        self.shared_constants.insert(key, name);
+        self.own.shared_constants.insert(key, name);
         name
     }
 
@@ -351,38 +390,36 @@ impl<'a> ConstantPool<'a> {
     ) -> OutputExpression<'a> {
         let is_arrow = matches!(fn_expr, OutputExpression::ArrowFunction(_));
 
-        // Check if an equivalent function already exists in statements
+        // Check if an equivalent function already exists.
         // Angular TypeScript iterates through statements checking isEquivalent.
-        // The earlier classes' shared functions come first, and this pool's
-        // may have left `statements` already.
-        for stmt in self.shared_functions.iter().copied().chain(self.statements.iter()) {
-            match stmt {
+        // Here the functions of this pool, whose statements may have left
+        // `statements` already, and those of the earlier classes are looked up by hash.
+        let hash = shared_function_hash(&fn_expr);
+        let functions = std::iter::once(&self.own)
+            .chain(self.inherited.as_deref())
+            .filter_map(|names| names.shared_functions.get(&hash))
+            .flatten();
+        for stmt in functions {
+            let name = match stmt {
                 // Arrow functions are saved as DeclareVarStmt
-                OutputStatement::DeclareVar(decl) if is_arrow => {
-                    if let Some(value) = &decl.value {
-                        if value.is_equivalent(&fn_expr) {
-                            // Return a reference to the existing function
-                            return OutputExpression::ReadVar(Box::new_in(
-                                ReadVarExpr { name: decl.name.clone(), source_span: None },
-                                &self.allocator,
-                            ));
-                        }
+                OutputStatement::DeclareVar(decl) if is_arrow => decl
+                    .value
+                    .as_ref()
+                    .is_some_and(|value| value.is_equivalent(&fn_expr))
+                    .then_some(decl.name),
+                // Function declarations are saved as DeclareFunctionStmt: compare the
+                // function expression with the declaration
+                OutputStatement::DeclareFunction(decl) => match &fn_expr {
+                    OutputExpression::Function(function) => {
+                        fn_decl_is_equivalent(function, decl).then_some(decl.name)
                     }
-                }
-                // Function declarations are saved as DeclareFunctionStmt
-                OutputStatement::DeclareFunction(decl) if !is_arrow => {
-                    // Compare the function expression with the declaration
-                    if let OutputExpression::Function(fn_box) = &fn_expr {
-                        if fn_decl_is_equivalent(fn_box, decl) {
-                            // Return a reference to the existing function
-                            return OutputExpression::ReadVar(Box::new_in(
-                                ReadVarExpr { name: decl.name.clone(), source_span: None },
-                                &self.allocator,
-                            ));
-                        }
-                    }
-                }
-                _ => {}
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(name) = name {
+                // Return a reference to the existing function
+                return self.read_var(name);
             }
         }
 
@@ -441,10 +478,10 @@ impl<'a> ConstantPool<'a> {
                 )));
             }
         }
-        // Keep a copy for the next classes of the file to reuse.
+        // Keep a copy to compare with, also for the next classes of the file.
         if let Some(stmt) = self.statements.last() {
-            let stmt = self.allocator.alloc(clone_output_statement(stmt, self.allocator));
-            self.shared_functions.push(stmt);
+            let stmt = &*self.allocator.alloc(clone_output_statement(stmt, self.allocator));
+            self.own.shared_functions.entry(hash).or_default().push(stmt);
         }
 
         // Return a ReadVar expression that references this shared function
@@ -468,7 +505,9 @@ impl<'a> ConstantPool<'a> {
     ///   If `false`, only append suffix if the name has been used before.
     pub fn unique_name(&mut self, base: &str, always_include_suffix: bool) -> Ident<'a> {
         // Get the per-base-name count for deduplication across the file
-        let count = self.claimed_names.get(base).copied().unwrap_or(0);
+        let own = self.own.claimed_names.get(base);
+        let inherited = || self.inherited.as_ref()?.claimed_names.get(base);
+        let count = own.or_else(inherited).copied().unwrap_or(0);
 
         let name = if count == 0 && !always_include_suffix {
             base.to_string()
@@ -477,7 +516,7 @@ impl<'a> ConstantPool<'a> {
         };
 
         // Increment the per-base-name counter
-        self.claimed_names.insert(base.to_string(), count + 1);
+        self.own.claimed_names.insert(base.to_string(), count + 1);
 
         Ident::from(self.allocator.alloc_str(&name))
     }
@@ -503,13 +542,13 @@ impl<'a> ConstantPool<'a> {
         }
 
         let key = expression_to_key(&literal);
-        let pooled = self.literals.get(&key).copied();
+        let pooled = self.pooled_literal(&key);
         if let Some(PooledLiteral { name: Some(name), .. }) = pooled {
             return self.read_var(name);
         }
         if pooled.is_none() && !force_shared {
             // First use of a long string: it stays inline until a second one.
-            self.literals.insert(key, PooledLiteral { name: None, inherited: false });
+            self.own.literals.insert(key, PooledLiteral { name: None, inherited: false });
             return literal;
         }
 
@@ -526,8 +565,16 @@ impl<'a> ConstantPool<'a> {
                 kind: PooledConstantKind::Literal(Box::new_in(literal, &self.allocator)),
             });
         }
-        self.literals.insert(key, PooledLiteral { name: Some(name), inherited: false });
+        self.own.literals.insert(key, PooledLiteral { name: Some(name), inherited: false });
         self.read_var(name)
+    }
+
+    /// The literal pooled as `key`, here or by an earlier class of the file.
+    fn pooled_literal(&self, key: &str) -> Option<PooledLiteral<'a>> {
+        self.own.literals.get(key).copied().or_else(|| {
+            let pooled = self.inherited.as_ref()?.literals.get(key)?;
+            Some(PooledLiteral { inherited: true, ..*pooled })
+        })
     }
 
     /// Returns the shared constant for `expr` if it is the inline first use of
@@ -540,32 +587,41 @@ impl<'a> ConstantPool<'a> {
         if !is_long_string_literal(expr) {
             return None;
         }
-        let name = self.literals.get(&expression_to_key(expr))?.name?;
+        let name = self.pooled_literal(&expression_to_key(expr))?.name?;
         Some(self.read_var(name))
     }
 
     /// Takes the literals, functions and names this pool and the ones before
-    /// it pooled and claimed, to hand them to the next class's pool.
+    /// it pooled and claimed, to hand them to the next class's pool. This one
+    /// then claims no more names until it gets them back.
     pub fn take_shared(&mut self) -> SharedPool<'a> {
-        SharedPool {
-            literals: std::mem::take(&mut self.literals),
-            shared_constants: std::mem::take(&mut self.shared_constants),
-            shared_functions: std::mem::take(&mut self.shared_functions),
-            claimed_names: self.claimed_names.clone(),
-        }
+        SharedPool { earlier: self.inherited.take(), last: std::mem::take(&mut self.own) }
     }
 
     /// Reuses the literals and functions pooled, and avoids the names claimed,
     /// by the earlier classes of the file.
     pub fn inherit_shared(&mut self, shared: SharedPool<'a>) {
-        let SharedPool { mut literals, shared_constants, shared_functions, claimed_names } = shared;
-        for pooled in literals.values_mut() {
-            pooled.inherited = true;
+        let SharedPool { mut earlier, mut last } = shared;
+        if let Some(earlier) = earlier.as_mut().and_then(Rc::get_mut) {
+            earlier.extend(std::mem::take(&mut last));
+        } else if earlier.is_none() && !last.is_empty() {
+            earlier = Some(Rc::new(std::mem::take(&mut last)));
+        } else {
+            // Another handle reads `earlier` ([`SharedPool::share`]): what came
+            // after it stays apart.
+            for pooled in last.literals.values_mut() {
+                pooled.inherited = true;
+            }
         }
-        self.literals = literals;
-        self.shared_constants = shared_constants;
-        self.shared_functions = shared_functions;
-        self.claimed_names.extend(claimed_names);
+        // The names this pool claimed before stay claimed, but the earlier
+        // classes' counts go before its own.
+        for (name, count) in std::mem::take(&mut self.own.claimed_names) {
+            if earlier.as_ref().is_none_or(|earlier| !earlier.claimed_names.contains_key(&name)) {
+                last.claimed_names.entry(name).or_insert(count);
+            }
+        }
+        self.inherited = earlier;
+        self.own = last;
     }
 
     /// Takes the long strings an earlier class used inline once and this pool
@@ -629,12 +685,12 @@ fn expression_to_key(expr: &OutputExpression<'_>) -> String {
 
 /// A literal pooled by [`ConstantPool::get_const_literal`].
 #[derive(Debug, Clone, Copy)]
-pub struct PooledLiteral<'a> {
+struct PooledLiteral<'a> {
     /// The shared constant's name, or `None` while the literal is a long
     /// string used once, inline.
-    pub name: Option<Ident<'a>>,
+    name: Option<Ident<'a>>,
     /// Whether an earlier class of the file pooled the literal.
-    pub inherited: bool,
+    inherited: bool,
 }
 
 /// A long string that an earlier class of the file used inline once and a
@@ -727,6 +783,19 @@ pub struct PureFunctionDef<'a> {
     pub body: IrExpression<'a>,
 }
 
+/// The hash of a function to share: equivalent ones have the same.
+fn shared_function_hash(function: &OutputExpression<'_>) -> u64 {
+    let mut hasher = FxHasher::default();
+    match function {
+        // Compared with a declaration, whose name does not count.
+        OutputExpression::Function(function) => {
+            hash_equivalent_function(&function.params, &function.statements, &mut hasher);
+        }
+        _ => function.hash_equivalent(&mut hasher),
+    }
+    hasher.finish()
+}
+
 /// Compare a FunctionExpr with a DeclareFunctionStmt for equivalence.
 ///
 /// This is used by `get_shared_function_reference` to check if an equivalent
@@ -745,36 +814,15 @@ fn fn_decl_is_equivalent(func: &FunctionExpr<'_>, decl: &DeclareFunctionStmt<'_>
     if func.statements.len() != decl.statements.len() {
         return false;
     }
-    // Compare statements using the output AST's statement comparison
-    func.statements.iter().zip(decl.statements.iter()).all(|(x, y)| output_stmt_is_equivalent(x, y))
-}
-
-/// Compare two output statements for equivalence.
-///
-/// Simplified version for comparing function bodies. Handles the common
-/// cases of return statements and expression statements.
-fn output_stmt_is_equivalent(a: &OutputStatement<'_>, b: &OutputStatement<'_>) -> bool {
-    use crate::output::ast::OutputStatement as OS;
-
-    match (a, b) {
-        (OS::Return(ra), OS::Return(rb)) => ra.value.is_equivalent(&rb.value),
-        (OS::Expression(ea), OS::Expression(eb)) => ea.expr.is_equivalent(&eb.expr),
-        (OS::DeclareVar(da), OS::DeclareVar(db)) => {
-            da.name == db.name
-                && match (&da.value, &db.value) {
-                    (Some(va), Some(vb)) => va.is_equivalent(vb),
-                    (None, None) => true,
-                    _ => false,
-                }
-        }
-        _ => false,
-    }
+    func.statements.iter().zip(decl.statements.iter()).all(|(x, y)| statement_is_equivalent(x, y))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::output::ast::{ArrowFunctionBody, ArrowFunctionExpr, LiteralExpr, LiteralValue};
+    use crate::output::ast::{
+        ArrowFunctionBody, ArrowFunctionExpr, FnParam, LiteralExpr, LiteralValue,
+    };
 
     #[test]
     fn test_string_deduplication() {
@@ -905,5 +953,125 @@ mod tests {
         assert_eq!(name(&first), "Cmp_Defer_1_DepsFn");
         assert_eq!(name(&second), "Cmp_Defer_3_DepsFn");
         assert_eq!(pool.next_name_index(), 2);
+    }
+
+    /// `(v) => { return v ? <value> : [v]; }`, or the same as a function `name`.
+    fn function<'a>(
+        allocator: &'a Allocator,
+        name: Option<&'static str>,
+        value: f64,
+    ) -> OutputExpression<'a> {
+        use crate::output::ast::{
+            ConditionalExpr, FunctionExpr, LiteralArrayExpr, ReturnStatement,
+        };
+
+        let read = || {
+            let variable = ReadVarExpr { name: Ident::from("v"), source_span: None };
+            OutputExpression::ReadVar(Box::new_in(variable, &allocator))
+        };
+        let value = OutputExpression::Literal(Box::new_in(
+            LiteralExpr { value: LiteralValue::Number(value), source_span: None },
+            &allocator,
+        ));
+        let array = OutputExpression::LiteralArray(Box::new_in(
+            LiteralArrayExpr {
+                entries: Vec::from_iter_in([read()], &allocator),
+                source_span: None,
+            },
+            &allocator,
+        ));
+        let conditional = OutputExpression::Conditional(Box::new_in(
+            ConditionalExpr {
+                condition: Box::new_in(read(), &allocator),
+                true_case: Box::new_in(value, &allocator),
+                false_case: Some(Box::new_in(array, &allocator)),
+                source_span: None,
+            },
+            &allocator,
+        ));
+        let returned = ReturnStatement { value: conditional, source_span: None };
+        let statements = Vec::from_iter_in(
+            [OutputStatement::Return(Box::new_in(returned, &allocator))],
+            &allocator,
+        );
+        let params = Vec::from_iter_in([FnParam { name: Ident::from("v") }], &allocator);
+        match name {
+            Some(name) => OutputExpression::Function(Box::new_in(
+                FunctionExpr {
+                    name: Some(Ident::from(name)),
+                    params,
+                    statements,
+                    source_span: None,
+                },
+                &allocator,
+            )),
+            None => OutputExpression::ArrowFunction(Box::new_in(
+                ArrowFunctionExpr {
+                    params,
+                    body: ArrowFunctionBody::Statements(statements),
+                    source_span: None,
+                },
+                &allocator,
+            )),
+        }
+    }
+
+    #[test]
+    fn test_equivalent_functions_are_shared_across_pools() {
+        let allocator = &Allocator::default();
+        let mut pool = ConstantPool::new(allocator);
+        let mut seen = std::vec::Vec::new();
+        // `0` and `-0` are equivalent, and so is `NaN` to itself, as in the
+        // comparison of the constants. The name of a function does not count.
+        for (name, value) in [
+            (None, 0.0),
+            (None, 1.0),
+            (None, f64::NAN),
+            (Some("a"), 0.0),
+            (Some("a"), 1.0),
+            (None, -0.0),
+            (None, -f64::NAN),
+            (Some("b"), -0.0),
+            (Some("b"), 2.0),
+        ] {
+            // Each function in a pool of its own, as in a class each
+            let mut next = ConstantPool::with_starting_index(allocator, pool.next_name_index());
+            next.inherit_shared(pool.take_shared());
+            pool = next;
+            for _ in 0..2 {
+                let function = function(allocator, name, value);
+                let shared = pool.get_shared_function_reference(function, "_forTrack", true);
+                seen.push(read_var_name(&shared).unwrap().trim_start_matches("_forTrack"));
+            }
+        }
+        let ids: std::vec::Vec<_> = seen.chunks(2).map(|pair| [pair[0], pair[1]]).collect();
+        assert_eq!(ids, ["0", "1", "2", "3", "4", "0", "2", "3", "5"].map(|id| [id, id]));
+    }
+
+    #[test]
+    fn test_what_a_failed_class_pooled_is_forgotten() {
+        let allocator = Allocator::default();
+        let long = "x".repeat(POOL_INCLUSION_LENGTH_THRESHOLD_FOR_STRINGS);
+        let mut pool = ConstantPool::new(&allocator);
+        pool.unique_name("_forTrack", true);
+        let mut shared = pool.take_shared();
+
+        // One class fails, so the file keeps `shared`; the next one replaces it.
+        let mut failed = ConstantPool::new(&allocator);
+        failed.inherit_shared(shared.share());
+        assert_eq!(failed.unique_name("_forTrack", true).as_str(), "_forTrack1");
+        failed.get_const_literal(string(&allocator, &long), false);
+        drop(failed);
+
+        for expected in ["_forTrack1", "_forTrack2"] {
+            let mut pool = ConstantPool::new(&allocator);
+            pool.inherit_shared(shared.share());
+            assert_eq!(pool.unique_name("_forTrack", true).as_str(), expected);
+            shared = pool.take_shared();
+        }
+        let mut pool = ConstantPool::new(&allocator);
+        pool.inherit_shared(shared);
+        let first_use = pool.get_const_literal(string(&allocator, &long), false);
+        assert!(matches!(first_use, OutputExpression::Literal(_)));
     }
 }

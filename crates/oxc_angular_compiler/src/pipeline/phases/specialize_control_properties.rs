@@ -16,7 +16,10 @@
 //! Reification emits `ɵɵcontrolCreate()` / `ɵɵcontrol()` for these ops.
 //!
 //! Version differences (see `AngularVersion` predicates):
-//!   - `< v21.2`: no control instructions at all.
+//!   - before v21.0.0-next.7: no control instructions at all.
+//!   - until v21.2.0-next.1: Angular has no such phase. `specializeBindings`
+//!     makes a `Control` op of the property binding, and ingest adds the
+//!     `ControlCreateOp`, which `replace_control_bindings` does here.
 //!   - `v21.2`–`v22.1.7`: `ɵɵcontrolCreate()` is anchored after the *last*
 //!     create op for the target (`ElementEnd`/`ContainerEnd`/`Template` count),
 //!     so it lands just after the element ends.
@@ -32,12 +35,15 @@ use std::ptr::NonNull;
 
 use oxc_span::Span;
 use oxc_str::Ident;
+use rustc_hash::FxHashMap;
 
 use crate::ast::r3::SecurityContext;
-use crate::ir::enums::OpKind;
+use crate::component::LegacyControls;
+use crate::ir::enums::{BindingKind, OpKind};
 use crate::ir::list::{CreateOpList, UpdateOpList};
 use crate::ir::ops::{
-    ControlCreateOp, ControlOp, CreateOp, CreateOpBase, Op, UpdateOp, UpdateOpBase, XrefId,
+    ControlArguments, ControlCreateOp, ControlOp, CreateOp, CreateOpBase, Op, UpdateOp,
+    UpdateOpBase, XrefId,
 };
 use crate::pipeline::compilation::ComponentCompilationJob;
 
@@ -47,7 +53,6 @@ use super::binding_specialization::create_placeholder_expression;
 ///
 /// Corresponds to Angular's `specializeControlProperties` (template jobs only).
 pub fn specialize_control_properties(job: &mut ComponentCompilationJob<'_>) {
-    // Control instructions (`formField` controls) were introduced in v21.2.
     let Some(version) = job.angular_version else {
         // Unknown target: behave like the latest Angular.
         let extended = true;
@@ -55,6 +60,12 @@ pub fn specialize_control_properties(job: &mut ComponentCompilationJob<'_>) {
         run_job(job, extended, first_anchor);
         return;
     };
+    if let Some(legacy) = version.legacy_control_instructions() {
+        let allocator = job.allocator;
+        for view in job.all_views_mut() {
+            replace_control_bindings(&mut view.create, &mut view.update, allocator, legacy);
+        }
+    }
     if !version.supports_control_instructions() {
         return;
     }
@@ -67,6 +78,65 @@ fn run_job(job: &mut ComponentCompilationJob<'_>, extended: bool, first_anchor: 
     let allocator = job.allocator;
     for view in job.all_views_mut() {
         process_view(&mut view.create, &mut view.update, allocator, extended, first_anchor);
+    }
+}
+
+/// The control bindings of Angular before v21.2.0-next.2.
+///
+/// Only an element gets a `ɵɵcontrolCreate()`, but the binding of an `ng-template` is a `Control`
+/// op too. Oxc deviation: Angular also made one of the animation `[@field]`, whose trigger it
+/// then set as a property of the element; it stays an animation here.
+fn replace_control_bindings<'a>(
+    create: &mut CreateOpList<'a>,
+    update: &mut UpdateOpList<'a>,
+    allocator: &'a oxc_allocator::Allocator,
+    legacy: LegacyControls,
+) {
+    let mut targets: Vec<(XrefId, Option<Span>)> = Vec::new();
+    for op in update.iter_mut() {
+        if let UpdateOp::Property(property) = op
+            && legacy.names.contains(&property.name.as_str())
+            && matches!(property.binding_kind, BindingKind::Property | BindingKind::Template)
+        {
+            if !targets.iter().any(|(target, _)| *target == property.target) {
+                targets.push((property.target, property.base.source_span));
+            }
+            let control = ControlOp {
+                base: std::mem::take(&mut property.base),
+                target: property.target,
+                name: property.name,
+                expression: std::mem::replace(
+                    &mut property.expression,
+                    create_placeholder_expression(allocator),
+                ),
+                security_context: property.security_context,
+                arguments: if legacy.passes_name {
+                    ControlArguments::ValueAndName
+                } else {
+                    ControlArguments::Value
+                },
+            };
+            *op = UpdateOp::Control(control);
+        }
+    }
+    if targets.is_empty() {
+        return;
+    }
+    // With `first_anchor`, no template is an anchor.
+    let starts = control_anchors(create, true);
+    let ends = legacy.create_after_end.then(|| control_anchors(create, false));
+    for (target, source_span) in targets {
+        let Some(start) = starts.get(&target) else { continue };
+        let anchor = ends.as_ref().and_then(|ends| ends.get(&target)).unwrap_or(start);
+        // SAFETY: `anchor` is a live node of `create`.
+        unsafe {
+            create.insert_after(
+                *anchor,
+                CreateOp::ControlCreate(ControlCreateOp {
+                    base: CreateOpBase { source_span, ..Default::default() },
+                }),
+            );
+        }
     }
 }
 
@@ -126,8 +196,12 @@ fn process_view<'a>(
         unsafe { update.remove(op_ptr) };
     }
 
+    if eligible.is_empty() {
+        return;
+    }
+    let anchors = control_anchors(create, first_anchor);
     for entry in eligible {
-        let Some(anchor) = find_control_anchor(create, entry.target, first_anchor) else {
+        let Some(&anchor) = anchors.get(&entry.target) else {
             // No valid anchor drops both instructions. On v22.1.8+ that
             // covers `ng-template` targets; on v21.2 upstream throws, and we
             // skip instead.
@@ -161,6 +235,7 @@ fn process_view<'a>(
                     name: entry.name,
                     expression: create_placeholder_expression(allocator),
                     security_context: entry.security_context,
+                    arguments: ControlArguments::None,
                 }),
             );
         }
@@ -226,33 +301,31 @@ fn eligible_entry<'a>(
     })
 }
 
-/// Finds the create-op anchor for `ɵɵcontrolCreate()`.
+/// The create-op anchor for `ɵɵcontrolCreate()` of each target.
 ///
 /// Through v22.1.7 upstream keeps the *last* relevant create op for the target
 /// (element/container ends and templates included). v22.1.8+ keeps the *first*
 /// and only accepts element/container starts (or their collapsed forms).
-fn find_control_anchor<'a>(
+fn control_anchors<'a>(
     create: &CreateOpList<'a>,
-    target: XrefId,
     first_anchor: bool,
-) -> Option<NonNull<CreateOp<'a>>> {
-    let mut last: Option<NonNull<CreateOp<'a>>> = None;
+) -> FxHashMap<XrefId, NonNull<CreateOp<'a>>> {
+    let mut anchors = FxHashMap::default();
     let mut ptr = create.head_ptr();
     while let Some(op_ptr) = ptr {
         // SAFETY: pointers come from a live op list and outlive this loop.
         let op = unsafe { op_ptr.as_ref() };
-        if let Some(xref) = anchor_xref(op, first_anchor)
-            && xref == target
-        {
+        if let Some(xref) = anchor_xref(op, first_anchor) {
             if first_anchor {
-                return Some(op_ptr);
+                anchors.entry(xref).or_insert(op_ptr);
+            } else {
+                anchors.insert(xref, op_ptr);
             }
-            last = Some(op_ptr);
         }
 
         ptr = op.next();
     }
-    last
+    anchors
 }
 
 /// Returns the xref of a create op that can anchor `ɵɵcontrolCreate()`,

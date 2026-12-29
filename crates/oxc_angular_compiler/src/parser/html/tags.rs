@@ -84,6 +84,9 @@ impl HtmlTagDefinition {
         if self.is_void {
             return true;
         }
+        if self.closed_by_children.is_empty() {
+            return false;
+        }
         let lower = name.to_lowercase();
         self.closed_by_children.iter().any(|&child| child == lower)
     }
@@ -282,6 +285,17 @@ pub fn get_html_tag_definition(tag_name: &str) -> HtmlTagDefinition {
         // Default: unknown tags get canSelfClose: true
         _ => default_tag_definition(),
     }
+}
+
+/// The tag definition of an element in `namespace` whose local name has `local_definition`.
+///
+/// Angular looks tag definitions up by the full name, and none is listed under a name with a
+/// namespace: `:svg:p` and `:svg:pre` have the default definition.
+pub(super) fn tag_definition(
+    namespace: Option<&str>,
+    local_definition: HtmlTagDefinition,
+) -> HtmlTagDefinition {
+    if namespace.is_some() { default_tag_definition() } else { local_definition }
 }
 
 /// Splits a name in `:namespace:name` format into namespace and local parts.

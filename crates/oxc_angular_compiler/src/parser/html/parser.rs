@@ -17,13 +17,17 @@ use crate::ast::html::{
     HtmlStartTagComment, HtmlText, InterpolatedToken, InterpolatedTokenType,
 };
 use crate::parser::expression::BindingParser;
-use crate::parser::{MAX_CALL_STACK_ERROR, depth_limit_reached, depth_limits};
+use crate::parser::{MAX_CALL_STACK_ERROR, TemplateSyntax, depth_limit_reached, depth_limits};
 use crate::transform::control_flow::is_else_if_pattern;
+use crate::util::lone_surrogate::push_joined;
 use crate::util::{ParseError, ParseLocation, ParseSourceFile, ParseSourceSpan};
 
 use super::entities::decode_entities_in_string;
 use super::lexer::{HtmlLexer, HtmlToken, HtmlTokenType};
-use super::tags::{get_html_tag_definition, is_void_element, split_ns_name};
+use super::tags::{
+    HtmlTagDefinition, get_html_tag_definition, is_void_element, merge_ns_and_name, split_ns_name,
+    tag_definition,
+};
 
 /// Result of parsing an HTML template.
 pub struct HtmlParseResult<'a> {
@@ -42,12 +46,24 @@ enum ContainerIndex {
     Element(usize),
 }
 
+/// What the tree builder reads of an open element, besides its node.
+struct OpenElement<'a> {
+    /// The namespace it passes down to the tags inside it, unless its name stops that
+    /// (`foreignObject`).
+    passes_down: Option<&'a str>,
+    /// The tag definition of its full name. A selectorless component has that of its host tag,
+    /// or none.
+    definition: Option<HtmlTagDefinition>,
+}
+
 /// HTML template parser.
 pub struct HtmlParser<'a> {
     /// The allocator.
     allocator: &'a Allocator,
     /// The source file for error reporting.
     source_file: Arc<ParseSourceFile>,
+    /// The syntax to read.
+    syntax: TemplateSyntax,
     /// The tokens.
     tokens: std::vec::Vec<HtmlToken>,
     /// Current token index.
@@ -65,9 +81,8 @@ pub struct HtmlParser<'a> {
     /// For each `ExpansionCaseExpStart` token index checked so far, the index of its
     /// matching `ExpansionCaseExpEnd` (see [`Self::collect_expansion_case`]).
     case_ends: FxHashMap<usize, usize>,
-    /// For each entry of `elements`, the namespace it passes down to the tags
-    /// inside it (see [`Self::inherited_prefix`]).
-    element_ns: std::vec::Vec<Option<&'a str>>,
+    /// For each entry of `elements`, what the tree builder reads of it while it is open.
+    open_elements: std::vec::Vec<OpenElement<'a>>,
     /// For each entry of `blocks`, the namespace the open elements around it pass
     /// down (a block passes it on as it is).
     block_ns: std::vec::Vec<Option<&'a str>>,
@@ -90,17 +105,53 @@ pub struct HtmlParser<'a> {
 impl<'a> HtmlParser<'a> {
     /// Creates a new parser.
     pub fn new(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, false, false, None, true, true, None)
+        Self::new_internal(
+            allocator,
+            source,
+            url,
+            false,
+            false,
+            None,
+            true,
+            true,
+            TemplateSyntax::LATEST,
+            None,
+            false,
+        )
     }
 
     /// Creates a new parser with selectorless mode enabled.
     pub fn with_selectorless(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, true, false, None, true, true, None)
+        Self::new_internal(
+            allocator,
+            source,
+            url,
+            true,
+            false,
+            None,
+            true,
+            true,
+            TemplateSyntax::LATEST,
+            None,
+            false,
+        )
     }
 
     /// Creates a new parser with expansion forms (ICU messages) enabled.
     pub fn with_expansion_forms(allocator: &'a Allocator, source: &'a str, url: &str) -> Self {
-        Self::new_internal(allocator, source, url, false, true, None, true, true, None)
+        Self::new_internal(
+            allocator,
+            source,
+            url,
+            false,
+            true,
+            None,
+            true,
+            true,
+            TemplateSyntax::LATEST,
+            None,
+            false,
+        )
     }
 
     /// Creates a new parser with expansion forms and leading trivia chars enabled.
@@ -119,7 +170,9 @@ impl<'a> HtmlParser<'a> {
             Some(leading_trivia_chars),
             true,
             true,
+            TemplateSyntax::LATEST,
             None,
+            false,
         )
     }
 
@@ -142,7 +195,9 @@ impl<'a> HtmlParser<'a> {
             options.leading_trivia_chars.clone(),
             options.enable_block_syntax,
             options.enable_let_syntax,
+            options.syntax,
             options.interpolation.as_ref().map(|(s, e)| (s.as_str(), e.as_str())),
+            options.i18n_normalize_line_endings_in_icus,
         )
     }
 
@@ -156,13 +211,17 @@ impl<'a> HtmlParser<'a> {
         leading_trivia_chars: Option<std::vec::Vec<char>>,
         tokenize_blocks: bool,
         tokenize_let: bool,
+        syntax: TemplateSyntax,
         interpolation: Option<(&str, &str)>,
+        normalize_icu_line_endings: bool,
     ) -> Self {
         let mut lexer = HtmlLexer::new(source)
+            .with_normalized_icu_line_endings(normalize_icu_line_endings)
             .with_selectorless(selectorless)
             .with_expansion_forms(expansion_forms)
             .with_blocks(tokenize_blocks)
-            .with_let(tokenize_let);
+            .with_let(tokenize_let)
+            .with_syntax(syntax);
 
         if let Some(chars) = leading_trivia_chars {
             lexer = lexer.with_leading_trivia_chars(chars);
@@ -194,6 +253,7 @@ impl<'a> HtmlParser<'a> {
         Self {
             allocator,
             source_file,
+            syntax,
             tokens: result.tokens,
             index: 0,
             errors,
@@ -202,7 +262,7 @@ impl<'a> HtmlParser<'a> {
             elements: std::vec::Vec::new(),
             container_stack: std::vec::Vec::new(),
             case_ends: FxHashMap::default(),
-            element_ns: std::vec::Vec::new(),
+            open_elements: std::vec::Vec::new(),
             block_ns: std::vec::Vec::new(),
             outer_depth: 0,
             max_depth: depth_limits().template,
@@ -265,19 +325,7 @@ impl<'a> HtmlParser<'a> {
             match container {
                 ContainerIndex::Block(idx) => {
                     // Convert block to node and add to parent
-                    let block = std::mem::replace(
-                        &mut self.blocks[idx],
-                        HtmlBlock {
-                            block_type: BlockType::If,
-                            name: Ident::from(""),
-                            parameters: Vec::new_in(&self.allocator),
-                            children: Vec::new_in(&self.allocator),
-                            span: Span::new(0, 0),
-                            name_span: Span::new(0, 0),
-                            start_span: Span::new(0, 0),
-                            end_span: None,
-                        },
-                    );
+                    let block = self.take_block(idx);
                     let node = HtmlNode::Block(Box::new_in(block, &self.allocator));
                     self.add_to_parent(node);
                 }
@@ -287,24 +335,7 @@ impl<'a> HtmlParser<'a> {
                     // We still recover by creating AST nodes for unclosed elements (below).
 
                     // Convert element to node and add to parent
-                    let element = std::mem::replace(
-                        &mut self.elements[idx],
-                        HtmlElement {
-                            name: Ident::from(""),
-                            component_prefix: None,
-                            component_tag_name: None,
-                            is_component: false,
-                            attrs: Vec::new_in(&self.allocator),
-                            directives: Vec::new_in(&self.allocator),
-                            comments: Vec::new_in(&self.allocator),
-                            children: Vec::new_in(&self.allocator),
-                            span: Span::new(0, 0),
-                            start_span: Span::new(0, 0),
-                            end_span: None,
-                            is_self_closing: false,
-                            is_void: false,
-                        },
-                    );
+                    let element = self.take_element(idx);
                     let node = HtmlNode::Element(Box::new_in(element, &self.allocator));
                     self.add_to_parent(node);
                 }
@@ -361,94 +392,114 @@ impl<'a> HtmlParser<'a> {
     fn push_block_container(&mut self, block: HtmlBlock<'a>) {
         self.check_depth(block.span.start);
         let idx = self.blocks.len();
-        self.block_ns.push(self.inherited_prefix(self.container_stack.len()));
+        self.block_ns.push(self.inherited_prefix());
         self.blocks.push(block);
         self.container_stack.push(ContainerIndex::Block(idx));
     }
 
     /// Pushes an element onto the container stack.
-    fn push_element_container(&mut self, element: HtmlElement<'a>) {
-        self.check_depth(element.span.start);
+    ///
+    /// As in Angular, that includes a void element, which the next text, comment,
+    /// block or tag closes (see [`Self::close_void_element`]).
+    fn push_element_container(&mut self, element: HtmlElement<'a>, open: OpenElement<'a>) {
+        if !element.is_void {
+            self.check_depth(element.span.start);
+        }
         let idx = self.elements.len();
-        // The namespace this element passes down: its own prefix or implicit one,
-        // or the one it took from its parent, unless it stops inheritance.
-        let (prefix, local_name) = if element.is_component {
-            (
-                element.component_prefix.as_ref().map(Ident::as_str),
-                element.component_tag_name.as_ref().map_or("ng-component", Ident::as_str),
-            )
-        } else {
-            split_ns_name(element.name.as_str())
-        };
-        let tag_def = get_html_tag_definition(local_name);
-        let passes_down = if tag_def.prevent_namespace_inheritance {
-            None
-        } else {
-            prefix
-                .or(tag_def.implicit_namespace_prefix)
-                .or_else(|| self.inherited_prefix(self.container_stack.len()))
-        };
         self.elements.push(element);
-        self.element_ns.push(passes_down);
+        self.open_elements.push(open);
         self.container_stack.push(ContainerIndex::Element(idx));
     }
 
-    /// Whether a tag without a prefix inside the open elements takes a namespace from them, as
-    /// Angular's `_getElementFullName` names it: `<area>` in `<svg>` is `:svg:area`. The closest
-    /// element (blocks are skipped) passes down its own prefix or implicit one, or the one it took
-    /// from its own parent, unless it stops inheritance (`foreignObject`). A selectorless component
-    /// passes down its host tag (`<MyComp:foreignObject>`, `ng-component` without one), as
-    /// `_getPrefix` reads a component's `tagName`.
-    fn inherits_namespace(&self) -> bool {
-        self.inherited_prefix(self.container_stack.len()).is_some()
+    /// Takes the element at `elements[idx]` out, to add it to its parent.
+    fn take_element(&mut self, idx: usize) -> HtmlElement<'a> {
+        std::mem::replace(
+            &mut self.elements[idx],
+            HtmlElement {
+                name: Ident::from(""),
+                namespace: None,
+                component_prefix: None,
+                component_tag_name: None,
+                is_component: false,
+                attrs: Vec::new_in(&self.allocator),
+                directives: Vec::new_in(&self.allocator),
+                comments: Vec::new_in(&self.allocator),
+                children: Vec::new_in(&self.allocator),
+                span: Span::new(0, 0),
+                start_span: Span::new(0, 0),
+                end_span: None,
+                is_self_closing: false,
+                is_void: false,
+            },
+        )
     }
 
-    /// The namespace a tag without a prefix takes from the open elements in
-    /// `container_stack[..depth]` (see [`Self::inherits_namespace`]).
+    /// Takes the block at `blocks[idx]` out, to add it to its parent.
+    fn take_block(&mut self, idx: usize) -> HtmlBlock<'a> {
+        std::mem::replace(
+            &mut self.blocks[idx],
+            HtmlBlock {
+                block_type: BlockType::If,
+                name: Ident::from(""),
+                parameters: Vec::new_in(&self.allocator),
+                children: Vec::new_in(&self.allocator),
+                span: Span::new(0, 0),
+                name_span: Span::new(0, 0),
+                start_span: Span::new(0, 0),
+                end_span: None,
+            },
+        )
+    }
+
+    /// The namespace a tag without a prefix takes from the element it is in, as Angular's
+    /// `_getPrefix`: `<area>` in `<svg>` is `:svg:area`.
     ///
-    /// Each container stores what it passes down when it is pushed, so this reads
-    /// the innermost one only (Angular's `_getClosestElementLikeParent` skips the
-    /// blocks, which pass the namespace on as it is).
-    fn inherited_prefix(&self, depth: usize) -> Option<&'a str> {
-        match depth.checked_sub(1).map(|top| self.container_stack[top])? {
-            ContainerIndex::Element(idx) => self.element_ns[idx],
+    /// Each container stores what it passes down when it is pushed, so this reads the innermost
+    /// one only (Angular's `_getClosestElementLikeParent` skips the blocks, which pass the
+    /// namespace on as it is).
+    fn inherited_prefix(&self) -> Option<&'a str> {
+        match *self.container_stack.last()? {
+            ContainerIndex::Element(idx) => self.open_elements[idx].passes_down,
             ContainerIndex::Block(idx) => self.block_ns[idx],
         }
     }
 
-    /// The name Angular's `_getElementFullName` gives a tag here (`:svg:svg` for
-    /// `svg`), which its error messages use.
-    fn angular_full_name(&self, prefix: &str, local_name: &str) -> String {
-        let prefix = if prefix.is_empty() {
-            get_html_tag_definition(local_name)
-                .implicit_namespace_prefix
-                .or_else(|| self.inherited_prefix(self.container_stack.len()))
-                .unwrap_or("")
-        } else {
-            prefix
-        };
-        if prefix.is_empty() { local_name.to_string() } else { format!(":{prefix}:{local_name}") }
-    }
-
-    /// The name Angular gives the open element at `container_stack[depth]`.
-    fn open_element_full_name(&self, depth: usize, idx: usize) -> String {
-        let element = &self.elements[idx];
-        let name = element.name.as_str();
-        if element.is_component || name.starts_with(':') {
-            return name.to_string();
+    /// The innermost container, if it is an element: its index in `elements`.
+    fn top_element(&self) -> Option<usize> {
+        match *self.container_stack.last()? {
+            ContainerIndex::Element(idx) => Some(idx),
+            ContainerIndex::Block(_) => None,
         }
-        let prefix = get_html_tag_definition(name)
-            .implicit_namespace_prefix
-            .or_else(|| self.inherited_prefix(depth))
-            .unwrap_or("");
-        if prefix.is_empty() { name.to_string() } else { format!(":{prefix}:{name}") }
     }
 
-    /// Whether a void name is an HTML void element here: not in a namespace, by its own prefix or
-    /// one it inherits (`<area>` in `<svg>` is `:svg:area`, which has children and an end tag).
-    /// Void names have no implicit namespace.
-    fn is_html_void(&self, local_name: &str, has_prefix: bool) -> bool {
-        get_html_tag_definition(local_name).is_void && !has_prefix && !self.inherits_namespace()
+    /// Closes the innermost container, an element without an end tag.
+    fn pop_top_element(&mut self, idx: usize) {
+        self.container_stack.pop();
+        let element = self.take_element(idx);
+        self.add_to_parent(HtmlNode::Element(Box::new_in(element, &self.allocator)));
+    }
+
+    /// Angular's `_closeVoidElement`: text, a comment, CDATA, a block or a `@let` closes the void
+    /// element before it. An ICU does not, so that it becomes a child of the void element.
+    fn close_void_element(&mut self) {
+        if let Some(idx) = self.top_element()
+            && self.open_elements[idx].definition.as_ref().is_some_and(|def| def.is_void)
+        {
+            self.pop_top_element(idx);
+        }
+    }
+
+    /// Closes the innermost element when a start tag has an implied end tag for it, as Angular's
+    /// `_pushContainer`: one element only, even if the next one could be closed too. `namespace`
+    /// and `local_name` make the full name of the tag (`:svg:p`); no tag definition lists a name
+    /// with a namespace, but any name closes a void element.
+    fn close_parent_by_child(&mut self, namespace: Option<&str>, local_name: &str) {
+        if let Some(idx) = self.top_element()
+            && let Some(def) = &self.open_elements[idx].definition
+            && (def.is_void || (namespace.is_none() && def.is_closed_by_child(local_name)))
+        {
+            self.pop_top_element(idx);
+        }
     }
 
     /// Pops the innermost block from the container stack and returns it as an
@@ -462,19 +513,7 @@ impl<'a> HtmlParser<'a> {
                 // Remove from stack
                 self.container_stack.pop();
                 // Get the block and update its end span
-                let mut block = std::mem::replace(
-                    &mut self.blocks[idx],
-                    HtmlBlock {
-                        block_type: BlockType::If,
-                        name: Ident::from(""),
-                        parameters: Vec::new_in(&self.allocator),
-                        children: Vec::new_in(&self.allocator),
-                        span: Span::new(0, 0),
-                        name_span: Span::new(0, 0),
-                        start_span: Span::new(0, 0),
-                        end_span: None,
-                    },
-                );
+                let mut block = self.take_block(idx);
                 if let Some(es) = end_span {
                     block.end_span = Some(es);
                     block.span = Span::new(block.span.start, es.end);
@@ -506,32 +545,12 @@ impl<'a> HtmlParser<'a> {
                     // be implicitly closed silently. Anything else means this end tag is
                     // jumping past a still-open element, which is what Angular's reference
                     // parser flags via `unexpectedCloseTagDetected`.
-                    // An open element with a void name is in a namespace (an HTML void element
-                    // is never pushed), so Angular gives it the default definition.
-                    let elem_name = self.elements[idx].name.as_str().to_lowercase();
-                    let tag_def = get_html_tag_definition(&elem_name);
-                    if !tag_def.closed_by_parent || tag_def.is_void {
+                    let definition = &self.open_elements[idx].definition;
+                    if !definition.as_ref().is_some_and(|def| def.closed_by_parent) {
                         unexpected_close_detected = true;
                     }
                     // Get the element without end_span (implicitly closed)
-                    let element = std::mem::replace(
-                        &mut self.elements[idx],
-                        HtmlElement {
-                            name: Ident::from(""),
-                            component_prefix: None,
-                            component_tag_name: None,
-                            is_component: false,
-                            attrs: Vec::new_in(&self.allocator),
-                            directives: Vec::new_in(&self.allocator),
-                            comments: Vec::new_in(&self.allocator),
-                            children: Vec::new_in(&self.allocator),
-                            span: Span::new(0, 0),
-                            start_span: Span::new(0, 0),
-                            end_span: None,
-                            is_self_closing: false,
-                            is_void: false,
-                        },
-                    );
+                    let element = self.take_element(idx);
                     // Add to the next parent on the stack (which is now the matching element)
                     self.add_to_parent(HtmlNode::Element(Box::new_in(element, &self.allocator)));
                 }
@@ -539,19 +558,7 @@ impl<'a> HtmlParser<'a> {
                     // Blocks are never implicitly closed by a parent end tag.
                     unexpected_close_detected = true;
                     // Close blocks too (implicitly)
-                    let block = std::mem::replace(
-                        &mut self.blocks[idx],
-                        HtmlBlock {
-                            block_type: BlockType::If,
-                            name: Ident::from(""),
-                            parameters: Vec::new_in(&self.allocator),
-                            children: Vec::new_in(&self.allocator),
-                            span: Span::new(0, 0),
-                            name_span: Span::new(0, 0),
-                            start_span: Span::new(0, 0),
-                            end_span: None,
-                        },
-                    );
+                    let block = self.take_block(idx);
                     self.add_to_parent(HtmlNode::Block(Box::new_in(block, &self.allocator)));
                 }
             }
@@ -560,37 +567,28 @@ impl<'a> HtmlParser<'a> {
         unexpected_close_detected
     }
 
-    /// Pops an element from the container stack matching the given tag name.
+    /// Closes the innermost open element that `is_match` accepts, at the end tag `end_span`.
     /// If there are unclosed elements above the matching one, they are implicitly closed first.
     ///
-    /// Returns the closed element node along with a boolean flag indicating whether any
+    /// Mirrors Angular's `_popContainer`: returns false if no element matches, or if an
     /// implicitly-closed container above the matching one required an explicit end tag
-    /// (i.e. its tag definition does not have `closed_by_parent`, or it was a block).
-    /// Mirrors Angular's `_popContainer`, which surfaces this as an "Unexpected closing
-    /// tag" diagnostic on the closing tag itself.
+    /// (i.e. its tag definition does not have `closed_by_parent`, or it was a block). Both are
+    /// an "Unexpected closing tag" diagnostic on the closing tag itself.
     fn pop_element_container(
         &mut self,
-        tag_name: &str,
-        end_span: Option<Span>,
-    ) -> (Option<HtmlNode<'a>>, bool) {
+        is_match: impl Fn(&HtmlElement<'a>) -> bool,
+        end_span: Span,
+    ) -> bool {
         // Find the matching element in the stack and its element index
-        let mut match_stack_idx = None;
-        let mut match_elem_idx = None;
-        for i in (0..self.container_stack.len()).rev() {
-            if let ContainerIndex::Element(idx) = self.container_stack[i]
-                && self.elements[idx].name.as_str() == tag_name
-            {
-                match_stack_idx = Some(i);
-                match_elem_idx = Some(idx);
-                break;
-            }
-        }
-
-        let Some(match_stack_idx) = match_stack_idx else {
-            return (None, false);
-        };
-        let Some(match_elem_idx) = match_elem_idx else {
-            return (None, false);
+        let found =
+            self.container_stack.iter().enumerate().rev().find_map(
+                |(i, container)| match *container {
+                    ContainerIndex::Element(idx) if is_match(&self.elements[idx]) => Some((i, idx)),
+                    _ => None,
+                },
+            );
+        let Some((match_stack_idx, match_elem_idx)) = found else {
+            return false;
         };
 
         let unexpected_close_detected = self.close_containers_above(match_stack_idx);
@@ -599,61 +597,11 @@ impl<'a> HtmlParser<'a> {
         self.container_stack.pop();
 
         // Get the element and update its end span
-        let mut element = std::mem::replace(
-            &mut self.elements[match_elem_idx],
-            HtmlElement {
-                name: Ident::from(""),
-                component_prefix: None,
-                component_tag_name: None,
-                is_component: false,
-                attrs: Vec::new_in(&self.allocator),
-                directives: Vec::new_in(&self.allocator),
-                comments: Vec::new_in(&self.allocator),
-                children: Vec::new_in(&self.allocator),
-                span: Span::new(0, 0),
-                start_span: Span::new(0, 0),
-                end_span: None,
-                is_self_closing: false,
-                is_void: false,
-            },
-        );
-        if let Some(es) = end_span {
-            element.end_span = Some(es);
-            element.span = Span::new(element.span.start, es.end);
-        }
-        (Some(HtmlNode::Element(Box::new_in(element, &self.allocator))), unexpected_close_detected)
-    }
-
-    /// Auto-closes elements that have optional end tags based on HTML5 rules.
-    /// Called when a new element is about to be opened.
-    fn auto_close_element_if_needed(&mut self, new_tag: &str) {
-        // Keep closing elements while the current one should be auto-closed
-        loop {
-            // The name as written: tag definitions are looked up case-insensitively, but
-            // the element is found again by its own name, which keeps its case (`<LI>`).
-            let current_tag = if let Some(&container_idx) = self.container_stack.last() {
-                if let ContainerIndex::Element(elem_idx) = container_idx {
-                    self.elements[elem_idx].name.to_string()
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            };
-
-            if should_auto_close(&current_tag, new_tag) {
-                // Pop the current element and add it to its parent. Implicit auto-close
-                // from a new opening tag never produces an "unexpected close" diagnostic
-                // because the loop pops the top element on each iteration — there are no
-                // skipped containers above the match.
-                let (node, _) = self.pop_element_container(&current_tag, None);
-                if let Some(node) = node {
-                    self.add_to_parent(node);
-                }
-            } else {
-                break;
-            }
-        }
+        let mut element = self.take_element(match_elem_idx);
+        element.end_span = Some(end_span);
+        element.span = Span::new(element.span.start, end_span.end);
+        self.add_to_parent(HtmlNode::Element(Box::new_in(element, &self.allocator)));
+        !unexpected_close_detected
     }
 
     // ========================================================================
@@ -693,7 +641,9 @@ impl<'a> HtmlParser<'a> {
         let Some(token) = self.peek() else { return };
 
         match token.token_type {
-            HtmlTokenType::TagOpenStart | HtmlTokenType::ComponentOpenStart => {
+            HtmlTokenType::TagOpenStart
+            | HtmlTokenType::ComponentOpenStart
+            | HtmlTokenType::IncompleteComponentOpen => {
                 self.consume_element_start();
             }
             HtmlTokenType::TagClose | HtmlTokenType::ComponentClose => {
@@ -705,43 +655,52 @@ impl<'a> HtmlParser<'a> {
             | HtmlTokenType::Interpolation
             | HtmlTokenType::EscapableRawText
             | HtmlTokenType::RawText => {
+                self.close_void_element();
                 // All text-like tokens are merged into a single text node
                 if let Some(node) = self.consume_text() {
                     self.add_to_parent(node);
                 }
             }
             HtmlTokenType::CommentStart => {
+                self.close_void_element();
                 if let Some(node) = self.parse_comment() {
                     self.add_to_parent(node);
                 }
             }
             HtmlTokenType::CdataStart => {
+                self.close_void_element();
                 // CDATA sections become text nodes
                 if let Some(node) = self.parse_cdata() {
                     self.add_to_parent(node);
                 }
             }
             HtmlTokenType::BlockOpenStart => {
+                self.close_void_element();
                 let block = self.read_block_open();
                 self.push_block_container(block);
             }
             HtmlTokenType::IncompleteBlockOpen => {
+                self.close_void_element();
                 self.consume_incomplete_block();
             }
             HtmlTokenType::BlockClose => {
+                self.close_void_element();
                 self.consume_block_close();
             }
             HtmlTokenType::LetStart => {
+                self.close_void_element();
                 if let Some(node) = self.parse_let_declaration() {
                     self.add_to_parent(node);
                 }
             }
             HtmlTokenType::IncompleteLet => {
+                self.close_void_element();
                 if let Some(node) = self.parse_incomplete_let_declaration() {
                     self.add_to_parent(node);
                 }
             }
             HtmlTokenType::ExpansionFormStart => {
+                // Does not close a void element before it, as in Angular.
                 if let Some(node) = self.parse_expansion() {
                     self.add_to_parent(node);
                 }
@@ -756,11 +715,7 @@ impl<'a> HtmlParser<'a> {
                 }
             }
             _ => {
-                // Skip unknown tokens. Known gap: `IncompleteComponentOpen`
-                // (selectorless mode) reaches this arm and is dropped silently;
-                // upstream routes it through `_consumeComponentStartTag` and
-                // reports `Opening tag "<name>" not terminated.` Pre-existing,
-                // outside this PR's scope.
+                // Skip unknown tokens.
                 self.advance();
             }
         }
@@ -773,52 +728,43 @@ impl<'a> HtmlParser<'a> {
         };
         let start = start_token.start;
         let start_token_end = start_token.end;
-        let is_component = start_token.token_type == HtmlTokenType::ComponentOpenStart;
+        let is_component = matches!(
+            start_token.token_type,
+            HtmlTokenType::ComponentOpenStart | HtmlTokenType::IncompleteComponentOpen
+        );
         // A start tag the lexer could not finish (`<div a`): Angular's
         // `_consumeElementStartTag` still reads its attributes, adds the element without
         // children and reports it.
-        let is_incomplete = start_token.token_type == HtmlTokenType::IncompleteTagOpen;
+        let is_incomplete = matches!(
+            start_token.token_type,
+            HtmlTokenType::IncompleteTagOpen | HtmlTokenType::IncompleteComponentOpen
+        );
         // TagOpenStart has parts [prefix, name]
         // ComponentOpenStart has parts [component_name, prefix, tag_name]
-        let (tag_name, local_name, has_ns_prefix, component_prefix, component_tag_name) =
-            if is_component {
-                // For components, extract all three parts:
-                // parts[0] = component_name, parts[1] = prefix, parts[2] = tag_name
-                let component_name = start_token.parts.first().cloned().unwrap_or_default();
-                let prefix = start_token.parts.get(1).cloned().unwrap_or_default();
-                let raw_tag_name = start_token.parts.get(2).cloned().unwrap_or_default();
-
-                // Store prefix and tag_name for HtmlElement
-                let prefix_opt = if prefix.is_empty() { None } else { Some(prefix.clone()) };
-                let tag_opt =
-                    if raw_tag_name.is_empty() { None } else { Some(raw_tag_name.clone()) };
-
-                (component_name.clone(), component_name, false, prefix_opt, tag_opt)
-            } else {
-                // For regular tags, include the namespace prefix if present
-                // Angular uses :prefix:name format for namespaced elements
-                let prefix = start_token.prefix();
-                let name = start_token.name();
-                let has_prefix = !prefix.is_empty();
-                let full_name =
-                    if has_prefix { format!(":{}:{}", prefix, name) } else { name.to_string() };
-                (full_name, name.to_string(), has_prefix, None, None)
-            };
-        let incomplete_message = if is_incomplete {
-            let prefix = if has_ns_prefix { split_ns_name(&tag_name).0.unwrap_or("") } else { "" };
-            Some(format!(
-                "Opening tag \"{}\" not terminated.",
-                self.angular_full_name(prefix, &local_name)
-            ))
-        } else {
-            None
-        };
-
-        // Check if we need to auto-close the current element (HTML5 optional end tags)
-        self.auto_close_element_if_needed(&tag_name);
+        let mut parts = start_token.parts.clone().into_iter();
+        let component_name =
+            if is_component { parts.next().unwrap_or_default() } else { String::new() };
+        let prefix = parts.next().unwrap_or_default();
+        let local_name = parts.next().unwrap_or_default();
 
         // Parse attributes and directives
         let (attrs, directives, comments) = self.parse_attributes_and_directives();
+
+        let prefix = (!prefix.is_empty()).then(|| Ident::from_in(prefix, self.allocator));
+        let local_definition = get_html_tag_definition(&local_name);
+        // The namespace of the element, or of the host tag of a component, as Angular's `_getPrefix`: its own
+        // prefix, or the one its name implies (`svg`), or the one it takes from the element it is in.
+        let namespace = prefix
+            .as_ref()
+            .map(Ident::as_str)
+            .or(local_definition.implicit_namespace_prefix)
+            .or_else(|| self.inherited_prefix());
+        // Angular gives a component without a host tag no tag definition.
+        let has_tag_name = !is_component || namespace.is_some() || !local_name.is_empty();
+        let passes_down =
+            if local_definition.prevent_namespace_inheritance { None } else { namespace };
+        let definition = has_tag_name.then(|| tag_definition(namespace, local_definition));
+        let is_void = !is_component && definition.as_ref().is_some_and(|def| def.is_void);
 
         // Check for self-closing (/>) or regular close (>)
         // Track the end position of the consumed closing token
@@ -829,16 +775,13 @@ impl<'a> HtmlParser<'a> {
                 let end_pos = token.end;
                 self.advance();
 
-                // Validate self-closing: only void, custom, and foreign elements can be self-closed
-                // Foreign elements include those with explicit namespace prefix (e.g., svg:rect),
-                // with implicit namespace prefix (e.g., <svg> has implicitNamespacePrefix='svg'),
-                // or one taken from the element they are in (`<div/>` in `<svg>` is `:svg:div`).
-                // Angular checks element tags only: a component tag is never reported.
-                let tag_def = get_html_tag_definition(&local_name);
-                let is_foreign = has_ns_prefix
-                    || tag_def.implicit_namespace_prefix.is_some()
-                    || self.inherits_namespace();
-                if !(is_component || tag_def.can_self_close || is_foreign || tag_def.is_void) {
+                // Validate self-closing: only void, custom, and foreign elements (those in a
+                // namespace) can be self-closed. Angular checks element tags only: a component
+                // tag is never reported.
+                if !is_component
+                    && namespace.is_none()
+                    && definition.as_ref().is_some_and(|def| !def.can_self_close && !def.is_void)
+                {
                     let err = self.make_span_error(
                         start,
                         start_token_end,
@@ -858,6 +801,11 @@ impl<'a> HtmlParser<'a> {
                 self.advance();
                 (false, Some(end_pos))
             } else {
+                // Angular's `_consumeComponentStartTag` takes one token here whatever it is,
+                // which for an unterminated tag is the first one after it.
+                if is_component && !self.at_end() {
+                    self.advance();
+                }
                 (false, None)
             }
         } else {
@@ -874,17 +822,25 @@ impl<'a> HtmlParser<'a> {
         // For self-closing elements, end_span equals start_span
         // For void elements or regular elements, end_span is set later or stays None
         let end_span = if is_self_closing { Some(start_span) } else { None };
-        let is_void = self.is_html_void(&local_name, has_ns_prefix);
 
-        if let Some(message) = incomplete_message {
-            let err = self.make_span_error(start, end, message);
-            self.errors.push(err);
-        }
+        // For regular tags, the name includes the namespace prefix if it is written
+        // Angular uses :prefix:name format for namespaced elements
+        let name = if is_component {
+            Ident::from_in(component_name, self.allocator)
+        } else {
+            match &prefix {
+                Some(prefix) => Ident::from_in(format!(":{prefix}:{local_name}"), self.allocator),
+                None => Ident::from_in(local_name.as_str(), self.allocator),
+            }
+        };
+        let component_tag_name = (is_component && !local_name.is_empty())
+            .then(|| Ident::from_in(local_name.as_str(), self.allocator));
 
         let element = HtmlElement {
-            name: Ident::from_in(tag_name.clone(), &self.allocator),
-            component_prefix: component_prefix.map(|p| Ident::from_in(p, &self.allocator)),
-            component_tag_name: component_tag_name.map(|t| Ident::from_in(t, &self.allocator)),
+            name,
+            namespace: namespace.map(Ident::from),
+            component_prefix: if is_component { prefix } else { None },
+            component_tag_name,
             is_component,
             attrs,
             directives,
@@ -897,85 +853,93 @@ impl<'a> HtmlParser<'a> {
             is_void,
         };
 
-        if is_self_closing || is_void || is_incomplete {
+        if is_incomplete {
+            let message = format!("Opening tag \"{}\" not terminated.", element.full_name());
+            let err = self.make_span_error(start, end, message);
+            self.errors.push(err);
+        }
+
+        // An element (an optional end tag, or a void element) may end where the new one starts
+        if has_tag_name {
+            self.close_parent_by_child(namespace, &local_name);
+        }
+
+        if is_self_closing || is_incomplete {
             // Self-closing elements are complete immediately
             self.add_to_parent(HtmlNode::Element(Box::new_in(element, &self.allocator)));
         } else {
             // Push onto container stack for child parsing
-            self.push_element_container(element);
+            self.push_element_container(element, OpenElement { passes_down, definition });
         }
     }
 
-    /// Consumes an element end tag and pops the matching element from the stack.
+    /// Consumes an element end tag and closes the matching element.
     fn consume_element_end(&mut self) {
         let Some(token) = self.advance() else {
             return; // No token to consume
         };
         let start = token.start;
         let end = token.end;
+        let end_span = Span::new(start, end);
         // TagClose has parts [prefix, name]
         // ComponentClose has parts [component_name, prefix, tag_name]
         let is_component = token.token_type == HtmlTokenType::ComponentClose;
-        let (tag_name, local_name) = if is_component {
-            let name = token.value().to_string();
-            (name.clone(), name)
-        } else {
-            // For regular tags, include the namespace prefix if present
-            // Angular uses :prefix:name format for namespaced elements
-            let prefix = token.prefix();
-            let name = token.name().to_string();
-            let full_name =
-                if prefix.is_empty() { name.clone() } else { format!(":{prefix}:{name}") };
-            (full_name, name)
-        };
-        // The namespace Angular's `_getElementFullName` gives a tag without a prefix
-        // here, read before the pop changes the open elements. The message itself is
-        // built only for an error.
-        let message_prefix = if is_component || tag_name.starts_with(':') {
-            None
-        } else {
-            get_html_tag_definition(&local_name)
-                .implicit_namespace_prefix
-                .or_else(|| self.inherited_prefix(self.container_stack.len()))
-        };
-        let end_span = self.make_span(start, end);
+        let mut parts = token.parts.clone().into_iter();
+        let component_name =
+            if is_component { parts.next().unwrap_or_default() } else { String::new() };
+        let prefix = parts.next().unwrap_or_default();
+        let local_name = parts.next().unwrap_or_default();
 
-        // Void elements don't have end tags. The open elements pass their namespace down, as to
-        // the start tag.
-        if self.is_html_void(&local_name, tag_name.starts_with(':')) {
-            let err = self.make_span_error(
-                start,
-                end,
-                format!("Void elements do not have end tags \"{}\"", local_name),
+        // The end tag gets its namespace as a start tag there would, so `</rect>` closes
+        // `<svg:rect>`, which passes its namespace down to the end tag inside it.
+        let local_definition = get_html_tag_definition(&local_name);
+        let namespace = Some(prefix.as_str())
+            .filter(|prefix| !prefix.is_empty())
+            .or(local_definition.implicit_namespace_prefix)
+            .or_else(|| self.inherited_prefix());
+
+        if is_component {
+            let tag_name = Some(local_name.as_str()).filter(|name| !name.is_empty());
+            let full_name = component_full_name(&component_name, namespace, tag_name);
+            let closed = self.pop_element_container(
+                |element| element.is_component && element.full_name() == full_name,
+                end_span,
             );
-            self.errors.push(err);
+            if !closed {
+                let suggestion = self
+                    .top_element()
+                    .map(|idx| &self.elements[idx])
+                    .filter(|top| top.is_component && top.name.as_str() == component_name.as_str());
+                let suffix = match suggestion {
+                    Some(top) => format!(", did you mean \"{}\"?", top.full_name()),
+                    None => ". It may happen when the tag has already been closed by another tag."
+                        .to_string(),
+                };
+                let msg = format!("Unexpected closing tag \"{full_name}\"{suffix}");
+                self.errors.push(self.make_span_error(start, end, msg));
+            }
             return;
         }
-        let unexpected_message = || {
-            let name = match message_prefix {
-                Some(prefix) => format!(":{prefix}:{local_name}"),
-                None => tag_name.clone(),
-            };
-            format!(
-                "Unexpected closing tag \"{name}\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags"
-            )
-        };
 
-        // Pop the matching element from the stack
-        let (node, unexpected_close) = self.pop_element_container(&tag_name, Some(end_span));
-        if let Some(node) = node {
-            if unexpected_close {
-                // Matching open tag exists, but at least one still-open container above it
-                // had to be implicitly closed. Mirrors Angular's reference parser, which
-                // attaches the diagnostic to the closing tag itself.
-                let err = self.make_span_error(start, end, unexpected_message());
-                self.errors.push(err);
-            }
-            self.add_to_parent(node);
-        } else {
-            // No matching element - report error for stray closing tag
-            let err = self.make_span_error(start, end, unexpected_message());
-            self.errors.push(err);
+        if namespace.is_none() && local_definition.is_void {
+            let msg = format!("Void elements do not have end tags \"{local_name}\"");
+            self.errors.push(self.make_span_error(start, end, msg));
+            return;
+        }
+        let closed = self.pop_element_container(
+            |element| {
+                !element.is_component
+                    && element.namespace.as_ref().map(Ident::as_str) == namespace
+                    && split_ns_name(element.name.as_str()).1 == local_name
+            },
+            end_span,
+        );
+        if !closed {
+            let name = merge_ns_and_name(namespace, &local_name);
+            let msg = format!(
+                "Unexpected closing tag \"{name}\". It may happen when the tag has already been closed by another tag. For more info see https://www.w3.org/TR/html5/syntax.html#closing-elements-that-have-implied-end-tags"
+            );
+            self.errors.push(self.make_span_error(start, end, msg));
         }
     }
 
@@ -1063,7 +1027,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_val = val_tok.value().to_string();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&tok_val);
+                                push_joined(&mut value_text, &tok_val);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1077,7 +1041,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_end = val_tok.end;
                                 // For backward compatibility, decode HTML entities in interpolation
                                 let joined = tok_parts.join("");
-                                value_text.push_str(&decode_entities_in_string(&joined));
+                                push_joined(&mut value_text, &decode_entities_in_string(&joined));
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1098,7 +1062,7 @@ impl<'a> HtmlParser<'a> {
                                     val_tok.parts.get(1).map(|s| s.to_string()).unwrap_or_default();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&decoded);
+                                push_joined(&mut value_text, &decoded);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1139,7 +1103,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_val = val_tok.value().to_string();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&tok_val);
+                                push_joined(&mut value_text, &tok_val);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1153,7 +1117,7 @@ impl<'a> HtmlParser<'a> {
                                 let tok_end = val_tok.end;
                                 // For backward compatibility, decode HTML entities in interpolation
                                 let joined = tok_parts.join("");
-                                value_text.push_str(&decode_entities_in_string(&joined));
+                                push_joined(&mut value_text, &decode_entities_in_string(&joined));
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1169,7 +1133,7 @@ impl<'a> HtmlParser<'a> {
                                 let encoded = val_tok.parts.get(1).cloned().unwrap_or_default();
                                 let tok_start = val_tok.start;
                                 let tok_end = val_tok.end;
-                                value_text.push_str(&decoded);
+                                push_joined(&mut value_text, &decoded);
                                 value_end = tok_end;
                                 self.advance();
                                 let tok_span = self.make_span(tok_start, tok_end);
@@ -1231,19 +1195,13 @@ impl<'a> HtmlParser<'a> {
     /// According to HTML spec, the first LF after textarea, pre, and listing start tags
     /// should be ignored.
     fn should_strip_leading_lf(&self) -> bool {
-        if let Some(&container_idx) = self.container_stack.last() {
-            if let ContainerIndex::Element(elem_idx) = container_idx {
-                let element = &self.elements[elem_idx];
-                // Check if this is a textarea, pre, or listing element with no children yet
-                let tag_name = element.name.to_lowercase();
-                if matches!(tag_name.as_str(), "textarea" | "pre" | "listing")
-                    && element.children.is_empty()
-                {
-                    return true;
-                }
-            }
-        }
-        false
+        self.top_element().is_some_and(|idx| {
+            self.elements[idx].children.is_empty()
+                && self.open_elements[idx]
+                    .definition
+                    .as_ref()
+                    .is_some_and(|def| def.ignore_first_lf)
+        })
     }
 
     /// Consumes text content (Text, Interpolation, EncodedEntity tokens).
@@ -1272,7 +1230,12 @@ impl<'a> HtmlParser<'a> {
         let first_span = self.make_span(start, end);
         match first_token_type {
             HtmlTokenType::Text | HtmlTokenType::EscapableRawText | HtmlTokenType::RawText => {
-                let value = first_token_parts.first().cloned().unwrap_or_default();
+                let mut value = first_token_parts.first().cloned().unwrap_or_default();
+                // Strip leading LF for textarea, pre, and listing elements (HTML spec). As in Angular, the LF
+                // is that of the first token: one written as an entity (`<pre>&#10;`) is kept.
+                if value.starts_with('\n') && self.should_strip_leading_lf() {
+                    value.remove(0);
+                }
                 text.push_str(&value);
                 tokens.push((InterpolatedTokenType::Text, vec![value], first_span));
             }
@@ -1324,7 +1287,7 @@ impl<'a> HtmlParser<'a> {
                     match tok_type {
                         HtmlTokenType::Text => {
                             let value = tok_parts.first().cloned().unwrap_or_default();
-                            text.push_str(&value);
+                            push_joined(&mut text, &value);
                             tokens.push((InterpolatedTokenType::Text, vec![value], tok_span));
                         }
                         HtmlTokenType::Interpolation => {
@@ -1342,7 +1305,7 @@ impl<'a> HtmlParser<'a> {
                         HtmlTokenType::EncodedEntity => {
                             let decoded = tok_parts.first().cloned().unwrap_or_default();
                             let encoded = tok_parts.get(1).cloned().unwrap_or_default();
-                            text.push_str(&decoded);
+                            push_joined(&mut text, &decoded);
                             tokens.push((
                                 InterpolatedTokenType::EncodedEntity,
                                 vec![decoded, encoded],
@@ -1353,23 +1316,6 @@ impl<'a> HtmlParser<'a> {
                     }
                 }
                 _ => break,
-            }
-        }
-
-        // Strip leading LF for textarea, pre, and listing elements (HTML spec)
-        if self.should_strip_leading_lf() && text.starts_with('\n') {
-            text = text[1..].to_string();
-            // Also update the first token if it was a text token
-            if let Some((InterpolatedTokenType::Text, parts, _)) = tokens.first_mut() {
-                if let Some(first_part) = parts.first_mut() {
-                    if first_part.starts_with('\n') {
-                        *first_part = first_part[1..].to_string();
-                    }
-                }
-            }
-            // If stripping LF results in empty text, don't emit a text node
-            if text.is_empty() {
-                return None;
             }
         }
 
@@ -1436,6 +1382,7 @@ impl<'a> HtmlParser<'a> {
             directives: Vec::new_in(&self.allocator),
             comments: Vec::new_in(&self.allocator),
             children: Vec::new_in(&self.allocator),
+            namespace: None,
             span,
             start_span,
             end_span: None,
@@ -1484,52 +1431,19 @@ impl<'a> HtmlParser<'a> {
         Some(HtmlNode::Comment(Box::new_in(comment, &self.allocator)))
     }
 
-    /// Parses a CDATA section and converts it to a text node.
+    /// Parses a CDATA section and converts it to a text node, as Angular's `_consumeCdata`: the
+    /// text is read as any other, so an empty one makes no node.
     /// In the lexer: CdataStart → RawText (content) → CdataEnd
     fn parse_cdata(&mut self) -> Option<HtmlNode<'a>> {
-        let start_token = self.advance()?; // consume CdataStart
-        let start = start_token.start;
-
-        // Get CDATA content from RawText token
-        let value = if let Some(tok) = self.peek() {
-            if tok.token_type == HtmlTokenType::RawText {
-                let v = tok.value().to_string();
-                self.advance();
-                v
-            } else {
-                String::new()
-            }
-        } else {
-            String::new()
+        self.advance()?; // consume CdataStart
+        let node = match self.peek() {
+            Some(tok) if tok.token_type == HtmlTokenType::RawText => self.consume_text(),
+            _ => None,
         };
-
-        // Skip CdataEnd token
-        let end = if let Some(tok) = self.peek() {
-            if tok.token_type == HtmlTokenType::CdataEnd {
-                let e = tok.end;
-                self.advance();
-                e
-            } else {
-                self.peek().map(|t| t.start).unwrap_or(start)
-            }
-        } else {
-            start
-        };
-
-        let span = self.make_span(start, end);
-        // CDATA content becomes a text node with a single text token
-        let mut tokens = Vec::new_in(&self.allocator);
-        let mut parts = Vec::new_in(&self.allocator);
-        parts.push(Ident::from_in(value.clone(), &self.allocator));
-        tokens.push(InterpolatedToken { token_type: InterpolatedTokenType::Text, parts, span });
-        // CDATA tokens don't have leading trivia stripped
-        let text = HtmlText {
-            value: Ident::from_in(value, &self.allocator),
-            span,
-            full_start: None,
-            tokens,
-        };
-        Some(HtmlNode::Text(Box::new_in(text, &self.allocator)))
+        if self.peek().is_some_and(|tok| tok.token_type == HtmlTokenType::CdataEnd) {
+            self.advance();
+        }
+        node
     }
 
     /// Parses a @let declaration.
@@ -1590,7 +1504,7 @@ impl<'a> HtmlParser<'a> {
         let span = self.make_span(start, end);
 
         // Parse the value expression using the expression parser
-        let expr_parser = BindingParser::new(self.allocator);
+        let expr_parser = BindingParser::with_syntax(self.allocator, self.syntax);
         let value_str = self.allocator.alloc_str(&value_text);
         let parse_result = expr_parser.parse_binding(value_str, value_span);
 
@@ -1632,7 +1546,9 @@ impl<'a> HtmlParser<'a> {
         let name_offset = token_text.rfind(name.as_str()).unwrap_or(0);
         let name_start = start + u32::try_from(name_offset).unwrap_or(0);
         let value_span = self.make_span(start, start);
-        let value = BindingParser::new(self.allocator).parse_binding("", value_span).ast;
+        let value = BindingParser::with_syntax(self.allocator, self.syntax)
+            .parse_binding("", value_span)
+            .ast;
 
         let let_decl = HtmlLetDeclaration {
             name: Ident::from_in(name, self.allocator),
@@ -1777,7 +1693,7 @@ impl<'a> HtmlParser<'a> {
         let saved_root_nodes = std::mem::take(&mut self.root_nodes);
         let saved_container_stack = std::mem::take(&mut self.container_stack);
         let saved_elements = std::mem::take(&mut self.elements);
-        let saved_element_ns = std::mem::take(&mut self.element_ns);
+        let saved_open_elements = std::mem::take(&mut self.open_elements);
         let saved_blocks = std::mem::take(&mut self.blocks);
         let saved_block_ns = std::mem::take(&mut self.block_ns);
         // The case's nodes are inside the set-aside containers, the ICU and the case.
@@ -1805,40 +1721,11 @@ impl<'a> HtmlParser<'a> {
         while let Some(container) = self.container_stack.pop() {
             match container {
                 ContainerIndex::Element(idx) => {
-                    let element = std::mem::replace(
-                        &mut self.elements[idx],
-                        HtmlElement {
-                            name: Ident::from(""),
-                            component_prefix: None,
-                            component_tag_name: None,
-                            is_component: false,
-                            attrs: Vec::new_in(&self.allocator),
-                            directives: Vec::new_in(&self.allocator),
-                            comments: Vec::new_in(&self.allocator),
-                            children: Vec::new_in(&self.allocator),
-                            span: Span::new(0, 0),
-                            start_span: Span::new(0, 0),
-                            end_span: None,
-                            is_self_closing: false,
-                            is_void: false,
-                        },
-                    );
+                    let element = self.take_element(idx);
                     self.add_to_parent(HtmlNode::Element(Box::new_in(element, &self.allocator)));
                 }
                 ContainerIndex::Block(idx) => {
-                    let block = std::mem::replace(
-                        &mut self.blocks[idx],
-                        HtmlBlock {
-                            block_type: BlockType::If,
-                            name: Ident::from(""),
-                            parameters: Vec::new_in(&self.allocator),
-                            children: Vec::new_in(&self.allocator),
-                            span: Span::new(0, 0),
-                            name_span: Span::new(0, 0),
-                            start_span: Span::new(0, 0),
-                            end_span: None,
-                        },
-                    );
+                    let block = self.take_block(idx);
                     self.add_to_parent(HtmlNode::Block(Box::new_in(block, &self.allocator)));
                 }
             }
@@ -1848,7 +1735,7 @@ impl<'a> HtmlParser<'a> {
         let expansion_nodes = std::mem::replace(&mut self.root_nodes, saved_root_nodes);
         self.container_stack = saved_container_stack;
         self.elements = saved_elements;
-        self.element_ns = saved_element_ns;
+        self.open_elements = saved_open_elements;
         self.blocks = saved_blocks;
         self.block_ns = saved_block_ns;
         self.outer_depth = saved_outer_depth;
@@ -1944,8 +1831,9 @@ impl<'a> HtmlParser<'a> {
             "defer" => BlockType::Defer,
             "placeholder" => BlockType::Placeholder,
             "loading" => BlockType::Loading,
-            "boundary" => BlockType::Boundary,
+            "boundary" if self.syntax.boundary_blocks => BlockType::Boundary,
             "error" => BlockType::Error,
+            "content" if self.syntax.content_blocks => BlockType::Content,
             _ => BlockType::Unknown,
         };
 
@@ -2061,7 +1949,7 @@ impl<'a> HtmlParser<'a> {
                                     while let Some(part_tok) = self.peek() {
                                         match part_tok.token_type {
                                             HtmlTokenType::AttrValueText => {
-                                                value_text.push_str(part_tok.value());
+                                                push_joined(&mut value_text, part_tok.value());
                                                 value_end = part_tok.end;
                                                 self.advance();
                                             }
@@ -2071,13 +1959,13 @@ impl<'a> HtmlParser<'a> {
                                                     value_text.push_str(&part_tok.parts[1]);
                                                     value_text.push_str(&part_tok.parts[2]);
                                                 } else {
-                                                    value_text.push_str(part_tok.value());
+                                                    push_joined(&mut value_text, part_tok.value());
                                                 }
                                                 value_end = part_tok.end;
                                                 self.advance();
                                             }
                                             HtmlTokenType::EncodedEntity => {
-                                                value_text.push_str(part_tok.value());
+                                                push_joined(&mut value_text, part_tok.value());
                                                 value_end = part_tok.end;
                                                 self.advance();
                                             }
@@ -2153,17 +2041,13 @@ impl<'a> HtmlParser<'a> {
         let end_span = self.make_span(start, end);
 
         // The innermost open element, which Angular names when the `}` closes it.
-        let top_element = match self.container_stack.last() {
-            Some(&ContainerIndex::Element(idx)) => {
-                Some(self.open_element_full_name(self.container_stack.len() - 1, idx))
-            }
-            _ => None,
-        };
+        let top_element = self.top_element().map(|idx| self.elements[idx].full_name().into_owned());
 
         // Pop the block from the stack and add it to the parent
         let (node, unexpected_close) = self.pop_block_container(Some(end_span));
         let found = node.is_some();
-        let forgotten = if unexpected_close { top_element } else { None };
+        let names_element = unexpected_close && self.syntax.names_element_in_closing_block_error;
+        let forgotten = if names_element { top_element } else { None };
         if let Some(node) = node {
             self.add_to_parent(node);
         }
@@ -2171,12 +2055,13 @@ impl<'a> HtmlParser<'a> {
             let hint = forgotten
                 .map(|name| format!("Did you forget to close the <{name}> element? "))
                 .unwrap_or_default();
+            let brace = if self.syntax.names_element_in_closing_block_error { "`}`" } else { "}" };
             let err = self.make_span_error(
                 start,
                 end,
                 format!(
                     "Unexpected closing block. The block may have been closed earlier. \
-                     {hint}If you meant to write the `}}` character, you should use the \
+                     {hint}If you meant to write the {brace} character, you should use the \
                      \"&#125;\" HTML entity instead."
                 ),
             );
@@ -2185,13 +2070,20 @@ impl<'a> HtmlParser<'a> {
     }
 }
 
-/// Checks if the current element should be auto-closed when a new element is opened.
-/// Uses the tag definitions from tags.rs to match Angular's behavior exactly.
-/// An open element with a void name is in a namespace (an HTML void element is never pushed):
-/// `:svg:area` has the default definition, which no child closes.
-fn should_auto_close(current_tag: &str, new_tag: &str) -> bool {
-    let tag_def = get_html_tag_definition(current_tag);
-    !tag_def.is_void && tag_def.is_closed_by_child(new_tag)
+/// Angular's `_getComponentFullName`: the class of a selectorless component and its host tag,
+/// which is `ng-component` in a namespace when the tag names none.
+fn component_full_name(
+    component_name: &str,
+    namespace: Option<&str>,
+    tag_name: Option<&str>,
+) -> String {
+    match (namespace, tag_name) {
+        (None, None) => component_name.to_string(),
+        (None, Some(tag_name)) => format!("{component_name}:{tag_name}"),
+        (Some(namespace), tag_name) => {
+            format!("{component_name}:{namespace}:{}", tag_name.unwrap_or("ng-component"))
+        }
+    }
 }
 
 #[cfg(test)]

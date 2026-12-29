@@ -1,0 +1,40 @@
+{
+  "name": "@oxc-angular/ngtsc-specs",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Run Angular's own compiler-cli test suites with oxc_angular_compiler as the backend",
+  "type": "module",
+  "scripts": {
+    "specs": "oxnode src/index.ts",
+    "specs:diff": "oxnode src/diff.ts"
+  },
+  "devDependencies": {
+    "@angular/core": "^22.0.0-rc.2",
+    "@angular/forms": "^22.0.0-rc.2",
+    "@babel/core": "^8.0.9",
+    "@jridgewell/sourcemap-codec": "^1.6.0",
+    "@oxc-angular/vite": "workspace:*",
+    "@oxc-node/cli": "catalog:",
+    "@oxc-node/core": "catalog:",
+    "@types/jasmine": "^6.0.0",
+    "@types/node": "catalog:",
+    "chokidar": "^6.0.0",
+    "convert-source-map": "^1.9.0",
+    "diff": "^9.0.0",
+    "esbuild": "^0.28.2",
+    "jasmine": "^7.0.0",
+    "magic-string": "^1.0.0",
+    "prettier": "^3.8.0",
+    "reflect-metadata": "^0.2.2",
+    "rxjs": "catalog:",
+    "semver": "^7.7.0",
+    "source-map": "0.8.0",
+    "tinyglobby": "^0.2.12",
+    "tslib": "catalog:",
+    "typescript": "catalog:",
+    "yargs": "^18.0.0"
+  },
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  }
+}

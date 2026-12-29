@@ -2,6 +2,7 @@
 //!
 //! Ported from Angular's `render3/r3_class_debug_info_compiler.ts`.
 
+use memchr::{memchr_iter, memchr2};
 use oxc_str::Ident;
 
 use crate::output::ast::OutputExpression;
@@ -63,6 +64,30 @@ impl<'a> R3ClassDebugInfo<'a> {
     }
 }
 
+/// Finds the lines the classes of a file are on ([`line_number_at`]), in the
+/// order of the file: it counts each one on from the class before it.
+pub struct ClassLines<'s> {
+    source: &'s str,
+    /// The offset and line of the last class.
+    last: (usize, u32),
+}
+
+impl<'s> ClassLines<'s> {
+    /// Starts at the first line of `source`.
+    pub fn new(source: &'s str) -> Self {
+        Self { source, last: (0, 1) }
+    }
+
+    /// The 1-indexed line of byte `offset`, which is not inside a line break.
+    pub fn line_at(&mut self, offset: usize) -> u32 {
+        let offset = offset.min(self.source.len());
+        let (start, line) = if offset < self.last.0 { (0, 1) } else { self.last };
+        let line = line.saturating_add(line_breaks(&self.source.as_bytes()[start..offset]));
+        self.last = (offset, line);
+        line
+    }
+}
+
 /// The 1-indexed line of byte `offset` in `source`, counting line breaks the
 /// way TypeScript's `computeLineStarts` does: `\r\n`, `\r`, `\n`, U+2028 and
 /// U+2029 each end a line.
@@ -70,31 +95,39 @@ impl<'a> R3ClassDebugInfo<'a> {
 /// ngtsc computes `ɵsetClassDebugInfo`'s `lineNumber` with
 /// `getLineAndCharacterOfPosition`, which uses those line starts.
 pub fn line_number_at(source: &str, offset: usize) -> u32 {
-    let bytes = &source.as_bytes()[..offset.min(source.len())];
-    let mut line = 1u32;
+    line_breaks(&source.as_bytes()[..offset.min(source.len())]).saturating_add(1)
+}
+
+/// The number of line breaks in `bytes`.
+fn line_breaks(bytes: &[u8]) -> u32 {
+    // In most files every line ends at a `\n`.
+    if memchr2(b'\r', 0xE2, bytes).is_none() {
+        return u32::try_from(memchr_iter(b'\n', bytes).count()).unwrap_or(u32::MAX);
+    }
+    let mut breaks = 0u32;
     let mut i = 0;
     while i < bytes.len() {
         match bytes[i] {
             b'\r' => {
-                line += 1;
+                breaks += 1;
                 if bytes.get(i + 1) == Some(&b'\n') {
                     i += 1;
                 }
             }
-            b'\n' => line += 1,
+            b'\n' => breaks += 1,
             // U+2028 LINE SEPARATOR and U+2029 PARAGRAPH SEPARATOR are
             // E2 80 A8 / E2 80 A9 in UTF-8.
             0xE2 if bytes.get(i + 1) == Some(&0x80)
                 && matches!(bytes.get(i + 2), Some(&(0xA8 | 0xA9))) =>
             {
-                line += 1;
+                breaks += 1;
                 i += 2;
             }
             _ => {}
         }
         i += 1;
     }
-    line
+    breaks
 }
 
 /// TypeScript's `pos` of `class`'s name: the end of the `class` keyword.
@@ -127,7 +160,7 @@ pub fn class_name_pos(source: &str, class: &oxc_ast::ast::Class<'_>) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::line_number_at;
+    use super::{ClassLines, line_number_at};
 
     #[test]
     fn counts_typescript_line_breaks() {
@@ -141,5 +174,34 @@ mod tests {
         // Other non-ASCII characters do not.
         let src = "é\u{2027}class";
         assert_eq!(line_number_at(src, src.find("class").unwrap()), 1);
+    }
+
+    #[test]
+    fn counts_line_breaks_of_a_long_text() {
+        let breaks = ["\n", "\r\n", "\r", "\u{2028}", "\u{2029}", "\n\n"];
+        for shift in 0..40 {
+            let mut src = "x".repeat(shift);
+            let mut lines = 1;
+            for i in 0..60 {
+                let line_break = breaks[(i / 7) % breaks.len()];
+                src.push_str(line_break);
+                src.push_str(&"é = 1;".repeat(i % 9));
+                lines += if line_break == "\n\n" { 2 } else { 1 };
+            }
+            src.push_str("class");
+            assert_eq!(line_number_at(&src, src.find("class").unwrap()), lines, "shift {shift}");
+        }
+    }
+
+    #[test]
+    fn counts_on_from_the_class_before() {
+        let src = "class A {}\r\nclass B {}\rclass C {}\u{2028}é\nclass D {}\n";
+        let offsets: Vec<_> = src.match_indices("class").map(|(at, _)| at + 5).collect();
+        let mut lines = ClassLines::new(src);
+        assert_eq!([0, 1, 2, 3].map(|i| lines.line_at(offsets[i])), [1, 2, 3, 5]);
+        // One before the last class, the last one again, and one past the end
+        assert_eq!(lines.line_at(offsets[1]), 2);
+        assert_eq!(lines.line_at(offsets[3]), 5);
+        assert_eq!(lines.line_at(usize::MAX), 6);
     }
 }

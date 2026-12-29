@@ -42,18 +42,22 @@
 #[cfg(feature = "cross_file_elision")]
 use std::path::Path;
 
+#[cfg(feature = "cross_file_elision")]
+use oxc_ast::ast::TSType;
 use oxc_ast::ast::{
-    BindingIdentifier, ClassElement, Expression, ImportDeclarationSpecifier, Program, Statement,
-    StringLiteral, TSType,
+    BindingIdentifier, ClassElement, ExportDefaultDeclarationKind, Expression,
+    ImportDeclarationSpecifier, Program, Statement, StringLiteral,
 };
 use oxc_ast_visit::Visit;
 use oxc_semantic::{ReferenceId, Semantic, SemanticBuilder, SymbolFlags};
 use oxc_str::Ident;
 use rustc_hash::{FxHashMap, FxHashSet};
 
+use super::type_keys::KeyUse;
 use crate::optimizer::Edit;
 
 /// Analyzer for determining which imports are type-only and can be elided.
+#[derive(Default)]
 pub struct ImportElisionAnalyzer<'a> {
     /// Set of import specifier local names that should be removed (type-only).
     type_only_specifiers: FxHashSet<Ident<'a>>,
@@ -64,6 +68,13 @@ pub struct ImportElisionAnalyzer<'a> {
     /// doesn't (see [`Self::preserve`] and the post-passes in
     /// [`Self::analyze`]), so `@defer` can't remove them.
     kept_by_output: FxHashSet<Ident<'a>>,
+    /// The imports that the computed keys of types name (`type T = { [K]: string }`).
+    type_keys: FxHashMap<Ident<'a>, KeyUse>,
+    /// Those of them with no other use as a value.
+    kept_for_type_keys: FxHashSet<Ident<'a>>,
+    /// Imports the compiled output writes the type of a constructor parameter
+    /// with (`ɵɵinject(Foo)`, `type: Foo`).
+    ctor_types: FxHashSet<Ident<'a>>,
     /// Default imports the source only names in types, kept because a ctor
     /// param `type:` names them (see [`Self::release_const_enum_ctor_types`]).
     #[cfg(feature = "cross_file_elision")]
@@ -72,6 +83,169 @@ pub struct ImportElisionAnalyzer<'a> {
     declaration_specifiers: Vec<Vec<Ident<'a>>>,
     /// Index into `declaration_specifiers` of each non-`type` specifier.
     declaration_of: FxHashMap<Ident<'a>, usize>,
+    /// The exports that name no runtime value (see [`Self::elide_exports`]).
+    elided_exports: FxHashSet<(Option<String>, String)>,
+}
+
+/// Calls `read` with each type that `emitDecoratorMetadata` describes for the decorators of
+/// `class`, of its members and of their parameters.
+#[cfg(feature = "cross_file_elision")]
+fn decorated_types<'p, 'a>(
+    class: &'p oxc_ast::ast::Class<'a>,
+    read: &mut impl FnMut(&'p TSType<'a>),
+) {
+    use oxc_ast::ast::{FormalParameters, MethodDefinitionKind, TSTypeAnnotation};
+    fn params<'p, 'a>(params: &'p FormalParameters<'a>, read: &mut impl FnMut(&'p TSType<'a>)) {
+        for param in crate::util::ctor_params(params) {
+            let Some(annotation) = param.type_annotation else { continue };
+            // A rest parameter is described by its element type.
+            let ty = match &annotation.type_annotation {
+                ty if !param.is_rest => Some(ty),
+                TSType::TSArrayType(array) => Some(&array.element_type),
+                TSType::TSTypeReference(reference) => match reference.type_arguments.as_deref() {
+                    Some(arguments) if arguments.params.len() == 1 => arguments.params.first(),
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(ty) = ty {
+                read(ty);
+            }
+        }
+    }
+    let has_decorated_param = |params: &FormalParameters<'a>| {
+        crate::util::ctor_params(params).any(|param| !param.decorators.is_empty())
+    };
+
+    if let Some(constructor) = crate::util::find_constructor(class)
+        && (!class.decorators.is_empty() || has_decorated_param(&constructor.value.params))
+    {
+        params(&constructor.value.params, read);
+    }
+    for element in &class.body.body {
+        let method = match element {
+            ClassElement::PropertyDefinition(property) => {
+                if !property.decorators.is_empty()
+                    && let Some(annotation) = &property.type_annotation
+                {
+                    read(&annotation.type_annotation);
+                }
+                continue;
+            }
+            ClassElement::AccessorProperty(property) => {
+                if !property.decorators.is_empty()
+                    && let Some(annotation) = &property.type_annotation
+                {
+                    read(&annotation.type_annotation);
+                }
+                continue;
+            }
+            ClassElement::MethodDefinition(method) if method.value.body.is_some() => method,
+            _ => continue,
+        };
+        let has_decorated_param = has_decorated_param(&method.value.params);
+        if method.decorators.is_empty() && !has_decorated_param {
+            continue;
+        }
+        let returned: Option<&'p TSTypeAnnotation<'a>> = method.value.return_type.as_deref();
+        match method.kind {
+            MethodDefinitionKind::Constructor => {}
+            MethodDefinitionKind::Method => {
+                params(&method.value.params, read);
+                if let Some(returned) = returned {
+                    read(&returned.type_annotation);
+                }
+            }
+            // An accessor without a type has the one of its other half.
+            MethodDefinitionKind::Get | MethodDefinitionKind::Set => {
+                let written = |method: &'p oxc_ast::ast::MethodDefinition<'a>| {
+                    if method.kind.is_get() {
+                        method.value.return_type.as_deref()
+                    } else {
+                        method.value.params.items.first()?.type_annotation.as_deref()
+                    }
+                };
+                let other = || {
+                    let name = method.key.static_name()?;
+                    class.body.body.iter().find_map(|element| match element {
+                        ClassElement::MethodDefinition(other)
+                            if other.kind.is_accessor()
+                                && other.kind != method.kind
+                                && other.r#static == method.r#static
+                                && other.key.static_name().as_ref() == Some(&name) =>
+                        {
+                            written(other)
+                        }
+                        _ => None,
+                    })
+                };
+                if let Some(annotation) = written(method).or_else(other) {
+                    read(&annotation.type_annotation);
+                }
+            }
+        }
+    }
+}
+
+/// The name `emitDecoratorMetadata` describes `ty` with: that of a type reference, also in
+/// parentheses, or the one name all members of a union, an intersection or a conditional type have.
+///
+/// See: `getEntityNameForDecoratorMetadata` in TypeScript's `compiler/checker.ts`
+#[cfg(feature = "cross_file_elision")]
+fn metadata_type_name<'p, 'a>(
+    ty: &'p TSType<'a>,
+    strict_null_checks: bool,
+) -> Option<&'p oxc_ast::ast::TSTypeName<'a>> {
+    use oxc_ast::ast::TSTypeName;
+    fn common<'p, 'a: 'p>(
+        types: impl Iterator<Item = &'p TSType<'a>>,
+        strict_null_checks: bool,
+    ) -> Option<&'p TSTypeName<'a>> {
+        let mut common: Option<&TSTypeName<'a>> = None;
+        for ty in types {
+            match ty.without_parenthesized() {
+                TSType::TSNeverKeyword(_) => {}
+                TSType::TSNullKeyword(_) | TSType::TSUndefinedKeyword(_) if !strict_null_checks => {
+                }
+                ty => {
+                    let name = metadata_type_name(ty, strict_null_checks)?;
+                    match (common, name) {
+                        (None, _) => common = Some(name),
+                        (
+                            Some(TSTypeName::IdentifierReference(common)),
+                            TSTypeName::IdentifierReference(name),
+                        ) if common.name == name.name => {}
+                        _ => return None,
+                    }
+                }
+            }
+        }
+        common
+    }
+    match ty.without_parenthesized() {
+        TSType::TSTypeReference(reference) => Some(&reference.type_name),
+        TSType::TSUnionType(union) => common(union.types.iter(), strict_null_checks),
+        TSType::TSIntersectionType(types) => common(types.types.iter(), strict_null_checks),
+        TSType::TSConditionalType(ty) => {
+            common([&ty.true_type, &ty.false_type].into_iter(), strict_null_checks)
+        }
+        _ => None,
+    }
+}
+
+/// `a` of the type name `a.b.c`.
+#[cfg(feature = "cross_file_elision")]
+fn first_identifier<'p, 'a>(
+    mut name: &'p oxc_ast::ast::TSTypeName<'a>,
+) -> Option<&'p oxc_ast::ast::IdentifierReference<'a>> {
+    use oxc_ast::ast::TSTypeName;
+    loop {
+        match name {
+            TSTypeName::IdentifierReference(root) => return Some(root),
+            TSTypeName::QualifiedName(qualified) => name = &qualified.left,
+            TSTypeName::ThisExpression(_) => return None,
+        }
+    }
 }
 
 impl<'a> ImportElisionAnalyzer<'a> {
@@ -90,14 +264,19 @@ impl<'a> ImportElisionAnalyzer<'a> {
     /// dropped.
     pub fn analyze(program: &'a Program<'a>, emit_metadata: bool) -> Self {
         let semantic_ret = SemanticBuilder::new().build(program);
-        Self::analyze_with_semantic(program, &semantic_ret.semantic, emit_metadata)
+        let (classes, has_type_keys) = crate::util::classes_and_type_keys(program);
+        let semantic = &semantic_ret.semantic;
+        Self::analyze_with_semantic(program, semantic, &classes, has_type_keys, emit_metadata)
     }
 
-    /// [`Self::analyze`] with a semantic model the caller already built for
-    /// `program`, so one build can serve several passes.
+    /// [`Self::analyze`] with a semantic model and what the caller already has
+    /// of [`classes_and_type_keys`](crate::util::classes_and_type_keys) of
+    /// `program`, so they can serve several passes.
     pub fn analyze_with_semantic(
         program: &'a Program<'a>,
         semantic: &Semantic<'a>,
+        classes: &[crate::util::DeclaredClass<'a, 'a>],
+        has_type_keys: bool,
         emit_metadata: bool,
     ) -> Self {
         let mut type_only_specifiers = FxHashSet::default();
@@ -112,7 +291,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
         let removed_references = if emit_metadata {
             FxHashSet::default()
         } else {
-            Self::removed_decorator_references(program, &consts)
+            Self::removed_decorator_references(classes, &consts)
         };
 
         // Analyze each import declaration
@@ -192,15 +371,22 @@ impl<'a> ImportElisionAnalyzer<'a> {
             }
         }
 
-        // Post-pass: remove identifiers used as computed property keys in type annotations.
-        // These are value references (they compute runtime property names) even though they
-        // appear inside type contexts. TypeScript preserves these imports.
-        // Example: `[fromEmail]: Emailer[]` in a type literal uses `fromEmail` as a value.
-        let computed_key_idents = Self::collect_computed_property_key_idents(program);
-        for name in &computed_key_idents {
-            type_only_specifiers.remove(name);
+        // Post-pass: the imports that a computed key of a type names (`[fromEmail]: Emailer[]`)
+        // have a use as a value for TypeScript.
+        let type_keys = if has_type_keys {
+            super::type_keys::imports_in_type_keys(program, semantic.scoping())
+        } else {
+            FxHashMap::default()
+        };
+        let mut kept_for_type_keys = FxHashSet::default();
+        for (name, key) in &type_keys {
+            if key.is_value
+                && declaration_of.contains_key(name)
+                && type_only_specifiers.remove(name)
+            {
+                kept_for_type_keys.insert(*name);
+            }
         }
-        let mut kept_by_output = computed_key_idents;
 
         // Post-pass: a default import used as a bare ctor-param type reference
         // is emitted by its local name, in the factory (`ɵɵinject(Foo)`) and in
@@ -218,17 +404,96 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 kept_for_ctor_types.insert(*name);
             }
         }
-        kept_by_output.extend(ctor_type_names);
 
         Self {
             type_only_specifiers,
             value_reference_counts,
-            kept_by_output,
+            kept_by_output: FxHashSet::default(),
+            type_keys,
+            kept_for_type_keys,
+            ctor_types: ctor_type_names,
             #[cfg(feature = "cross_file_elision")]
             kept_for_ctor_types,
             declaration_specifiers,
             declaration_of,
+            elided_exports: FxHashSet::default(),
         }
+    }
+
+    /// Keep the imports used only in types, as `verbatimModuleSyntax` does:
+    /// TypeScript then removes only what is written with `type`.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_type_uses(&mut self) {
+        let (written, value_uses) = (&self.declaration_of, &self.value_reference_counts);
+        self.type_only_specifiers.retain(|name| {
+            !written.contains_key(name) || value_uses.get(name).is_some_and(|uses| *uses > 0)
+        });
+        self.kept_for_ctor_types.clear();
+    }
+
+    /// Keep the imports whose names `emitDecoratorMetadata` writes for the types of members,
+    /// constructor parameters and method parameters with decorators. TypeScript decides so before
+    /// ngtsc removes Angular's decorators, so those of `@Input()` members stay too.
+    ///
+    /// `is_value` tells whether an export (`"default"` for a default import) of a module has a
+    /// value or can't be found.
+    ///
+    /// See: `markDecoratorAliasReferenced` in TypeScript's `compiler/checker.ts`
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_decorator_metadata_types(
+        &mut self,
+        program: &'a Program<'a>,
+        scoping: &oxc_semantic::Scoping,
+        strict_null_checks: bool,
+        is_value: impl Fn(&str, &str) -> bool,
+    ) {
+        if self.type_only_specifiers.is_empty() {
+            return;
+        }
+        let mut named = FxHashSet::default();
+        for site in crate::util::declared_classes(program) {
+            decorated_types(site.class, &mut |ty| {
+                let symbol = metadata_type_name(ty, strict_null_checks)
+                    .and_then(first_identifier)
+                    .and_then(|root| scoping.get_reference(root.reference_id()).symbol_id());
+                named.extend(symbol);
+            });
+        }
+        if named.is_empty() {
+            return;
+        }
+        for statement in &program.body {
+            let Statement::ImportDeclaration(import) = statement else { continue };
+            let Some(source) = import.source.value.as_str() else { continue };
+            for specifier in import.specifiers.iter().flatten() {
+                let local = specifier.local();
+                if !named.contains(&local.symbol_id())
+                    || !self.declaration_of.contains_key(&local.name)
+                    || !self.type_only_specifiers.contains(&local.name)
+                {
+                    continue;
+                }
+                let is_value = match specifier {
+                    ImportDeclarationSpecifier::ImportSpecifier(specifier) => {
+                        is_value(source, specifier.imported.name().as_str())
+                    }
+                    ImportDeclarationSpecifier::ImportDefaultSpecifier(_) => {
+                        is_value(source, "default")
+                    }
+                    ImportDeclarationSpecifier::ImportNamespaceSpecifier(_) => true,
+                };
+                if is_value {
+                    self.type_only_specifiers.remove(&local.name);
+                    self.kept_for_ctor_types.remove(&local.name);
+                }
+            }
+        }
+    }
+
+    /// Whether [`Self::release_const_enum_ctor_types`] has something to do.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keeps_ctor_types(&self) -> bool {
+        !self.kept_for_ctor_types.is_empty()
     }
 
     /// Remove again the default imports kept only for a ctor param type
@@ -254,9 +519,29 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 return true;
             }
             self.type_only_specifiers.insert(*name);
-            self.kept_by_output.remove(name);
+            self.ctor_types.remove(name);
             false
         });
+    }
+
+    /// Keep the imports that the compiled classes write their constructor
+    /// parameter types through (see [`crate::directive::StringConsts::reuses_import`]).
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn keep_reused_ctor_types(
+        &mut self,
+        program: &'a Program<'a>,
+        consts: &crate::directive::StringConsts<'a>,
+        emit_metadata: bool,
+    ) {
+        let imports: FxHashSet<&'a str> =
+            consts.reused_import_names().map(|name| name.as_str()).collect();
+        if imports.is_empty() {
+            return;
+        }
+        for name in Self::collect_ctor_type_uses(program, &imports, true, consts, emit_metadata) {
+            self.type_only_specifiers.remove(&name);
+            self.ctor_types.insert(name);
+        }
     }
 
     /// Local names of **default imports** that a decorated class's constructor
@@ -295,14 +580,27 @@ impl<'a> ImportElisionAnalyzer<'a> {
         if default_imports.is_empty() {
             return FxHashSet::default();
         }
+        Self::collect_ctor_type_uses(program, &default_imports, false, consts, emit_metadata)
+    }
 
+    /// The names of `imports` that the output writes for the constructor
+    /// parameter types of the compiled classes, with `reused_only` those of
+    /// [`crate::directive::StringConsts::reuses_import`].
+    fn collect_ctor_type_uses(
+        program: &'a Program<'a>,
+        imports: &FxHashSet<&'a str>,
+        reused_only: bool,
+        consts: &crate::directive::StringConsts<'a>,
+        emit_metadata: bool,
+    ) -> FxHashSet<Ident<'a>> {
         // Classes nested in a function body or block compile too.
         let mut names = FxHashSet::default();
         for declared in crate::util::declared_classes(program) {
             Self::collect_ctor_type_uses_from_class(
                 declared.class,
                 !declared.nested,
-                &default_imports,
+                imports,
+                reused_only,
                 consts,
                 emit_metadata,
                 &mut names,
@@ -312,13 +610,14 @@ impl<'a> ImportElisionAnalyzer<'a> {
     }
 
     /// For a class with an `@angular/core` decorator (the only classes that
-    /// get `ɵsetClassMetadata`), collect ctor-param type names that hit a
-    /// default import — matching `build_param_type_expression`'s decision to
+    /// get `ɵsetClassMetadata`), collect ctor-param type names that hit one of
+    /// `imports` — matching `build_param_type_expression`'s decision to
     /// emit the local name.
     fn collect_ctor_type_uses_from_class(
         class: &'a oxc_ast::ast::Class<'a>,
         top_level: bool,
-        default_imports: &FxHashSet<&'a str>,
+        imports: &FxHashSet<&'a str>,
+        reused_only: bool,
         consts: &crate::directive::StringConsts<'a>,
         emit_metadata: bool,
         names: &mut FxHashSet<Ident<'a>>,
@@ -371,187 +670,13 @@ impl<'a> ImportElisionAnalyzer<'a> {
                 if top_level && consts.is_imported_no_value(&path) {
                     continue;
                 }
-                if !type_params.contains(leftmost) && default_imports.contains(leftmost.as_str()) {
+                if !type_params.contains(leftmost)
+                    && imports.contains(leftmost.as_str())
+                    && (!reused_only || consts.reuses_import(&path, class))
+                {
                     names.insert(*leftmost);
                 }
             }
-        }
-    }
-
-    /// Collect identifiers used as computed property keys in type annotations.
-    ///
-    /// Computed property keys like `[fromEmail]` in type literals reference runtime values,
-    /// even when they appear in type contexts. TypeScript considers these as value references
-    /// and preserves their imports.
-    fn collect_computed_property_key_idents(program: &'a Program<'a>) -> FxHashSet<Ident<'a>> {
-        let mut result = FxHashSet::default();
-
-        for stmt in &program.body {
-            Self::collect_computed_keys_from_statement(stmt, &mut result);
-        }
-
-        result
-    }
-
-    /// Walk a statement collecting computed property key identifiers from type annotations.
-    fn collect_computed_keys_from_statement(
-        stmt: &'a Statement<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        match stmt {
-            Statement::ClassDeclaration(class) => {
-                Self::collect_computed_keys_from_class(class, result);
-            }
-            Statement::ExportDefaultDeclaration(export) => {
-                if let oxc_ast::ast::ExportDefaultDeclarationKind::ClassDeclaration(class) =
-                    &export.declaration
-                {
-                    Self::collect_computed_keys_from_class(class, result);
-                }
-            }
-            Statement::ExportDeclaration(export) => {
-                if let oxc_ast::ast::Declaration::ClassDeclaration(class) = &export.declaration {
-                    Self::collect_computed_keys_from_class(class, result);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    /// Walk class members collecting computed property key identifiers from type annotations.
-    fn collect_computed_keys_from_class(
-        class: &'a oxc_ast::ast::Class<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        for element in &class.body.body {
-            if let ClassElement::PropertyDefinition(prop) = element {
-                // Check the type annotation for computed property keys in type literals
-                if let Some(ts_type) = &prop.type_annotation {
-                    Self::collect_computed_keys_from_ts_type(&ts_type.type_annotation, result);
-                }
-            }
-        }
-    }
-
-    /// Recursively walk a TypeScript type collecting computed property key identifiers.
-    fn collect_computed_keys_from_ts_type(
-        ts_type: &'a TSType<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        match ts_type {
-            TSType::TSTypeLiteral(type_lit) => {
-                for member in &type_lit.members {
-                    if let oxc_ast::ast::TSSignature::TSPropertySignature(prop_sig) = member {
-                        // Check if the property key is computed
-                        if prop_sig.key.is_computed() {
-                            Self::collect_idents_from_expr(&prop_sig.key, result);
-                        }
-                        // Recurse into the property's type annotation to find
-                        // computed keys in nested type literals
-                        if let Some(type_ann) = &prop_sig.type_annotation {
-                            Self::collect_computed_keys_from_ts_type(
-                                &type_ann.type_annotation,
-                                result,
-                            );
-                        }
-                    }
-                }
-            }
-            TSType::TSUnionType(union_type) => {
-                for ty in &union_type.types {
-                    Self::collect_computed_keys_from_ts_type(ty, result);
-                }
-            }
-            TSType::TSIntersectionType(intersection_type) => {
-                for ty in &intersection_type.types {
-                    Self::collect_computed_keys_from_ts_type(ty, result);
-                }
-            }
-            TSType::TSArrayType(array_type) => {
-                Self::collect_computed_keys_from_ts_type(&array_type.element_type, result);
-            }
-            TSType::TSTupleType(tuple_type) => {
-                // `TSTupleElement` inherits the full set of `TSType`
-                // variants AND adds three of its own: `TSOptionalType`
-                // (`[number?]`), `TSRestType` (`[...string[]]`), and
-                // `TSNamedTupleMember` (`[name: string]`). The previous
-                // `element.to_ts_type()` call panicked with
-                // `Option::unwrap() on a None value` whenever a tuple
-                // contained any of those three variants — common in
-                // real code, e.g. function signatures expressed as
-                // tuple types in component decorator metadata.
-                //
-                // `TSTupleElement` adds `TSOptionalType` and `TSRestType` on top of the
-                // inherited `TSType` variants. Use `as_ts_type()` for the common inherited
-                // path and unpack the two named variants explicitly.
-                // `TSNamedTupleMember` is an inherited `TSType` variant and is handled in
-                // the `TSType::TSNamedTupleMember` arm of `collect_computed_keys_from_ts_type`.
-                for element in &tuple_type.element_types {
-                    if let Some(ty) = element.as_ts_type() {
-                        Self::collect_computed_keys_from_ts_type(ty, result);
-                        continue;
-                    }
-                    match element {
-                        oxc_ast::ast::TSTupleElement::TSOptionalType(opt) => {
-                            Self::collect_computed_keys_from_ts_type(&opt.type_annotation, result);
-                        }
-                        oxc_ast::ast::TSTupleElement::TSRestType(rest) => {
-                            Self::collect_computed_keys_from_ts_type(&rest.type_annotation, result);
-                        }
-                        _ => {}
-                    }
-                }
-            }
-            TSType::TSTypeReference(type_ref) => {
-                if let Some(type_args) = &type_ref.type_arguments {
-                    for ty in &type_args.params {
-                        Self::collect_computed_keys_from_ts_type(ty, result);
-                    }
-                }
-            }
-            TSType::TSNamedTupleMember(named) => {
-                if let Some(inner) = named.element_type.as_ts_type() {
-                    Self::collect_computed_keys_from_ts_type(inner, result);
-                }
-            }
-            TSType::TSParenthesizedType(paren_type) => {
-                Self::collect_computed_keys_from_ts_type(&paren_type.type_annotation, result);
-            }
-            _ => {}
-        }
-    }
-
-    /// Collect identifier names from an expression (for computed property keys).
-    fn collect_idents_from_expr(
-        expr: &'a oxc_ast::ast::PropertyKey<'a>,
-        result: &mut FxHashSet<Ident<'a>>,
-    ) {
-        match expr {
-            oxc_ast::ast::PropertyKey::StaticIdentifier(_) => {
-                // Static identifiers are NOT computed property keys
-            }
-            oxc_ast::ast::PropertyKey::PrivateIdentifier(_) => {}
-            _ => {
-                if let Some(expr) = expr.as_expression() {
-                    Self::collect_idents_from_expression(expr, result);
-                }
-            }
-        }
-    }
-
-    /// Collect identifier names from an expression.
-    fn collect_idents_from_expression(expr: &'a Expression<'a>, result: &mut FxHashSet<Ident<'a>>) {
-        match expr {
-            Expression::Identifier(id) => {
-                result.insert(id.name.clone().into());
-            }
-            Expression::StaticMemberExpression(member) => {
-                // For `RecipientType.To`, collect `RecipientType`
-                if let Expression::Identifier(id) = &member.object {
-                    result.insert(id.name.clone().into());
-                }
-            }
-            _ => {}
         }
     }
 
@@ -603,7 +728,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
     /// references. `transform` also keeps the imports of decorators it didn't strip after all (a component whose
     /// template is missing).
     fn removed_decorator_references(
-        program: &'a Program<'a>,
+        classes: &[crate::util::DeclaredClass<'a, 'a>],
         consts: &crate::directive::StringConsts<'a>,
     ) -> FxHashSet<ReferenceId> {
         #[derive(Default)]
@@ -626,7 +751,7 @@ impl<'a> ImportElisionAnalyzer<'a> {
         }
         let mut references = References::default();
         // Classes nested in a function body or block compile too.
-        for declared in crate::util::declared_classes(program) {
+        for declared in classes {
             let class = declared.class;
             if !class.decorators.iter().any(|decorator| {
                 crate::directive::angular_class_decorator(decorator, consts).is_some()
@@ -691,6 +816,28 @@ impl<'a> ImportElisionAnalyzer<'a> {
         self.kept_by_output.contains(&Ident::from(name))
     }
 
+    /// Whether the computed key of an interface or of an abstract or `declare`d
+    /// member names the import `name`. ngtsc's `DeferredSymbolTracker` counts
+    /// that as a use, but not one inside a type (`{ [K]: string }`).
+    pub(crate) fn is_key_outside_types(&self, name: &str) -> bool {
+        self.type_keys.get(&Ident::from(name)).is_some_and(|key| key.outside_types)
+    }
+
+    /// The imports that stay only because the computed key of a type names them.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn kept_for_type_keys(&self) -> Vec<Ident<'a>> {
+        let names = self.kept_for_type_keys.iter().copied();
+        names
+            .filter(|name| !self.kept_by_output.contains(name) && !self.ctor_types.contains(name))
+            .collect()
+    }
+
+    /// Whether the compiled output writes the type of a constructor parameter
+    /// with the import `name`.
+    pub(crate) fn is_ctor_type(&self, name: &str) -> bool {
+        self.ctor_types.contains(&Ident::from(name))
+    }
+
     /// The local names of every non-`type` specifier in the import
     /// declaration that binds `name`, `name` included (empty if none does).
     pub(crate) fn declaration_specifiers(&self, name: &str) -> &[Ident<'a>] {
@@ -701,9 +848,14 @@ impl<'a> ImportElisionAnalyzer<'a> {
 
     /// Remove `name`'s import: the compiled output no longer references it,
     /// such as a component that `@defer` now loads with a dynamic `import()`.
-    /// A name the output still needs (see [`Self::is_kept_by_output`]) stays.
+    /// A name the output still needs (see [`Self::is_kept_by_output`] and
+    /// [`Self::is_ctor_type`]) stays, and so does one that ngtsc sees a use of
+    /// (see [`Self::is_key_outside_types`]).
     pub(crate) fn elide(&mut self, name: Ident<'a>) {
-        if !self.kept_by_output.contains(&name) {
+        if !self.kept_by_output.contains(&name)
+            && !self.ctor_types.contains(&name)
+            && !self.is_key_outside_types(&name)
+        {
             self.type_only_specifiers.insert(name);
         }
     }
@@ -714,7 +866,29 @@ impl<'a> ImportElisionAnalyzer<'a> {
     #[cfg(feature = "cross_file_elision")]
     pub(crate) fn force_elide(&mut self, name: Ident<'a>) {
         self.kept_by_output.remove(&name);
+        self.ctor_types.remove(&name);
         self.type_only_specifiers.insert(name);
+    }
+
+    /// Remove `exports` too, by module and name (`export { I } from './t'`) or
+    /// by the local name of an import (`export { I }`, `export default I`): the
+    /// other module has only a type of that name.
+    #[cfg(feature = "cross_file_elision")]
+    pub(crate) fn elide_exports(&mut self, exports: FxHashSet<(Option<String>, String)>) {
+        self.elided_exports = exports;
+    }
+
+    /// Whether the export of `name`, from `module` or a local one, is removed.
+    fn should_elide_export(&self, module: Option<&StringLiteral<'_>>, name: &str) -> bool {
+        if self.elided_exports.is_empty() {
+            return false;
+        }
+        let module = match module.map(|module| module.value.as_str()) {
+            Some(None) => return false,
+            Some(Some(module)) => Some(module.to_string()),
+            None => None,
+        };
+        self.elided_exports.contains(&(module, name.to_string()))
     }
 
     /// Check if a specifier name should be elided (removed).
@@ -843,17 +1017,18 @@ pub fn import_elision_edits<'a>(
     // ExportDeclaration always has a declaration (export class/const/type Foo) — those are
     // not elided here. Only ExportNamedDeclaration (local `{ }`) and ExportFromDeclaration
     // (re-exports) carry type-only / per-specifier type elision.
-    let has_type_only_exports = program.body.iter().any(|stmt| match stmt {
-        Statement::ExportNamedDeclaration(export_decl) => {
-            export_decl.export_kind.is_type()
-                || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
-        }
-        Statement::ExportFromDeclaration(export_decl) => {
-            export_decl.export_kind.is_type()
-                || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
-        }
-        _ => false,
-    });
+    let has_type_only_exports = !analyzer.elided_exports.is_empty()
+        || program.body.iter().any(|stmt| match stmt {
+            Statement::ExportNamedDeclaration(export_decl) => {
+                export_decl.export_kind.is_type()
+                    || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
+            }
+            Statement::ExportFromDeclaration(export_decl) => {
+                export_decl.export_kind.is_type()
+                    || export_decl.specifiers.iter().any(|spec| spec.export_kind.is_type())
+            }
+            _ => false,
+        });
 
     if !analyzer.has_type_only_imports() && !has_empty_imports && !has_type_only_exports {
         return Vec::new();
@@ -988,39 +1163,40 @@ pub fn import_elision_edits<'a>(
                 &export_decl.specifiers,
                 Some(&export_decl.source),
             ),
+            // `export default I` of an imported type.
+            Statement::ExportDefaultDeclaration(export_decl) => {
+                if let ExportDefaultDeclarationKind::Identifier(id) = &export_decl.declaration
+                    && analyzer.should_elide_export(None, &id.name)
+                {
+                    let end = after_line_breaks(source, export_decl.span.end);
+                    edits.push(Edit::delete(export_decl.span.start, end));
+                }
+                continue;
+            }
             _ => continue,
         };
 
         if export_kind_is_type {
             // `export type { X }` or `export type { X } from './foo'` — remove entirely
-            let start = span_start as usize;
-            let mut end = span_end as usize;
-            let bytes = source.as_bytes();
-            while end < bytes.len() && (bytes[end] == b'\n' || bytes[end] == b'\r') {
-                end += 1;
-            }
-            edits.push(Edit::delete(start as u32, end as u32));
+            edits.push(Edit::delete(span_start, after_line_breaks(source, span_end)));
             continue;
         }
 
         // Check for individual type-only specifiers (`export { type X, Y }`)
-        let (type_specs, value_specs): (Vec<_>, Vec<_>) =
-            specifiers.iter().partition(|spec| spec.export_kind.is_type());
+        let (type_specs, value_specs): (Vec<_>, Vec<_>) = specifiers.iter().partition(|spec| {
+            spec.export_kind.is_type()
+                || analyzer.should_elide_export(source_module, &spec.local.name())
+        });
 
         if type_specs.is_empty() {
             continue;
         }
 
-        let start = span_start as usize;
-        let mut end = span_end as usize;
-        let bytes = source.as_bytes();
-        while end < bytes.len() && (bytes[end] == b'\n' || bytes[end] == b'\r') {
-            end += 1;
-        }
+        let end = after_line_breaks(source, span_end);
 
         if value_specs.is_empty() {
             // All specifiers are type-only — remove entire statement
-            edits.push(Edit::delete(start as u32, end as u32));
+            edits.push(Edit::delete(span_start, end));
         } else {
             // Partial removal — reconstruct with only value specifiers
             let mut named_specifiers: Vec<String> = Vec::new();
@@ -1044,15 +1220,24 @@ pub fn import_elision_edits<'a>(
             }
             new_export.push(';');
 
-            if end > span_end as usize {
+            if end > span_end {
                 new_export.push('\n');
             }
 
-            edits.push(Edit::replace(start as u32, end as u32, new_export));
+            edits.push(Edit::replace(span_start, end, new_export));
         }
     }
 
     edits
+}
+
+/// The offset after the line breaks that follow `end` in `source`.
+fn after_line_breaks(source: &str, end: u32) -> u32 {
+    let breaks = source.as_bytes()[end as usize..]
+        .iter()
+        .take_while(|&&byte| matches!(byte, b'\n' | b'\r'))
+        .count();
+    end + breaks as u32
 }
 
 /// Write a rebuilt declaration's module specifier: its value in double quotes,

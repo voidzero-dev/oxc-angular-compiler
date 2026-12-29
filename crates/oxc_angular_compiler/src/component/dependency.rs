@@ -59,8 +59,15 @@ pub struct R3DependencyMetadata<'a> {
     /// are read: the emitted namespace import (`i1`) then stands for it.
     pub token_is_namespace_import: bool,
 
-    /// For `@Attribute()` dependencies, the attribute name.
-    /// `None` for regular dependencies.
+    /// The argument of `@Inject` or `@Attribute` when it is more than a name
+    /// (`'TOKEN'`, `[X]`, `forwardRef(() => X)`): the token, as written.
+    pub token_expr: Option<&'a OutputExpression<'a>>,
+
+    /// Whether an `@Attribute()` decorator is present: the token is the name
+    /// of an attribute.
+    pub is_attribute: bool,
+
+    /// The attribute's name, when `@Attribute()` gets it as a string literal.
     pub attribute_name: Option<Ident<'a>>,
 
     /// Whether `@Host()` decorator is present.
@@ -83,19 +90,6 @@ pub struct R3DependencyMetadata<'a> {
     /// as a whole becomes `ɵɵinvalidFactory()` — matching Angular's
     /// `ValueUnavailableKind.TYPE_ONLY_IMPORT` behaviour. See issue #288.
     pub type_only_invalid: bool,
-
-    /// The token is a string literal (`@Inject('TOKEN')`), not a reference.
-    pub token_is_string: bool,
-
-    /// The string token or attribute name as written in the source, quotes
-    /// included, when it holds text outside ASCII. ngtsc prints such a literal as
-    /// written, not escaped (see `string_literal_as_written`).
-    pub literal_source: Option<Ident<'a>>,
-
-    /// The number an `@Inject(E.K)` token reads from a `const enum` whose
-    /// reads are inlined (see `ambient_enum_reads`): the token is that number
-    /// (ngtsc: `ɵɵdirectiveInject(5 /* E.K */)`), and `token` holds its text.
-    pub token_number: Option<f64>,
 }
 
 impl<'a> R3DependencyMetadata<'a> {
@@ -108,15 +102,14 @@ impl<'a> R3DependencyMetadata<'a> {
             token_imported_name: None,
             token_member_path: &[],
             token_is_namespace_import: false,
+            token_expr: None,
+            is_attribute: false,
             attribute_name: None,
             host: false,
             optional: false,
             self_: false,
             skip_self: false,
             type_only_invalid: false,
-            token_is_string: false,
-            literal_source: None,
-            token_number: None,
         }
     }
 
@@ -129,15 +122,14 @@ impl<'a> R3DependencyMetadata<'a> {
             token_imported_name: None,
             token_member_path: &[],
             token_is_namespace_import: false,
+            token_expr: None,
+            is_attribute: false,
             attribute_name: None,
             host: false,
             optional: false,
             self_: false,
             skip_self: false,
             type_only_invalid: false,
-            token_is_string: false,
-            literal_source: None,
-            token_number: None,
         }
     }
 
@@ -153,15 +145,14 @@ impl<'a> R3DependencyMetadata<'a> {
             token_imported_name: None,
             token_member_path: &[],
             token_is_namespace_import: false,
+            token_expr: None,
+            is_attribute: false,
             attribute_name: None,
             host: false,
             optional: false,
             self_: false,
             skip_self: false,
             type_only_invalid: true,
-            token_is_string: false,
-            literal_source: None,
-            token_number: None,
         }
     }
 
@@ -173,7 +164,22 @@ impl<'a> R3DependencyMetadata<'a> {
     /// See: `packages/compiler-cli/src/ngtsc/annotations/common/src/di.ts`
     /// (`unwrapConstructorDependencies`).
     pub fn is_invalid(&self) -> bool {
-        self.type_only_invalid || (self.token.is_none() && self.attribute_name.is_none())
+        self.type_only_invalid || (self.token.is_none() && self.token_expr.is_none())
+    }
+
+    /// The token's expression in the output. `None` for an invalid dependency.
+    pub fn token_expression(
+        &self,
+        allocator: &'a Allocator,
+        namespace_registry: &mut NamespaceRegistry<'a>,
+    ) -> Option<OutputExpression<'a>> {
+        match (self.token_expr, &self.token) {
+            (Some(expr), _) => Some(expr.clone_in(allocator)),
+            (None, Some(name)) => {
+                Some(create_token_expression(allocator, self, name, namespace_registry))
+            }
+            (None, None) => None,
+        }
     }
 
     /// Create a dependency with `@Optional()` decorator.
@@ -200,24 +206,26 @@ impl<'a> R3DependencyMetadata<'a> {
         self
     }
 
-    /// Create an `@Attribute()` dependency.
-    pub fn attribute(attribute_name: Ident<'a>) -> Self {
+    /// Create an `@Attribute('attribute_name')` dependency.
+    pub fn attribute(allocator: &'a Allocator, attribute_name: Ident<'a>) -> Self {
         Self {
-            token: Some(attribute_name.clone()),
+            token: None,
             token_source_module: None,
             has_named_import: false,
             token_imported_name: None,
             token_member_path: &[],
             token_is_namespace_import: false,
+            token_expr: Some(
+                allocator
+                    .alloc(crate::factory::attribute_name_type(allocator, Some(attribute_name))),
+            ),
+            is_attribute: true,
             attribute_name: Some(attribute_name),
             host: false,
             optional: false,
             self_: false,
             skip_self: false,
             type_only_invalid: false,
-            token_is_string: false,
-            literal_source: None,
-            token_number: None,
         }
     }
 
@@ -358,18 +366,14 @@ fn compile_inject_dependency<'a>(
 ) -> OutputExpression<'a> {
     let core_namespace = namespace_registry.angular_core_ns();
 
-    // Case 1: Invalid dependency - token is None
-    let Some(ref token_name) = dep.token else {
+    // Case 1: Invalid dependency - no token
+    let Some(token_expr) = dep.token_expression(allocator, namespace_registry) else {
         return create_invalid_factory_dep_call(allocator, core_namespace, index);
     };
 
     // Case 2: @Attribute() dependency
-    if let Some(ref attr_name) = dep.attribute_name {
-        return create_inject_attribute_call(
-            allocator,
-            core_namespace,
-            string_token_expr(allocator, attr_name, dep.literal_source),
-        );
+    if dep.is_attribute {
+        return create_inject_attribute_call(allocator, core_namespace, token_expr);
     }
 
     // Case 3: Regular token injection
@@ -393,9 +397,6 @@ fn compile_inject_dependency<'a>(
 
     // Get the appropriate inject function
     let inject_fn_name = get_inject_fn_name(target);
-
-    // Build the token expression based on whether it's an imported dependency
-    let token_expr = create_token_expression(allocator, dep, token_name, namespace_registry);
 
     // Build the call expression
     // Only include flags if they are non-default OR if optional is true
@@ -429,17 +430,6 @@ pub fn create_token_expression<'a>(
     token_name: &Ident<'a>,
     namespace_registry: &mut NamespaceRegistry<'a>,
 ) -> OutputExpression<'a> {
-    if let Some(number) = dep.token_number {
-        return OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: LiteralValue::Number(number), source_span: None },
-            &allocator,
-        ));
-    }
-    if dep.token_is_string || dep.attribute_name.is_some() {
-        // `@Inject('TOKEN')` injects the string itself; an `@Attribute('name')`
-        // token is the attribute name (ngtsc: `{ token: 'name', attribute: true }`).
-        return string_token_expr(allocator, token_name, dep.literal_source);
-    }
     if let Some(ref source_module) = dep.token_source_module {
         // Check if this token has an existing named import that can be reused
         if dep.has_named_import {
@@ -511,22 +501,6 @@ fn create_invalid_factory_dep_call<'a>(
         },
         &allocator,
     ))
-}
-
-/// A string token or attribute name: its source text when ngtsc keeps it as
-/// written (`literal_source`), else a string literal.
-fn string_token_expr<'a>(
-    allocator: &'a Allocator,
-    value: &Ident<'a>,
-    literal_source: Option<Ident<'a>>,
-) -> OutputExpression<'a> {
-    match literal_source {
-        Some(source) => crate::output::oxc_converter::raw_source(allocator, source),
-        None => OutputExpression::Literal(Box::new_in(
-            LiteralExpr { value: LiteralValue::String(value.clone()), source_span: None },
-            &allocator,
-        )),
-    }
 }
 
 /// Create an `ns.ɵɵinjectAttribute(attrName)` call.
@@ -746,7 +720,7 @@ mod tests {
         // A dep without a token makes the whole factory `ɵɵinvalidFactory()`,
         // so factory compilation never reaches the per-dep call below.
         assert!(dep.is_invalid());
-        assert!(!R3DependencyMetadata::attribute(Ident::from("title")).is_invalid());
+        assert!(!R3DependencyMetadata::attribute(&allocator, Ident::from("title")).is_invalid());
 
         let result =
             compile_inject_dependency(&allocator, &dep, FactoryTarget::Component, 2, &mut registry);
@@ -761,7 +735,7 @@ mod tests {
     #[test]
     fn test_attribute_dependency() {
         let allocator = Allocator::default();
-        let dep = R3DependencyMetadata::attribute(Ident::from("title"));
+        let dep = R3DependencyMetadata::attribute(&allocator, Ident::from("title"));
         let mut registry = NamespaceRegistry::new(&allocator);
 
         let result =

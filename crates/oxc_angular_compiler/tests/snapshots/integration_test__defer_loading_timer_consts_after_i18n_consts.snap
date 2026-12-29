@@ -20,6 +20,13 @@ function TestComponent_DeferLoading_4_Template(rf,ctx) {
     i0.ɵɵtext(3,"\n");
   }
 }
+function TestComponent_DeferPlaceholder_5_Template(rf,ctx) {
+  if ((rf & 1)) {
+    i0.ɵɵtext(0,"\n  ");
+    i0.ɵɵelement(1,"p");
+    i0.ɵɵtext(2,"\n");
+  }
+}
 function TestComponent_Template(rf,ctx) {
   if ((rf & 1)) {
     i0.ɵɵelementStart(0,"span");
@@ -27,9 +34,9 @@ function TestComponent_Template(rf,ctx) {
     i0.ɵɵelementEnd();
     i0.ɵɵtext(2,"\n");
     i0.ɵɵdomTemplate(3,TestComponent_Defer_3_Template,4,0)(4,TestComponent_DeferLoading_4_Template,
-        4,0);
-    i0.ɵɵdefer(5,3,null,4,null,null,1,null,i0.ɵɵdeferEnableTimerScheduling);
-    i0.ɵɵdeferOnViewport(null);
+        4,0)(5,TestComponent_DeferPlaceholder_5_Template,3,0);
+    i0.ɵɵdefer(6,3,null,4,5,null,1,null,i0.ɵɵdeferEnableTimerScheduling);
+    i0.ɵɵdeferOnViewport(1,-1);
     i0.ɵɵdeferPrefetchOnIdle();
   }
 }

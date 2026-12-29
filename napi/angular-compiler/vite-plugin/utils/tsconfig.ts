@@ -2,6 +2,8 @@ import { existsSync, readFileSync, statSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path'
 
+import type Typescript from 'typescript'
+
 /** A tsconfig's `angularCompilerOptions`, as written (no validation). */
 export type AngularCompilerOptions = Record<string, unknown>
 
@@ -69,6 +71,106 @@ function readOptions(
     inherited = { ...inherited, ...readOptions(base, baseConfig, tscCache, nextChain) }
   }
   return { ...inherited, ...own }
+}
+
+// The `compilerOptions` that change what is built: those that the resolvers of
+// Vite and Rolldown read (oxc_resolver), with those that only the compiler
+// reads (`lib` and the ones after it), and those of their TypeScript transforms.
+// The values are compared as written; the paths in some are relative to the
+// file.
+const RESOLVER_OPTIONS = [
+  'baseUrl',
+  'paths',
+  'rootDirs',
+  'customConditions',
+  'moduleSuffixes',
+  'allowJs',
+  'lib',
+  'module',
+  'isolatedModules',
+  'importHelpers',
+]
+const TRANSFORM_OPTIONS = [
+  'target',
+  'useDefineForClassFields',
+  'experimentalDecorators',
+  'emitDecoratorMetadata',
+  'strict',
+  'strictNullChecks',
+  'verbatimModuleSyntax',
+  'preserveValueImports',
+  'importsNotUsedAsValues',
+  'rewriteRelativeImportExtensions',
+  'jsx',
+  'jsxFactory',
+  'jsxFragmentFactory',
+  'jsxImportSource',
+]
+
+/** What the output depends on in an app's tsconfig, to notice a change. */
+export interface TsconfigState {
+  /** The tsconfig, the configs it extends and references, and theirs; also missing ones. */
+  files: string[]
+  /**
+   * False when one of them cannot be parsed, such as a file that is being
+   * written. The texts below say nothing then.
+   */
+  isValid: boolean
+  /** Another text when what `RESOLVER_OPTIONS` are for may differ, `extends` and `references` too. */
+  resolution: string
+  /** Another text when the TypeScript transform may differ. */
+  transform: string
+  /** Another text when an `angularCompilerOptions` value differs. */
+  angular: string
+}
+
+export function readTsconfigState(tsconfigPath: string): TsconfigState {
+  const files = new Set<string>()
+  const resolution: unknown[] = []
+  const transform: unknown[] = []
+  const matches: unknown[] = []
+  let isValid = true
+  let hasReferences = false
+  const visit = (file: string, isProject: boolean) => {
+    if (files.has(file)) return
+    files.add(file)
+    const config = readJsonc(file)
+    if (!isObject(config)) {
+      if (isFile(file)) isValid = false
+      return
+    }
+    const options = isObject(config.compilerOptions) ? config.compilerOptions : {}
+    const pick = (names: string[]) =>
+      names.filter((name) => options[name] !== undefined).map((name) => [name, options[name]])
+    resolution.push([file, config.extends, config.references, pick(RESOLVER_OPTIONS)])
+    const transformOptions = pick(TRANSFORM_OPTIONS)
+    if (transformOptions.length > 0) transform.push([file, transformOptions])
+    matches.push([config.files, config.include, config.exclude])
+    for (const base of tscExtendsPaths(file, config) ?? []) visit(base, false)
+    // Only a project's own references count, not those of a config it extends.
+    if (!isProject || !Array.isArray(config.references)) return
+    for (const reference of config.references) {
+      if (!isObject(reference) || typeof reference.path !== 'string') continue
+      hasReferences = true
+      visit(configFile(resolve(dirname(file), reference.path)), true)
+    }
+  }
+  const file = configFile(resolve(tsconfigPath))
+  visit(file, true)
+  // Which files a config is for: all of them, without references.
+  if (hasReferences) resolution.push(matches)
+  return {
+    files: [...files],
+    isValid,
+    resolution: JSON.stringify(resolution),
+    transform: JSON.stringify(transform),
+    angular: JSON.stringify(readAngularCompilerOptions(file) ?? {}),
+  }
+}
+
+/** The config that a project path stands for (`resolveConfigFileProjectName`). */
+function configFile(path: string): string {
+  return path.endsWith('.json') ? path : join(path, 'tsconfig.json')
 }
 
 /** The string values of a config's `extends`. */
@@ -521,10 +623,11 @@ function isFile(path: string): boolean {
 
 /**
  * `file` parsed as JSON with comments and trailing commas, as tsconfigs are
- * written. With the project's TypeScript installed, its config parser is used,
- * as ngtsc reads the file with it (it also accepts what `JSON.parse` rejects,
- * such as a tab inside a string, `\'` or `0x1`); otherwise `JSON.parse` on the
- * text without its comments and trailing commas.
+ * written. Nearly all are read with `JSON.parse`. ngtsc reads the file with
+ * TypeScript's config parser, which also accepts what `JSON.parse` rejects
+ * (such as a tab inside a string, `\'` or `0x1`): for such a file, the
+ * project's TypeScript is used if it is installed. It is not loaded before,
+ * since that alone takes longer than reading any tsconfig.
  */
 function readJsonc(file: string): unknown {
   let text: string
@@ -533,17 +636,14 @@ function readJsonc(file: string): unknown {
   } catch {
     return undefined
   }
-  const ts = typescriptFor(file)
-  if (ts) {
-    try {
-      const { config, error } = ts.parseConfigFileTextToJson(file, text)
-      return error ? undefined : config
-    } catch {
-      // Fall back to the plain parser below.
-    }
-  }
   try {
     return JSON.parse(stripJsonc(text))
+  } catch {
+    // TypeScript may still accept it.
+  }
+  try {
+    const { config, error } = typescriptFor(file)?.parseConfigFileTextToJson(file, text) ?? {}
+    return error ? undefined : config
   } catch {
     return undefined
   }
@@ -570,6 +670,11 @@ function typescriptFor(file: string): TsConfigParser | undefined {
   return ts ?? undefined
 }
 
+/** The whole of `typescriptFor`. */
+export function projectTypescript(file: string): typeof Typescript | undefined {
+  return typescriptFor(file) as typeof Typescript | undefined
+}
+
 function loadTypescript(from: string): TsConfigParser | undefined {
   try {
     const loaded = createRequire(from)('typescript') as Partial<TsConfigParser>
@@ -583,7 +688,9 @@ function loadTypescript(from: string): TsConfigParser | undefined {
 
 /**
  * `text` with its comments and trailing commas removed (outside strings),
- * and a leading byte order mark dropped.
+ * and a leading byte order mark dropped. What TypeScript reports is kept, for
+ * `JSON.parse` to reject too: a comment without an end, and a comma that
+ * follows no value.
  */
 export function stripJsonc(text: string): string {
   if (text.charCodeAt(0) === 0xfeff) text = text.slice(1)
@@ -591,32 +698,34 @@ export function stripJsonc(text: string): string {
   let i = 0
   // The index in `out` of a comma that may turn out to be trailing.
   let pendingComma = -1
+  // The last character in `out` that is no white space.
+  let last = ''
   while (i < text.length) {
     const char = text[i]
     if (char === '"') {
       pendingComma = -1
+      last = char
       const start = i++
       while (i < text.length && text[i] !== '"') i += text[i] === '\\' ? 2 : 1
       out += text.slice(start, ++i)
     } else if (char === '/' && text[i + 1] === '/') {
-      while (i < text.length && text[i] !== '\n') i++
+      while (i < text.length && !/[\n\r\u2028\u2029]/.test(text[i])) i++
     } else if (char === '/' && text[i + 1] === '*') {
       const end = text.indexOf('*/', i + 2)
-      i = end === -1 ? text.length : end + 2
+      if (end === -1) return out + text.slice(i)
+      i = end + 2
       out += ' '
-    } else if (char === ',') {
-      pendingComma = out.length
-      out += char
-      i++
-    } else if (char === '}' || char === ']') {
-      if (pendingComma !== -1) {
+    } else {
+      if (char === ',') {
+        if (last !== '' && !'{[,:'.includes(last)) pendingComma = out.length
+      } else if ((char === '}' || char === ']') && pendingComma !== -1) {
         out = out.slice(0, pendingComma) + out.slice(pendingComma + 1)
         pendingComma = -1
       }
-      out += char
-      i++
-    } else {
-      if (!/\s/.test(char)) pendingComma = -1
+      if (!/\s/.test(char)) {
+        if (char !== ',') pendingComma = -1
+        last = char
+      }
       out += char
       i++
     }

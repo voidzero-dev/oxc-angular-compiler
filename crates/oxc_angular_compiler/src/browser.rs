@@ -12,7 +12,6 @@ use oxc_ast::ast::{
 };
 use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{VisitMut, walk_mut};
-use oxc_codegen::{Codegen, CodegenOptions};
 use oxc_diagnostics::{OxcDiagnostic, Severity};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
@@ -22,6 +21,9 @@ use oxc_transformer::{
     CompilerAssumptions, DecoratorOptions, ES2017Options, ES2018Options, ES2026Options, EnvOptions,
     HelperLoaderMode, HelperLoaderOptions, TransformOptions, Transformer, TypeScriptOptions,
 };
+
+use crate::parser::{source_fits, too_deep_source};
+use crate::util::print_program::print_program;
 
 /// Options for [`transform_for_browser`].
 #[derive(Debug, Clone, Default)]
@@ -56,6 +58,9 @@ pub fn transform_for_browser(
     filename: &str,
     options: &BrowserTransformOptions,
 ) -> BrowserTransformResult {
+    if !source_fits(code) {
+        return BrowserTransformResult { errors: vec![too_deep_source()], ..Default::default() };
+    }
     // Bundler ids can carry a query (`a.ts?v=1`); the extension comes before it.
     let path = filename.split_once('?').map_or(filename, |(path, _)| path);
     let mut source_type = SourceType::from_path(path).unwrap_or_else(|_| SourceType::mjs());
@@ -120,13 +125,8 @@ pub fn transform_for_browser(
         };
     }
 
-    let codegen = Codegen::new()
-        .with_options(CodegenOptions {
-            source_map_path: options.sourcemap.then(|| PathBuf::from(path)),
-            ..CodegenOptions::default()
-        })
-        .with_source_text(code)
-        .build(&program);
+    let map_path = options.sourcemap.then(|| PathBuf::from(path));
+    let codegen = print_program(allocator, &mut program, code, map_path, true);
     BrowserTransformResult {
         code: codegen.code,
         map: codegen.map.map(|m| m.to_json_string()),

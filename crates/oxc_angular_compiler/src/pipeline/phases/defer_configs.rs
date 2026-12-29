@@ -16,6 +16,7 @@
 //! (collectI18nConsts), ensuring correct const array ordering.
 
 use oxc_allocator::{Box, Vec as OxcVec};
+use rustc_hash::FxHashMap;
 
 use crate::ast::expression::{AbsoluteSourceSpan, LiteralPrimitive, LiteralValue, ParseSpan};
 use crate::ir::enums::DeferOpModifierKind;
@@ -27,10 +28,13 @@ use crate::pipeline::compilation::ComponentCompilationJob;
 #[derive(Clone)]
 struct DeferTimingConfig {
     xref: XrefId,
-    placeholder_minimum_time: Option<u32>,
-    loading_minimum_time: Option<u32>,
-    loading_after_time: Option<u32>,
+    placeholder_minimum_time: Option<f64>,
+    loading_minimum_time: Option<f64>,
+    loading_after_time: Option<f64>,
 }
+
+/// The `placeholderConfig` and the `loadingConfig` of a defer block.
+type ConfigExprs<'a> = (Option<Box<'a, IrExpression<'a>>>, Option<Box<'a, IrExpression<'a>>>);
 
 /// Configures defer instructions with trigger and dependency information.
 ///
@@ -67,11 +71,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
     //
     // This matches Angular TS's defer_configs.ts which uses:
     //   op.loadingConfig = new ir.ConstCollectedExpr(literalOrArrayLiteral([...]))
-    let mut config_exprs: std::vec::Vec<(
-        XrefId,
-        Option<Box<'_, IrExpression<'_>>>,
-        Option<Box<'_, IrExpression<'_>>>,
-    )> = Vec::new();
+    let mut config_exprs: FxHashMap<XrefId, ConfigExprs<'_>> = FxHashMap::default();
 
     let span = ParseSpan { start: 0, end: 0 };
     let source_span = AbsoluteSourceSpan { start: 0, end: 0 };
@@ -91,7 +91,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
 
             // minimumTime: number or null
             let min_val = match config.loading_minimum_time {
-                Some(t) => LiteralValue::Number(t as f64),
+                Some(t) => LiteralValue::Number(t),
                 None => LiteralValue::Null,
             };
             elements.push(IrExpression::Ast(Box::new_in(
@@ -105,7 +105,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
 
             // afterTime: number or null
             let after_val = match config.loading_after_time {
-                Some(t) => LiteralValue::Number(t as f64),
+                Some(t) => LiteralValue::Number(t),
                 None => LiteralValue::Null,
             };
             elements.push(IrExpression::Ast(Box::new_in(
@@ -140,11 +140,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
             let mut spreads = oxc_allocator::Vec::with_capacity_in(1, &allocator);
             elements.push(IrExpression::Ast(Box::new_in(
                 crate::ast::expression::AngularExpression::LiteralPrimitive(Box::new_in(
-                    LiteralPrimitive {
-                        span,
-                        source_span,
-                        value: LiteralValue::Number(min_time as f64),
-                    },
+                    LiteralPrimitive { span, source_span, value: LiteralValue::Number(min_time) },
                     &allocator,
                 )),
                 &allocator,
@@ -168,7 +164,7 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
             ));
         }
 
-        config_exprs.push((config.xref, placeholder_config_expr, loading_config_expr));
+        config_exprs.insert(config.xref, (placeholder_config_expr, loading_config_expr));
     }
 
     // Update DeferOp with config expressions
@@ -178,11 +174,10 @@ pub fn configure_defer_instructions(job: &mut ComponentCompilationJob<'_>) {
             for op in view.create.iter_mut() {
                 if let CreateOp::Defer(defer) = op {
                     // Find the config expressions for this defer block
-                    if let Some((_, placeholder_expr, loading_expr)) =
-                        config_exprs.iter_mut().find(|(xref, _, _)| *xref == defer.xref)
+                    if let Some((placeholder_expr, loading_expr)) = config_exprs.remove(&defer.xref)
                     {
-                        defer.placeholder_config = placeholder_expr.take();
-                        defer.loading_config = loading_expr.take();
+                        defer.placeholder_config = placeholder_expr;
+                        defer.loading_config = loading_expr;
                     }
                 }
             }

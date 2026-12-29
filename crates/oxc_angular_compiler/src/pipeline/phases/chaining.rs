@@ -17,6 +17,7 @@
 
 use oxc_allocator::Box;
 use oxc_diagnostics::OxcDiagnostic;
+use oxc_span::Span;
 
 use crate::output::ast::{InvokeFunctionExpr, OutputExpression, OutputStatement};
 use crate::pipeline::compilation::{ComponentCompilationJob, HostBindingCompilationJob};
@@ -272,23 +273,22 @@ fn chain_statements<'a>(
         }
     }
 
-    // Third pass: apply chains and collect indices to remove
-    let mut to_remove: Vec<usize> = Vec::new();
+    // Third pass: apply chains
+    let mut is_chained = vec![false; statements.len()];
     for (start_idx, indices) in chains {
         // Chain all statements after the first into the first
         for &idx in indices.iter().skip(1) {
             if let Some((_, args)) = stmt_info[idx].take() {
-                chain_into_statement(allocator, &mut statements[start_idx], args);
-                to_remove.push(idx);
+                let source_span = call_span(&statements[idx]);
+                chain_into_statement(allocator, &mut statements[start_idx], args, source_span);
+                is_chained[idx] = true;
             }
         }
     }
 
-    // Sort and remove in reverse order
-    to_remove.sort_unstable();
-    for &idx in to_remove.iter().rev() {
-        statements.remove(idx);
-    }
+    // Remove the statements that are now part of the first one of their chain
+    let mut is_chained = is_chained.iter();
+    statements.retain(|_| is_chained.next() == Some(&false));
 }
 
 /// Gets the instruction name from a statement if it's a chainable instruction call.
@@ -302,6 +302,17 @@ fn get_instruction_name<'a>(stmt: &'a OutputStatement<'a>) -> Option<&'a str> {
         }
     }
     None
+}
+
+/// The span of the template that an instruction call statement is for.
+fn call_span(stmt: &OutputStatement<'_>) -> Option<Span> {
+    if let OutputStatement::Expression(expr_stmt) = stmt
+        && let OutputExpression::InvokeFunction(invoke) = &expr_stmt.expr
+    {
+        invoke.source_span
+    } else {
+        None
+    }
 }
 
 /// Extracts the arguments from an instruction call statement.
@@ -375,6 +386,9 @@ fn clone_expression<'a>(
                     quoted: entry.quoted,
                     is_spread: entry.is_spread,
                     key_as_written: entry.key_as_written,
+                    shorthand: entry.shorthand,
+                    comments: entry.comments,
+                    key_span: entry.key_span,
                 });
             }
             OutputExpression::LiteralMap(Box::new_in(
@@ -664,6 +678,10 @@ fn clone_expression<'a>(
             }
             let mut raw_message_parts = oxc_allocator::Vec::new_in(&allocator);
             raw_message_parts.extend(loc.raw_message_parts.iter().copied());
+            let mut message_part_spans = oxc_allocator::Vec::new_in(&allocator);
+            message_part_spans.extend(loc.message_part_spans.iter().copied());
+            let mut placeholder_spans = oxc_allocator::Vec::new_in(&allocator);
+            placeholder_spans.extend(loc.placeholder_spans.iter().copied());
             let mut placeholder_names = oxc_allocator::Vec::new_in(&allocator);
             for name in loc.placeholder_names.iter() {
                 placeholder_names.push(name.clone());
@@ -679,7 +697,9 @@ fn clone_expression<'a>(
                     custom_id: loc.custom_id.clone(),
                     message_parts,
                     raw_message_parts,
+                    message_part_spans,
                     placeholder_names,
+                    placeholder_spans,
                     expressions,
                     source_span: loc.source_span,
                 },
@@ -714,7 +734,11 @@ fn clone_expression<'a>(
             &allocator,
         )),
         OutputExpression::RawSource(raw) => OutputExpression::RawSource(Box::new_in(
-            RawSourceExpr { source: raw.source.clone(), source_span: raw.source_span },
+            RawSourceExpr {
+                source: raw.source.clone(),
+                is_copy: raw.is_copy,
+                source_span: raw.source_span,
+            },
             &allocator,
         )),
     }
@@ -742,6 +766,7 @@ fn clone_statement<'a>(
                 &allocator,
             ))
         }
+        OutputStatement::TsIgnore => OutputStatement::TsIgnore,
         OutputStatement::DeclareFunction(func) => {
             let mut params = oxc_allocator::Vec::new_in(&allocator);
             for param in func.params.iter() {
@@ -812,6 +837,7 @@ fn chain_into_statement<'a>(
     allocator: &'a oxc_allocator::Allocator,
     stmt: &mut OutputStatement<'a>,
     additional_args: oxc_allocator::Vec<'a, OutputExpression<'a>>,
+    source_span: Option<Span>,
 ) -> bool {
     if let OutputStatement::Expression(expr_stmt) = stmt {
         // Get the current expression and wrap it in an additional call
@@ -833,7 +859,7 @@ fn chain_into_statement<'a>(
                 args: additional_args,
                 pure: false,
                 optional: false,
-                source_span: None,
+                source_span,
             },
             &allocator,
         ));

@@ -243,7 +243,7 @@ fn only_angular_initializer_apis_are_lowered() {
     let props: String = props.chars().filter(|c| !c.is_whitespace()).collect();
     assert!(
         props.starts_with(
-            r#"propDecorators={a:[{type:ng.Input,args:[{isSignal:true,alias:"a",required:false,transform:undefined}]}],e:[{type:ng.ContentChild,args:["y",{isSignal:true}]}]};"#
+            r#"propDecorators={a:[{type:ng.Input,args:[{isSignal:true,alias:"a",required:false}]}],e:[{type:ng.ContentChild,args:["y",{isSignal:true}]}]};"#
         ),
         "Got:\n{out}"
     );

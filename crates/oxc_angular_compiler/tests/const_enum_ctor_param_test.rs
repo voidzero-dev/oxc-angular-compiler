@@ -249,18 +249,16 @@ export class Svc {
 }
 
 #[test]
-fn const_enum_factory_dep_is_unchanged() {
-    // Only the metadata `type:` follows ngtsc; the factory keeps its token
-    // (ngtsc: `ɵɵinvalidFactory()` / `deps: "invalid"`).
+fn const_enum_type_makes_the_factory_invalid() {
     let source = "import { Injectable } from '@angular/core';
 const enum Local { A = 1 }
 @Injectable()
 export class Svc { constructor(l: Local) {} }";
     let full = compile(source, CompilationMode::Full);
-    assert_contains(&full, "i0.ɵɵinject(Local)");
+    assert_contains(&full, "Svc_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}");
     assert_eq!(ctor_params(&full), "[{type:undefined}]");
     let partial = compile(source, CompilationMode::Partial);
-    assert_contains(&partial, "deps:[{token:Local}]");
+    assert_contains(&partial, "deps:\"invalid\"");
     assert_eq!(ctor_params(&partial), "[{type:undefined}]");
 }
 
@@ -312,6 +310,29 @@ export class Svc {
                 "{mode:?}"
             );
         }
+    }
+
+    #[test]
+    fn imported_const_enum_type_makes_the_factory_invalid() {
+        let dir = TempDir::new().unwrap();
+        write(&dir, "keys.ts", KEYS);
+        let source = "import { Injectable } from '@angular/core';
+import { KeyCodes, Plain, KeyCodes as KC } from './keys';
+@Injectable()
+export class A { constructor(k: KeyCodes) {} }
+@Injectable()
+export class B { constructor(k: KC) {} }
+@Injectable()
+export class C { constructor(p: Plain) {} }";
+        let path = write(&dir, "a.ts", source);
+        let full = compile_at(&path, source, &options(CompilationMode::Full, true));
+        assert_contains(&full, "A_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}");
+        assert_contains(&full, "B_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}");
+        assert_contains(&full, "C)(i0.ɵɵinject(i1.Plain));}");
+        let partial = compile_at(&path, source, &options(CompilationMode::Partial, true));
+        assert_contains(&partial, "type:A,deps:\"invalid\"");
+        assert_contains(&partial, "type:B,deps:\"invalid\"");
+        assert_contains(&partial, "type:C,deps:[{token:i1.Plain}]");
     }
 
     #[test]

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -29,7 +29,7 @@ function install(dir: string, version: string): void {
 }
 
 afterEach(() => {
-  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true })
+  for (const dir of dirs.splice(0)) rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 describe('parseAngularVersion', () => {
@@ -73,6 +73,13 @@ describe('installedAngularVersion', () => {
     }
   })
 
+  it('reads a package.json with a byte order mark', () => {
+    const root = project('21.2.1')
+    const file = join(root, 'node_modules/@angular/core/package.json')
+    writeFileSync(file, `\uFEFF${readFileSync(file, 'utf8')}`)
+    expect(installedAngularVersion(root)).toEqual({ major: 21, minor: 2, patch: 1 })
+  })
+
   it('gives undefined without a readable package', () => {
     const root = project()
     mkdirSync(join(root, 'node_modules/@angular/core'), { recursive: true })
@@ -107,7 +114,7 @@ async function transform(options: PluginOptions, root: string): Promise<string> 
   try {
     const result = await plugin.transform.handler.call(
       {
-        error(message: string) {
+        error({ message }: { message: string }) {
           throw new Error(message)
         },
         warn() {},

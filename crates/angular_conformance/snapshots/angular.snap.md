@@ -12,10 +12,10 @@
 | html_lexer | 297 | 0 | 0 | 0 | 297 | 100.0% |
 | html_parser | 90 | 0 | 0 | 0 | 90 | 100.0% |
 | html_whitespace | 21 | 0 | 0 | 0 | 21 | 100.0% |
-| r3_transform | 180 | 4 | 0 | 0 | 184 | 97.8% |
+| r3_transform | 184 | 0 | 0 | 0 | 184 | 100.0% |
 | shadow_css | 187 | 0 | 0 | 0 | 187 | 100.0% |
 | style_parser | 15 | 0 | 0 | 0 | 15 | 100.0% |
-| **Total** | **1451** | **4** | **1** | **0** | **1456** | **99.7%** |
+| **Total** | **1455** | **0** | **1** | **0** | **1456** | **99.9%** |
 
 ## Failed Tests
 
@@ -26,122 +26,6 @@ Path: `parser/parseAction/template literals/should report error if interpolation
 
 **Error:**
 ```
-Unexpected parse errors: ["Unexpected token } at column 10 in [`hello ${}`]", "Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
-```
-
-### r3_transform
-
-#### should ignore <script> elements inherited into custom namespaces: ExpectFromHtml { input: "<xhtml:div xmlns:xhtml=\"http://www.w3.org/1999/xhtml\"><script [textContent]=\"evil\"></script><span>safe</span></xhtml:div>", expected: [Array [String("Element"), String(":xhtml:div")], Array [String("TextAttribute"), String(":xmlns:xhtml"), String("http://www.w3.org/1999/xhtml")], Array [String("Element"), String(":xhtml:span")], Array [String("Text"), String("safe")]], ignore_error: false }
-Path: `R3 template transform/<script> and <style> elements/should ignore <script> elements inherited into custom namespaces`
-
-**Expected:**
-```
-[Element, :xhtml:div]
-[TextAttribute, :xmlns:xhtml, http://www.w3.org/1999/xhtml]
-[Element, :xhtml:span]
-[Text, safe]
-```
-
-**Actual:**
-```
-[Element, :xhtml:div]
-[TextAttribute, :xmlns:xhtml, http://www.w3.org/1999/xhtml]
-[Element, :xhtml:script]
-[BoundAttribute, 0, textContent, evil]
-[Element, :xhtml:span]
-[Text, safe]
-```
-
-**Diff:**
-```diff
- [Element, :xhtml:div]
- [TextAttribute, :xmlns:xhtml, http://www.w3.org/1999/xhtml]
-+[Element, :xhtml:script]
-+[BoundAttribute, 0, textContent, evil]
- [Element, :xhtml:span]
- [Text, safe]
-
-```
-
-#### should ignore custom-namespaced <script> elements inside of elements with ngNonBindable: ExpectFromHtml { input: "<foo:div ngNonBindable><script>evil</script><span>safe</span></foo:div>", expected: [Array [String("Element"), String(":foo:div")], Array [String("TextAttribute"), String("ngNonBindable"), String("")], Array [String("Element"), String(":foo:span")], Array [String("Text"), String("safe")]], ignore_error: false }
-Path: `R3 template transform/ngNonBindable/should ignore custom-namespaced <script> elements inside of elements with ngNonBindable`
-
-**Expected:**
-```
-[Element, :foo:div]
-[TextAttribute, ngNonBindable, ]
-[Element, :foo:span]
-[Text, safe]
-```
-
-**Actual:**
-```
-[Element, :foo:div]
-[TextAttribute, ngNonBindable, ]
-[Element, :foo:script]
-[Text, evil]
-[Element, :foo:span]
-[Text, safe]
-```
-
-**Diff:**
-```diff
- [Element, :foo:div]
- [TextAttribute, ngNonBindable, ]
-+[Element, :foo:script]
-+[Text, evil]
- [Element, :foo:span]
- [Text, safe]
-
-```
-
-#### should parse a valid @content block: ExpectFromHtml { input: "\n        @content(icon) {\n          <span>Icon content</span>\n        }\n      ", expected: [Array [String("ContentBlock"), String("icon")], Array [String("Element"), String("span")], Array [String("Text"), String("Icon content")]], ignore_error: false }
-Path: `R3 template transform/@content blocks/should parse a valid @content block`
-
-**Expected:**
-```
-[ContentBlock, icon]
-[Element, span]
-[Text, Icon content]
-```
-
-**Actual:**
-```
-
-```
-
-**Diff:**
-```diff
--[ContentBlock, icon]
--[Element, span]
--[Text, Icon content]
-
-```
-
-#### should parse a valid @content block with variables: ExpectFromHtml { input: "\n        @content(icon; let a, b) {\n          <span>Icon content</span>\n        }\n      ", expected: [Array [String("ContentBlock"), String("icon")], Array [String("Variable"), String("a"), String("")], Array [String("Variable"), String("b"), String("")], Array [String("Element"), String("span")], Array [String("Text"), String("Icon content")]], ignore_error: false }
-Path: `R3 template transform/@content blocks/should parse a valid @content block with variables`
-
-**Expected:**
-```
-[ContentBlock, icon]
-[Variable, a, ]
-[Variable, b, ]
-[Element, span]
-[Text, Icon content]
-```
-
-**Actual:**
-```
-
-```
-
-**Diff:**
-```diff
--[ContentBlock, icon]
--[Variable, a, ]
--[Variable, b, ]
--[Element, span]
--[Text, Icon content]
-
+Unexpected parse errors: ["Parser Error: Unexpected token } at column 10 in [`hello ${}`]", "Parser Error: Template literal interpolation cannot be empty at column 10 in [`hello ${}`]"]
 ```
 

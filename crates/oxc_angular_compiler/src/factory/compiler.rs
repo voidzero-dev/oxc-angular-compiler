@@ -173,6 +173,10 @@ pub fn compile_factory_function<'a>(
         return compile_inherited_factory(allocator, core_namespace, base, factory_name);
     }
 
+    // A dependency may be invalid in a way only other files tell.
+    let ignore_types =
+        ctor_expr.is_some() && matches!(&base.deps, R3FactoryDeps::Valid(deps) if !deps.is_empty());
+
     let mut body: Vec<'a, OutputStatement<'a>> = Vec::new_in(&allocator);
     let ret_expr: Option<OutputExpression<'a>>;
 
@@ -229,6 +233,7 @@ pub fn compile_factory_function<'a>(
                 &mut body,
                 &factory_type_param,
                 ctor_expr,
+                ignore_types,
                 factory_expr,
             ));
         }
@@ -240,6 +245,7 @@ pub fn compile_factory_function<'a>(
                 &mut body,
                 &factory_type_param,
                 ctor_expr,
+                ignore_types,
                 expr_meta.expression.clone_in(allocator),
             ));
         }
@@ -262,6 +268,9 @@ pub fn compile_factory_function<'a>(
         }
         Some(expr) => {
             // Return the result
+            if ignore_types {
+                body.push(OutputStatement::TsIgnore);
+            }
             body.push(OutputStatement::Return(Box::new_in(
                 ReturnStatement { value: expr, source_span: None },
                 &allocator,
@@ -307,6 +316,7 @@ fn make_conditional_factory<'a>(
     body: &mut Vec<'a, OutputStatement<'a>>,
     factory_type_param: &Ident<'a>,
     ctor_expr: Option<OutputExpression<'a>>,
+    ignore_ctor_types: bool,
     non_ctor_expr: OutputExpression<'a>,
 ) -> OutputExpression<'a> {
     let conditional_factory_var = Ident::from("__ngConditionalFactory__");
@@ -386,8 +396,12 @@ fn make_conditional_factory<'a>(
 
     // Create the if statement
     let mut true_case = Vec::new_in(&allocator);
+    if ignore_ctor_types {
+        true_case.push(OutputStatement::TsIgnore);
+    }
     true_case.push(true_stmt);
     let mut false_case = Vec::new_in(&allocator);
+    false_case.push(OutputStatement::TsIgnore);
     false_case.push(false_stmt);
 
     body.push(OutputStatement::If(Box::new_in(

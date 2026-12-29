@@ -379,8 +379,8 @@ fn transform_context_expr<'a>(
                 // Angular throws: "No context found for reference to view X from view Y"
                 // This indicates a compiler bug (missing context variable generation).
                 errors.borrow_mut().push(OxcDiagnostic::error(format!(
-                    "No context found for reference to view {:?} from view {:?}",
-                    ctx_expr.view, view_xref
+                    "No context found for reference to view {} from view {}",
+                    ctx_expr.view.0, view_xref.0
                 )));
             }
         }

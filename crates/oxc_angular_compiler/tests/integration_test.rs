@@ -595,8 +595,10 @@ fn test_defer_with_loading() {
 
 #[test]
 fn test_defer_on_viewport() {
-    let js =
-        compile_template_to_js(r"@defer (on viewport) { <heavy-component /> }", "TestComponent");
+    let js = compile_template_to_js(
+        r"@defer (on viewport) { <heavy-component /> } @placeholder { <p></p> }",
+        "TestComponent",
+    );
     insta::assert_snapshot!("defer_on_viewport", js);
 }
 
@@ -691,8 +693,7 @@ export class Parent {}
     // The resolver expression must be wired into `ɵɵdefer(...)` as a non-null
     // third argument.
     assert!(
-        code.contains("ɵɵdefer(1,0,() =>[import(\"./lazy\")")
-            || code.contains("ɵɵdefer(1,0,()=>[import(\"./lazy\")"),
+        collapsed.contains("ɵɵdefer(1,0,()=>[/*@ts-ignore*/import(\"./lazy\")"),
         "ɵɵdefer's 3rd argument (resolverFn) must be the deferrable-deps arrow function. Output:\n{code}"
     );
 
@@ -940,14 +941,14 @@ export class Parent {}
         "Symbol used in both `imports` and `deferredImports` must yield a diagnostic. Output:\n{}",
         result.code
     );
-    let any_overlap_msg = result.diagnostics.iter().any(|d| {
-        let s = format!("{d}");
-        s.contains("`@Component.imports`") && s.contains("`@Component.deferredImports`")
-    });
+    // One import that both lists use stays, and ngtsc says that first.
+    let messages: Vec<_> = result.diagnostics.iter().map(|d| d.message.as_ref()).collect();
     assert!(
-        any_overlap_msg,
-        "Diagnostic should mention both `@Component.imports` and `@Component.deferredImports`. Got: {:?}",
-        result.diagnostics
+        matches!(messages[..], [message] if message.starts_with(
+            "This import contains symbols that are used both inside and outside of the \
+             `@Component.deferredImports` fields in the file."
+        )),
+        "{messages:?}"
     );
 }
 
@@ -1346,9 +1347,9 @@ fn test_template_literal_pipe_in_child_view() {
 // ============================================================================
 
 #[test]
-fn test_let_self_reference_replaced_with_undefined() {
+fn test_let_self_reference_replaced_with_invalid() {
     // A @let that references itself (self-reference) should have that reference
-    // replaced with `undefined`, matching Angular's behavior.
+    // replaced with `ɵɵinvalid()`, matching Angular's behavior.
     // Angular walks backward from the declaration op and replaces LexicalRead
     // in the declaration op itself.
     let js = compile_template_to_js(r"@let x = x + 1; <div>{{x}}</div>", "TestComponent");
@@ -1893,10 +1894,9 @@ fn test_nested_for_loops() {
 
 #[test]
 fn test_nested_for_with_outer_scope_track() {
-    // Reproduces the bug where inner @for track expression captures outer-scope variable.
-    // The inner @for's `track group.id` references `group` from the outer @for.
-    // Angular generates `function _forTrack1($index,$item) { return this.group.id; }` with
-    // usesComponentInstance=true, NOT an arrow function with an out-of-scope identifier.
+    // The inner @for's `track group.id` references `group` from the outer @for, which a
+    // tracking function cannot read. Angular generates
+    // `const _forTrack1 = ($index,$item) => i0.ɵɵinvalid().id`.
     let js = compile_template_to_js(
         r"@for (group of groups; track group.id) { @for (item of group.items; track group.id) { <span>{{item.name}}</span> } }",
         "TestComponent",
@@ -6033,6 +6033,13 @@ export class TestComponent {}
         ..Default::default()
     };
     assert!(compiles_dom_only(source, Some(&options)));
+
+    // ngtsc 21.2.28, 22.1.8 and 22.3.4 evaluate the value, so a cast is no
+    // different.
+    for empty in ["[] as any[]", "([])", "[]!"] {
+        let source = source.replace("imports: []", &format!("imports: {empty}"));
+        assert!(compiles_dom_only(&source, Some(&options)), "`imports: {empty}`");
+    }
 }
 
 /// Empty `imports` and `deferredImports` keep DomOnly mode.
@@ -6060,8 +6067,9 @@ export class TestComponent {}
 }
 
 /// Anything Oxc cannot prove empty keeps Full mode: imports through an
-/// identifier, a spread, `forwardRef`, `deferredImports`, or a spread in the
-/// decorator object that could add them.
+/// identifier, a spread, `forwardRef` or `deferredImports`. A spread in the
+/// decorator object can't add them, since ngtsc's `reflectObjectLiteral`
+/// reads only `key: value` properties.
 #[test]
 fn test_full_mode_used_when_imports_are_not_provably_empty() {
     for config in [
@@ -6069,14 +6077,11 @@ fn test_full_mode_used_when_imports_are_not_provably_empty() {
         "imports: [...SHARED],",
         "imports: [forwardRef(() => Other)],",
         "deferredImports: [Other],",
-        "imports: [] as any[],",
-        "...BASE,",
     ] {
         let source = format!(
             "import {{ Component, forwardRef }} from '@angular/core';\n\
              const SHARED: any[] = [];\n\
-             const BASE = {{}};\n\
-             class Other {{}}\n\
+             @Component({{ selector: 'other', template: '' }}) class Other {{}}\n\
              @Component({{ selector: 'app-test', {config} template: '<div>@defer {{ <p>x</p> }}</div>' }})\n\
              export class TestComponent {{}}\n"
         );
@@ -6087,6 +6092,13 @@ fn test_full_mode_used_when_imports_are_not_provably_empty() {
         };
         assert!(!compiles_dom_only(&source, Some(&options)), "`{config}` should keep Full mode");
     }
+    let spread = r"
+import { Component } from '@angular/core';
+const BASE = { imports: [] };
+@Component({ selector: 'app-test', ...BASE, template: '<div>@defer { <p>x</p> }</div>' })
+export class TestComponent {}
+";
+    assert!(compiles_dom_only(spread, None));
 }
 
 /// A standalone scope holds the component itself, so a template that uses its
@@ -7009,7 +7021,10 @@ fn test_i18n_attribute_with_empty_value_has_no_message() {
 #[test]
 fn test_i18n_custom_interpolation_placeholder_name() {
     let js = compile_i18n_component(r#"<span i18n>Hello {{ name // i18n(ph="PH") }}</span>"#);
-    assert_contains(&js, "goog.getMsg(\"Hello {$ph}\",{\"ph\":\"\\uFFFD0\\uFFFD\"})");
+    assert_contains(
+        &js,
+        "goog.getMsg(\"Hello {$ph}\",{\"ph\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"ph\":\"{{ name // i18n(ph=\\\"PH\\\") }}\"}})",
+    );
     assert_contains(&js, "$localize `Hello ${\"\\uFFFD0\\uFFFD\"}:PH:`");
 }
 
@@ -7038,7 +7053,7 @@ fn test_i18n_structural_directive_element_placeholders() {
     let js = compile_i18n_component(r#"<div i18n><span *ngIf="count">x</span></div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"{$startTagSpan}x{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#1:1\\uFFFD\\uFFFD/*2:1\\uFFFD\",\"startTagSpan\":\"\\uFFFD*2:1\\uFFFD\\uFFFD#1:1\\uFFFD\"})",
+        "goog.getMsg(\"{$startTagSpan}x{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#1:1\\uFFFD\\uFFFD/*2:1\\uFFFD\",\"startTagSpan\":\"\\uFFFD*2:1\\uFFFD\\uFFFD#1:1\\uFFFD\"},{original_code:{\"closeTagSpan\":\"</span>\",\"startTagSpan\":\"<span *ngIf=\\\"count\\\">\"}})",
     );
     assert!(!js.contains("i18nPostprocess"), "No post-processing expected:\n{js}");
 }
@@ -7157,7 +7172,7 @@ fn test_i18n_void_element_placeholder() {
     let js = compile_i18n_component(r#"<div i18n><img src="a.png"> is my logo</div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"{$tagImg} is my logo\",{\"tagImg\":\"\\uFFFD#2\\uFFFD\\uFFFD/#2\\uFFFD\"})",
+        "goog.getMsg(\"{$tagImg} is my logo\",{\"tagImg\":\"\\uFFFD#2\\uFFFD\\uFFFD/#2\\uFFFD\"},{original_code:{\"tagImg\":\"<img src=\\\"a.png\\\">\"}})",
     );
 }
 
@@ -7169,7 +7184,7 @@ fn test_i18n_nested_tag_placeholder_names() {
         compile_i18n_component(r#"<div i18n><span title="x">a<span>inner</span></span></div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"{$startTagSpan_1}a{$startTagSpan}inner{$closeTagSpan}{$closeTagSpan}\",{\"closeTagSpan\":\"[\\uFFFD/#3\\uFFFD|\\uFFFD/#2\\uFFFD]\",\"startTagSpan\":\"\\uFFFD#3\\uFFFD\",\"startTagSpan_1\":\"\\uFFFD#2\\uFFFD\"})",
+        "goog.getMsg(\"{$startTagSpan_1}a{$startTagSpan}inner{$closeTagSpan}{$closeTagSpan}\",{\"closeTagSpan\":\"[\\uFFFD/#3\\uFFFD|\\uFFFD/#2\\uFFFD]\",\"startTagSpan\":\"\\uFFFD#3\\uFFFD\",\"startTagSpan_1\":\"\\uFFFD#2\\uFFFD\"},{original_code:{\"closeTagSpan\":\"</span>\",\"startTagSpan\":\"<span>\",\"startTagSpan_1\":\"<span title=\\\"x\\\">\"}})",
     );
 }
 
@@ -7189,7 +7204,10 @@ fn test_i18n_ng_content_placeholder_values() {
 #[test]
 fn test_i18n_custom_placeholder_name_with_spaces() {
     let js = compile_i18n_component(r#"<div i18n>Hi {{ name // i18n(ph = "who") }}</div>"#);
-    assert_contains(&js, "goog.getMsg(\"Hi {$who}\",{\"who\":\"\\uFFFD0\\uFFFD\"})");
+    assert_contains(
+        &js,
+        "goog.getMsg(\"Hi {$who}\",{\"who\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"who\":\"{{ name // i18n(ph = \\\"who\\\") }}\"}})",
+    );
     assert_contains(&js, "$localize `Hi ${\"\\uFFFD0\\uFFFD\"}:WHO:`");
 }
 
@@ -7201,7 +7219,7 @@ fn test_i18n_block_on_element_with_structural_directive() {
         compile_i18n_component(r#"<div i18n *ngIf="visible">Some <span>{{ name }}</span></div>"#);
     assert_contains(
         &js,
-        "goog.getMsg(\"Some {$startTagSpan}{$interpolation}{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startTagSpan\":\"\\uFFFD#2\\uFFFD\"})",
+        "goog.getMsg(\"Some {$startTagSpan}{$interpolation}{$closeTagSpan}\",{\"closeTagSpan\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startTagSpan\":\"\\uFFFD#2\\uFFFD\"},{original_code:{\"closeTagSpan\":\"</span>\",\"interpolation\":\"{{ name }}\",\"startTagSpan\":\"<span>\"}})",
     );
 }
 
@@ -7214,11 +7232,11 @@ fn test_i18n_text_interpolation_next_to_i18n_attribute() {
     );
     assert_contains(
         &js,
-        "goog.getMsg(\"{$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"})",
+        "goog.getMsg(\"{$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"interpolation\":\"{{ name }}\"}})",
     );
     assert_contains(
         &js,
-        "goog.getMsg(\"{$interpolation}{$startHeadingLevel1}{$closeHeadingLevel1}\",{\"closeHeadingLevel1\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startHeadingLevel1\":\"\\uFFFD#2\\uFFFD\"})",
+        "goog.getMsg(\"{$interpolation}{$startHeadingLevel1}{$closeHeadingLevel1}\",{\"closeHeadingLevel1\":\"\\uFFFD/#2\\uFFFD\",\"interpolation\":\"\\uFFFD0\\uFFFD\",\"startHeadingLevel1\":\"\\uFFFD#2\\uFFFD\"},{original_code:{\"closeHeadingLevel1\":\"</h1>\",\"interpolation\":\"{{ name }}\",\"startHeadingLevel1\":\"<h1 i18n-title title=\\\"{{ name }}\\\">\"}})",
     );
 }
 
@@ -7309,7 +7327,7 @@ fn test_i18n_literal_placeholder_like_text() {
     let js = compile_i18n_component(r"<div i18n>&#123;\\path and &#123;$x&#125; {{ name }}</div>");
     assert_contains(
         &js,
-        "goog.getMsg(\"{\\\\path and {$x} {$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"})",
+        "goog.getMsg(\"{\\\\path and {$x} {$interpolation}\",{\"interpolation\":\"\\uFFFD0\\uFFFD\"},{original_code:{\"interpolation\":\"{{ name }}\"}})",
     );
     assert_contains(&js, "$localize `{\\\\path and {$x} ${\"\\uFFFD0\\uFFFD\"}:INTERPOLATION:`");
 }
@@ -7960,6 +7978,8 @@ fn test_defer_loading_timer_consts_after_i18n_consts() {
   <div>Deferred content</div>
 } @loading (minimum 100ms) {
   <div>Loading...</div>
+} @placeholder {
+  <p></p>
 }"#,
         "TestComponent",
     );
@@ -9470,7 +9490,8 @@ import { Component } from '@angular/core';
 export class AppComponent {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9522,7 +9543,8 @@ import { Component } from '@angular/core';
 export class AppComponent {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9560,7 +9582,8 @@ import { Component } from '@angular/core';
 export class AppComponent {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9592,7 +9615,8 @@ export class AppComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9634,7 +9658,8 @@ export class DemoPipe implements PipeTransform {
 export let sample: Get<{ a: 1 }, 'a'> | undefined;
 "#;
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "demo.pipe.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -9698,7 +9723,8 @@ export class AppComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9736,7 +9762,8 @@ export class HighlightDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "highlight.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9772,7 +9799,8 @@ export class CounterService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "counter.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -9820,6 +9848,7 @@ export class CounterService {}
 
     let options = ComponentTransformOptions {
         jit: true,
+        import_helpers: Some(true),
         angular_version: Some(AngularVersion::new(21, 0, 0)),
         ..Default::default()
     };
@@ -9840,6 +9869,15 @@ export class CounterService {}
         "Diagnostic should mention @Service and v22. Got: {:?}",
         result.diagnostics
     );
+    let labelled = |diagnostics: &[oxc_diagnostics::OxcDiagnostic]| {
+        let label = &diagnostics[0].labels[0];
+        source[label.offset() as usize..][..label.len() as usize].to_string()
+    };
+    assert_eq!(labelled(&result.diagnostics), "@Service()");
+    let aot_options = ComponentTransformOptions { jit: false, ..options };
+    let aot =
+        transform_angular_file(&allocator, "counter.service.ts", source, Some(&aot_options), None);
+    assert_eq!(labelled(&aot.diagnostics), "@Service()");
 
     // The decorator should remain in the source (pass-through, not downleveled).
     assert!(
@@ -9875,6 +9913,7 @@ export class CounterService {
 
     let options = ComponentTransformOptions {
         jit: true,
+        import_helpers: Some(true),
         angular_version: Some(AngularVersion::new(21, 0, 0)),
         ..Default::default()
     };
@@ -9923,6 +9962,7 @@ export class CounterService {}
 
     let options = ComponentTransformOptions {
         jit: true,
+        import_helpers: Some(true),
         angular_version: Some(AngularVersion::new(21, 0, 0)),
         ..Default::default()
     };
@@ -9970,7 +10010,8 @@ export class App {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10021,7 +10062,8 @@ export class HighlightDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "highlight.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10085,7 +10127,8 @@ export class TestComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10130,7 +10173,8 @@ export abstract class BaseProvider {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "base.provider.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10180,7 +10224,8 @@ interface TodoStateModel {
 export class TodoState {}
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "todo.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10235,7 +10280,8 @@ export class TodoState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "todo.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10313,7 +10359,8 @@ export class TodoState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "todo.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10362,7 +10409,8 @@ export class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10410,7 +10458,8 @@ export class FieldDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "field.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10492,7 +10541,8 @@ export class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10538,7 +10588,8 @@ export class FooService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "foo.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10624,7 +10675,8 @@ class InternalService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "internal.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10687,7 +10739,8 @@ export default class AppService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "app.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10745,7 +10798,8 @@ export class FieldDirective {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "field.directive.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10806,7 +10860,8 @@ export class TestService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "test.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10873,7 +10928,8 @@ export class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -10940,7 +10996,8 @@ export class TestComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -10988,20 +11045,16 @@ fn test_class_metadata_lists_any_angular_core_decorator() {
     // Issue #538: `setClassMetadata`'s `ctorParameters` and `propDecorators`
     // filter member/param decorators by the `@angular/core` import alone
     // (`metadata.ts:174-176` and `:190-191` — `isAngularDecorator`), not by a
-    // decorator-name list. A member decorated `@Component()` and a parameter
-    // decorated `@Injectable()` (both imported from `@angular/core`) are
-    // listed; a same-named decorator from another module is not.
-    //
-    // Note: ngtsc rejects a non-DI `@angular/core` decorator on a ctor param
-    // in DI analysis (`Unexpected decorator Injectable on parameter.`),
-    // which oxc now reports too (#550); the metadata emit assertion below
-    // still verifies the filter's own semantics on the emitted code.
+    // decorator-name list. A member decorated `@Component()` (imported from
+    // `@angular/core`) is listed; a same-named decorator from another module
+    // is not.
     let allocator = Allocator::default();
     let source = r"
-import { Component, Inject, Injectable } from '@angular/core';
+import { Component, Inject } from '@angular/core';
 import { Inject as ForeignInject } from 'not-angular';
 
 const TOKEN = 'token';
+class Dep {}
 
 @Component({ selector: 'app-test', template: '' })
 export class TestComponent {
@@ -11016,8 +11069,7 @@ export class TestComponent {
 
     constructor(
         @Inject(TOKEN) known: any,
-        @Injectable() customDec: any,
-        @ForeignInject(TOKEN) foreign: any,
+        @ForeignInject(TOKEN) foreign: Dep,
     ) {}
 }
 ";
@@ -11025,14 +11077,7 @@ export class TestComponent {
     let options = ComponentTransformOptions::default();
     let result =
         transform_angular_file(&allocator, "test.component.ts", source, Some(&options), None);
-    assert!(
-        result
-            .diagnostics
-            .iter()
-            .any(|d| format!("{d}").contains("Unexpected decorator Injectable on parameter.")),
-        "Should report DECORATOR_UNEXPECTED for @Injectable on a ctor param: {:?}",
-        result.diagnostics
-    );
+    assert!(!result.has_errors(), "{:?}", result.diagnostics);
 
     let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
 
@@ -11062,14 +11107,29 @@ export class TestComponent {
     assert!(
         compact.contains(
             "{type:undefined,decorators:[{type:Inject,args:[TOKEN]}]},\
-             {type:undefined,decorators:[{type:Injectable}]},\
-             {type:undefined,decorators:[]}"
+             {type:Dep,decorators:[]}"
         ),
         "ctorParameters should list @angular/core decorators and [] for the foreign one. Got:\n{}",
         result.code
     );
 
     insta::assert_snapshot!("class_metadata_angular_core_decorators", result.code);
+
+    // ngtsc rejects a non-DI `@angular/core` decorator on a ctor param (#550),
+    // so it emits no metadata for the class.
+    let source = source.replace("@Inject(TOKEN) known: any,", "@Injectable() customDec: any,");
+    let source = source.replace("{ Component, Inject }", "{ Component, Inject, Injectable }");
+    let result =
+        transform_angular_file(&allocator, "test.component.ts", &source, Some(&options), None);
+    assert!(
+        result
+            .diagnostics
+            .iter()
+            .any(|d| format!("{d}").contains("Unexpected decorator Injectable on parameter.")),
+        "Should report DECORATOR_UNEXPECTED for @Injectable on a ctor param: {:?}",
+        result.diagnostics
+    );
+    assert!(!result.code.contains("setClassMetadata"), "Output:\n{}", result.code);
 }
 
 // =========================================================================
@@ -11105,7 +11165,8 @@ class AnimalsState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "animals.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -11187,7 +11248,8 @@ class OrderTestState {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "order.state.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -11245,7 +11307,8 @@ class TestDecoratePatternsService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "patterns.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -11344,7 +11407,8 @@ class MyService {
 }
 ";
 
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "my.service.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
@@ -11489,7 +11553,12 @@ export class TestComponent {
 }
 ";
 
-    let options = ComponentTransformOptions { sourcemap: true, jit: true, ..Default::default() };
+    let options = ComponentTransformOptions {
+        sourcemap: true,
+        jit: true,
+        import_helpers: Some(true),
+        ..Default::default()
+    };
 
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
@@ -11907,16 +11976,9 @@ export class MyPipe implements PipeTransform {
 
     let result = transform_angular_file(&allocator, "my.pipe.ts", source, None, None);
 
-    assert_eq!(result.dts_declarations.len(), 1);
-    let decl = &result.dts_declarations[0];
-    assert_eq!(decl.class_name, "MyPipe");
-
-    // When pipe name is None, should emit `null` (not `""`)
-    assert!(
-        decl.members.contains("static ɵpipe: i0.ɵɵPipeDeclaration<MyPipe, null, true>;"),
-        "Should use null for missing pipe name. Got:\n{}",
-        decl.members
-    );
+    let codes: Vec<_> = result.diagnostics.iter().map(|d| d.code.to_string()).collect();
+    assert_eq!(codes, ["NG2002"]);
+    assert!(result.dts_declarations.is_empty());
 }
 
 #[test]
@@ -12011,7 +12073,7 @@ export class DataService {
 
     // Should have ɵprov
     assert!(
-        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<DataService>;"),
+        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<any>;"),
         "Should contain ɵprov. Got:\n{}",
         decl.members
     );
@@ -12046,11 +12108,10 @@ export class GenericService<T, U> {
         decl.members
     );
 
-    // Should have ɵprov with type parameters filled as `any`
+    // `ɵprov` doesn't name the class (`<any>` since 22.2.0)
     assert!(
-        decl.members
-            .contains("static ɵprov: i0.ɵɵInjectableDeclaration<GenericService<any, any>>;"),
-        "Should contain ɵprov with generic params. Got:\n{}",
+        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<any>;"),
+        "Should contain ɵprov. Got:\n{}",
         decl.members
     );
 }
@@ -12283,7 +12344,7 @@ export class TestComponent {
     // When any dep has @Attribute, should emit a tuple with object types
     // First dep has no flags -> null, second has attribute -> {attribute: "title"}
     assert!(
-        decl.members.contains("[null, { attribute: \"title\" }]"),
+        decl.members.contains("[null, { attribute: \"title\"; }]"),
         "Should emit tuple with attribute object type. Got:\n{}",
         decl.members
     );
@@ -12315,7 +12376,7 @@ export class TestComponent {
     // @Optional without @Attribute -> dep has optional flag but no attribute
     // Since optional is a flag, it should appear in the object type
     assert!(
-        decl.members.contains("[{ optional: true }]"),
+        decl.members.contains("[{ optional: true; }]"),
         "Should emit tuple with optional object type. Got:\n{}",
         decl.members
     );
@@ -12376,7 +12437,7 @@ export class TestDirective {
     let decl = &result.dts_declarations[0];
     // First dep has optional + host, second has no flags -> null
     assert!(
-        decl.members.contains("[{ optional: true, host: true }, null]"),
+        decl.members.contains("[{ optional: true; host: true; }, null]"),
         "Should emit tuple with optional+host object type and null. Got:\n{}",
         decl.members
     );
@@ -13822,26 +13883,35 @@ export class D {}
     );
 }
 
-/// An unresolved identifier in a computed host key makes the host impossible to
-/// evaluate. ngtsc reports it; the entry is not silently dropped.
+/// A computed host key whose value is never known makes the host impossible to
+/// evaluate. ngtsc reports it; the entry is not silently dropped. An identifier
+/// that the file doesn't declare can be a constant of another script.
 #[test]
 fn host_attribute_unknown_identifier_is_reported() {
-    let allocator = Allocator::default();
-    let source = r#"
-import { Directive } from '@angular/core';
-
-@Directive({
+    for (declaration, message) in [
+        (
+            "declare const UNRESOLVED: string;",
+            "Decorator host metadata must be an object Value could not be determined statically.",
+        ),
+        ("", "@Directive.host depends on 'UNRESOLVED', which is declared outside of the file."),
+    ] {
+        let allocator = Allocator::default();
+        let source = format!(
+            r#"
+import {{ Directive }} from '@angular/core';
+{declaration}
+@Directive({{
     selector: '[d]',
-    host: { [UNRESOLVED]: '' },
-})
-export class D {}
-"#;
-    let result = transform_angular_file(&allocator, "d.ts", source, None, None);
-    let messages: Vec<&str> = result.diagnostics.iter().map(|d| &*d.message).collect();
-    assert_eq!(
-        messages,
-        ["Decorator host metadata must be an object Value could not be determined statically."]
-    );
+    host: {{ [UNRESOLVED]: '' }},
+}})
+export class D {{}}
+"#
+        );
+        let result = transform_angular_file(&allocator, "d.ts", &source, None, None);
+        let messages: Vec<&str> = result.diagnostics.iter().map(|d| &*d.message).collect();
+        assert_eq!(messages, [message]);
+        assert_eq!(result.has_errors(), !declaration.is_empty());
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -14052,7 +14122,8 @@ const DIR = './cmp';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14094,7 +14165,8 @@ export class AppComponent {}
 })
 export class OtherComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14125,7 +14197,8 @@ const TPL = './app.html';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14153,7 +14226,8 @@ const DIR = './cmp';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14182,7 +14256,8 @@ const DIR = './cmp';
 })
 export class AppComponent {}
 "#;
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result =
         transform_angular_file(&allocator, "app.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
@@ -14199,22 +14274,17 @@ export class AppComponent {}
     );
 }
 
-/// An interpolated `${...}` whose identifier is NOT a known const is a
+/// An interpolated `${...}` whose value is never known is a
 /// non-string selector upstream (`createValueHasWrongTypeError`, shared.ts:
-/// `selector must be a string` for components too): the diagnostic is
-/// reported while the emitted `ɵcmp` still falls back to `ng-component`.
-///
-/// Scope: this test asserts ONLY on the diagnostic and the `ɵcmp` selectors
-/// field. Since #299 turned `emit_class_metadata` on by default, the raw
-/// `${UNRESOLVED}-tag` template literal is intentionally preserved verbatim
-/// inside `ɵsetClassMetadata(..., [{ type: Component, args: [...] }], ...)`
-/// to mirror ngc's behavior — that's metadata for runtime tooling and is not
-/// the compiled selector itself.
+/// `selector must be a string` for components too), so ngc doesn't compile the
+/// class.
 #[test]
-fn component_template_literal_unresolved_identifier_drops_field() {
+fn component_template_literal_unresolved_value_is_an_error() {
     let allocator = Allocator::default();
     let source = r#"
 import { Component } from '@angular/core';
+
+declare const UNRESOLVED: string;
 
 @Component({
     selector: `${UNRESOLVED}-tag`,
@@ -14224,7 +14294,6 @@ import { Component } from '@angular/core';
 export class UnresolvedComponent {}
 "#;
     let result = transform_angular_file(&allocator, "u.component.ts", source, None, None);
-    // The unresolved interpolation is reported — but the pipeline still emits.
     assert!(
         result.diagnostics.iter().any(|d| format!("{d}")
             == "selector must be a string Value could not be determined statically."),
@@ -14232,30 +14301,34 @@ export class UnresolvedComponent {}
         result.diagnostics
     );
 
-    // The unresolved interpolation must not appear inside the `ɵcmp`'s
-    // `selectors:` slot — that's the compiled selector that actually drives
-    // template matching.
-    let cmp_start = result.code.find("ɵɵdefineComponent({").expect("ɵcmp missing");
-    let cmp_section = &result.code[cmp_start..];
-    let cmp_end = cmp_section.find("})").expect("ɵcmp not terminated");
-    let cmp_def = &cmp_section[..cmp_end];
-    assert!(
-        !cmp_def.contains("${UNRESOLVED}-tag"),
-        "Unresolved interpolation must not leak verbatim into ɵcmp.\nɵcmp:\n{cmp_def}"
+    assert!(!result.code.contains("ɵcmp"), "ɵcmp:\n{}", result.code);
+}
+
+/// An identifier that the file doesn't declare can be a constant of another
+/// script, which ngtsc reads.
+#[test]
+fn component_template_literal_with_an_identifier_of_another_file_is_no_error() {
+    let allocator = Allocator::default();
+    let source = r#"
+import { Component } from '@angular/core';
+
+@Component({ selector: `${UNRESOLVED}-tag`, template: '' })
+export class UnresolvedComponent {}
+"#;
+    let result = transform_angular_file(&allocator, "u.component.ts", source, None, None);
+    let messages: Vec<&str> = result.diagnostics.iter().map(|d| &*d.message).collect();
+    assert_eq!(
+        messages,
+        ["@Component.selector depends on 'UNRESOLVED', which is declared outside of the file."]
     );
-    // And the compiled selector must fall back to the default tag, matching
-    // ngc's behavior when a metadata interpolation can't be resolved.
-    assert!(
-        cmp_def.contains(r#"selectors:[["ng-component"]]"#),
-        "Selector should fall back to `ng-component`.\nɵcmp:\n{cmp_def}"
-    );
+    assert!(!result.has_errors());
+    assert!(result.code.contains("ɵcmp"), "{}", result.code);
 }
 
 /// The same `selector must be a string` check for a resolved non-string:
-/// `selector: 42` on @Component errors, and the `ɵcmp` still emits the
-/// `ng-component` fallback.
+/// `selector: 42` on @Component errors.
 #[test]
-fn component_non_string_selector_reports_error_and_falls_back() {
+fn component_non_string_selector_is_an_error() {
     let allocator = Allocator::default();
     let source = r#"
 import { Component } from '@angular/core';
@@ -14270,14 +14343,7 @@ export class C {}
         result.diagnostics
     );
 
-    let cmp_start = result.code.find("ɵɵdefineComponent({").expect("ɵcmp missing");
-    let cmp_section = &result.code[cmp_start..];
-    let cmp_end = cmp_section.find("})").expect("ɵcmp not terminated");
-    let cmp_def = &cmp_section[..cmp_end];
-    assert!(
-        cmp_def.contains(r#"selectors:[["ng-component"]]"#),
-        "Selector should fall back to `ng-component`.\nɵcmp:\n{cmp_def}"
-    );
+    assert!(!result.code.contains("ɵcmp"), "ɵcmp:\n{}", result.code);
 }
 
 // =============================================================================
@@ -14286,9 +14352,7 @@ export class C {}
 // ngtsc maps `selector: ''` to the default selector (`resolved === '' ?
 // defaultSelector : resolved` in annotations/directive/src/shared.ts). For
 // components the default is `ng-component`, identical to a missing selector;
-// for directives the default is `null`, which raises NG2004 (directive
-// diagnostics are tracked separately — OXC emits no `selectors` entry here,
-// which is also the closest non-error output).
+// for directives the default is `null`, which raises NG2004.
 
 #[test]
 fn component_empty_selector_falls_back_to_ng_component() {
@@ -14321,7 +14385,7 @@ export class C {}
 }
 
 #[test]
-fn directive_empty_selector_emits_no_invalid_selectors() {
+fn directive_empty_selector_is_an_error() {
     // Upstream, `selector: ''` on @Directive resolves to the `null` default
     // selector and raises NG2004 (DIRECTIVE_MISSING_SELECTOR). It must NOT
     // fall back to `ng-component` (that fallback is component-only).
@@ -14342,18 +14406,7 @@ export class D {}
         result.diagnostics
     );
 
-    let dir_start = result.code.find("ɵɵdefineDirective({").expect("ɵdir missing");
-    let dir_section = &result.code[dir_start..];
-    let dir_end = dir_section.find("})").expect("ɵdir not terminated");
-    let dir_def = &dir_section[..dir_end];
-    assert!(
-        !dir_def.contains("selectors"),
-        "Empty directive selector must not emit `selectors`.\nɵdir:\n{dir_def}"
-    );
-    assert!(
-        !dir_def.contains("ng-component"),
-        "Directives must not get the component default selector.\nɵdir:\n{dir_def}"
-    );
+    assert!(!result.code.contains("ɵdir"), "ɵdir:\n{}", result.code);
 }
 
 // =============================================================================
@@ -14635,19 +14688,19 @@ fn angular_core_service_decorator_hoists_referenced_const() {
     let allocator = Allocator::default();
     let source = r#"
 import { Service } from '@angular/core';
-@Service({ autoProvided: FLAG })
+@Service({ factory: FACTORY })
 export class MyService {}
-const FLAG = false;
+const FACTORY = () => new MyService();
 "#;
     let result = transform_angular_file(&allocator, "my.service.ts", source, None, None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
-    let flag_pos = result.code.find("const FLAG").expect("FLAG missing");
+    let factory_pos = result.code.find("const FACTORY").expect("FACTORY missing");
     let class_pos = result.code.find("class MyService").expect("class missing");
     assert!(
-        flag_pos < class_pos,
-        "@angular/core @Service must hoist `const FLAG` above the class. \
-         flag@{flag_pos} class@{class_pos}\nCode:\n{}",
+        factory_pos < class_pos,
+        "@angular/core @Service must hoist `const FACTORY` above the class. \
+         factory@{factory_pos} class@{class_pos}\nCode:\n{}",
         result.code
     );
 }
@@ -15554,6 +15607,30 @@ const TOKEN = 'tok';
         "`const TOKEN` should appear exactly once.\nCode:\n{}",
         result.code
     );
+}
+
+/// Each of 60 functions declared in one another is read once. Read twice each (where the
+/// hoisted declarations are looked for, and where the function is), the innermost was read
+/// 2^60 times: the compilation never ended.
+#[test]
+fn component_eager_fn_body_nested_fn_decls_are_read_once() {
+    use std::fmt::Write;
+    let allocator = Allocator::default();
+    let mut source = "import { Component } from '@angular/core';\n\
+         @Component({ selector: 'x', template: '', providers: f0() })\n\
+         class TestComponent {}\n"
+        .to_string();
+    for i in 0..60 {
+        write!(source, "function f{i}() {{ return f{}();\n", i + 1).unwrap();
+    }
+    source += "function f60() { return TOKEN; }\n";
+    source += &"}".repeat(60);
+    source += "\nconst TOKEN = 'tok';\n";
+    let result = transform_angular_file(&allocator, "test.component.ts", &source, None, None);
+    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
+    let token = result.code.find("const TOKEN").expect("the constant");
+    let class = result.code.find("class TestComponent").expect("the class");
+    assert!(token < class, "`const TOKEN` must be hoisted above the class:\n{}", result.code);
 }
 
 /// The safe-skip guard must refuse to hoist a `var TOKEN = make()` initializer
@@ -16733,10 +16810,10 @@ const TOKEN = 'tok';
 /// runtime DI token.
 ///
 /// A type-only import is erased at runtime, so neither a namespace import for
-/// the module nor a `directiveInject(i1.MyService)` call may be generated. The
-/// factory body must instead be `ɵɵinvalidFactory()`.
+/// the module nor a `directiveInject(i1.MyService)` call may be generated. ngtsc
+/// reports it and doesn't compile the class.
 #[test]
-fn test_component_type_only_import_emits_invalid_factory() {
+fn test_component_type_only_import_is_an_error() {
     let allocator = Allocator::default();
 
     let source = r"
@@ -16757,7 +16834,11 @@ export class X {
 
     // ngtsc rejects the class with NG2003 (checked against @angular/compiler-cli 22.3.0).
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
-    assert_eq!(messages, ["No suitable injection token for parameter 'svc' of class 'X'."]);
+    assert_eq!(
+        messages,
+        ["No suitable injection token for parameter 'svc' of class 'X'. \
+          Find more at https://angular.dev/errors/NG2003"]
+    );
 
     let code = &result.code;
 
@@ -16776,18 +16857,13 @@ export class X {
         "Must not emit a bare `directiveInject(MyService)` for a type-only import.\nOutput:\n{code}"
     );
 
-    let factory_section =
-        code.split("ɵfac").nth(1).expect("Should have a factory definition (ɵfac)");
-    assert!(
-        factory_section.contains("ɵɵinvalidFactory()"),
-        "Type-only DI param must produce `ɵɵinvalidFactory()`. Factory:\n{factory_section}"
-    );
+    assert!(!code.contains("ɵfac"), "The class must not be compiled.\nOutput:\n{code}");
 }
 
 /// Issue #288: `import { type MyService }` (inline type specifier) must behave
 /// the same as a declaration-level `import type`.
 #[test]
-fn test_component_inline_type_specifier_emits_invalid_factory() {
+fn test_component_inline_type_specifier_is_an_error() {
     let allocator = Allocator::default();
 
     let source = r"
@@ -16808,7 +16884,11 @@ export class X {
 
     // ngtsc rejects the class with NG2003 (checked against @angular/compiler-cli 22.3.0).
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
-    assert_eq!(messages, ["No suitable injection token for parameter 'svc' of class 'X'."]);
+    assert_eq!(
+        messages,
+        ["No suitable injection token for parameter 'svc' of class 'X'. \
+          Find more at https://angular.dev/errors/NG2003"]
+    );
 
     let code = &result.code;
 
@@ -16821,16 +16901,11 @@ export class X {
         "Must not emit namespace-prefixed `i1.MyService` for a type-only specifier.\nOutput:\n{code}"
     );
 
-    let factory_section =
-        code.split("ɵfac").nth(1).expect("Should have a factory definition (ɵfac)");
-    assert!(
-        factory_section.contains("ɵɵinvalidFactory()"),
-        "Inline `type` specifier DI param must produce `ɵɵinvalidFactory()`. Factory:\n{factory_section}"
-    );
+    assert!(!code.contains("ɵfac"), "The class must not be compiled.\nOutput:\n{code}");
 }
 
-/// Issue #288: directives with type-only DI tokens must also emit
-/// `ɵɵinvalidFactory()` instead of a runtime namespace reference.
+/// Issue #288: directives with type-only DI tokens must also not emit a runtime
+/// namespace reference. One without a selector has `ɵɵinvalidFactory()`.
 #[test]
 fn test_directive_type_only_import_emits_invalid_factory() {
     let allocator = Allocator::default();
@@ -16854,9 +16929,16 @@ export class XDirective {
     let messages: Vec<String> = result.diagnostics.iter().map(|d| d.message.to_string()).collect();
     assert_eq!(
         messages,
-        ["No suitable injection token for parameter 'svc' of class 'XDirective'."]
+        ["No suitable injection token for parameter 'svc' of class 'XDirective'. \
+          Find more at https://angular.dev/errors/NG2003"]
     );
 
+    assert!(!result.code.contains("ɵfac"), "The class must not be compiled:\n{}", result.code);
+
+    // Without a selector it may be a base class, so ngtsc doesn't check it.
+    let source = source.replace("selector: '[appX]',", "");
+    let result = transform_angular_file(&allocator, "x.directive.ts", &source, None, None);
+    assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
     let code = &result.code;
 
     assert!(
@@ -17214,8 +17296,8 @@ export class I3 {}
 ",
     );
     for expected in [
-        "return (() => { const q = 1; return { v: q }; })();",
-        "return (async () => ({ v: 2 }))();",
+        "factory:() =>(() => { const q = 1; return { v: q }; })()",
+        "factory:() =>(async () => ({ v: 2 }))()",
         "factory:() =>(() => { const q = 3; return { v: q }; })()",
         "((d) => { const q = d + 4; return { v: q }; })(i0.ɵɵinject(DEP))",
         // ngtsc leaves a called function expression bare.
@@ -17283,7 +17365,7 @@ export class F6 {}
     );
     for expected in [
         "factory:() =>(Maybe?.make)(),",
-        "return (Maybe?.make)();",
+        "factory:() =>(Maybe?.make)()}",
         "(Maybe?.make)(i0.ɵɵinject(DEP))",
         "factory:() =>(Maybe?.a.b?.())(),",
         "factory:() =>(Maybe?.a).b(),",
@@ -17396,6 +17478,13 @@ export class CounterService {}
     );
 }
 
+const SERVICE_COLLISION: &str =
+    "NG1006 Cannot apply more than one Angular decorator on an @Service class.";
+
+fn service_errors(result: &oxc_angular_compiler::TransformResult) -> Vec<String> {
+    result.diagnostics.iter().map(|d| format!("{} {}", d.code, d.message)).collect()
+}
+
 #[test]
 fn test_aot_service_decorator_collision_with_injectable() {
     // Upstream service.ts:101-116 rejects @Service co-located with any other
@@ -17416,14 +17505,8 @@ export class CounterService {}
         "Combining @Service with another Angular decorator should produce a diagnostic. Got none.\n{}",
         result.code
     );
-    assert!(
-        result.diagnostics.iter().any(|d| {
-            let s = d.to_string();
-            s.contains("@Service") && s.contains("Injectable")
-        }),
-        "Diagnostic should call out both @Service and the conflicting Injectable. Got: {:?}",
-        result.diagnostics
-    );
+    // ngtsc's message, which names only `@Service`.
+    assert_eq!(service_errors(&result), [SERVICE_COLLISION]);
     assert!(
         !result.code.contains("ɵɵdefineService"),
         "Should NOT emit ɵɵdefineService when the collision rule fires. Got:\n{}",
@@ -17454,14 +17537,7 @@ export class CounterService {}
         "@Service + @Component should produce a collision diagnostic. Got none.\n{}",
         result.code
     );
-    assert!(
-        result.diagnostics.iter().any(|d| {
-            let s = d.to_string();
-            s.contains("@Service") && s.contains("Component")
-        }),
-        "Diagnostic should call out @Service and Component. Got: {:?}",
-        result.diagnostics
-    );
+    assert_eq!(service_errors(&result), [SERVICE_COLLISION]);
     assert!(
         !result.code.contains("ɵɵdefineComponent"),
         "Should NOT emit component definition when the collision rule fires. Got:\n{}",
@@ -17752,7 +17828,7 @@ export class CounterService {}
     // .d.ts reuses the InjectableDeclaration type per upstream
     // service_compiler.ts:55 (createInjectableType).
     assert!(
-        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<CounterService>;"),
+        decl.members.contains("static ɵprov: i0.ɵɵInjectableDeclaration<any>;"),
         "Should contain ɵprov. Got:\n{}",
         decl.members
     );
@@ -17775,7 +17851,8 @@ import { Component } from '@angular/core';
 @Component({ jit: true, selector: 'c', template: '<p>{{x}}</p>' })
 export class C { x = 1 }
 ";
-    let result = transform_angular_file(&allocator, "c.component.ts", source, None, None);
+    let options = ComponentTransformOptions { import_helpers: Some(true), ..Default::default() };
+    let result = transform_angular_file(&allocator, "c.component.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
 
     for forbidden in ["ɵcmp", "ɵfac", "ɵsetClassMetadata"] {
@@ -18110,7 +18187,8 @@ import { Component } from '@angular/core';
 
 export default @Component({ selector: 'c', template: 'x' }) class {}
 ";
-    let options = ComponentTransformOptions { jit: true, ..Default::default() };
+    let options =
+        ComponentTransformOptions { jit: true, import_helpers: Some(true), ..Default::default() };
     let result = transform_angular_file(&allocator, "anon.ts", source, Some(&options), None);
     assert!(!result.has_errors(), "Should not have errors: {:?}", result.diagnostics);
     let compact: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
@@ -19044,7 +19122,7 @@ fn test_directive_selector_diagnostics() {
     // `extractDirectiveMetadata` runs the same check for @Component: an
     // unresolved or non-string selector is an error there too (the emitted
     // `ɵcmp` still falls back to `ng-component`).
-    for extra in ["selector: 42", "selector: `${UNRESOLVED}-tag`"] {
+    for extra in ["selector: 42", "selector: `${Math.random()}-tag`"] {
         let source = format!(
             "import {{ Component }} from '@angular/core';\n\
              @Component({{ {extra}, template: '' }})\n\
@@ -19599,16 +19677,26 @@ fn test_lone_surrogate_input_alias_is_compiled() {
     let diagnostics = expect_diagnostics(
         "import { Directive, Input } from '@angular/core';\n\
          @Directive({ selector: '[d]' })\n\
-         export class D {\n  @Input({ alias: y }) value: any;\n}",
+         export class D {\n  @Input({ alias: Math.random() }) value: any;\n}",
     );
     assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    // An identifier that the file doesn't declare can be a constant of another script.
+    let result = expect_result(
+        "import { Directive, Input } from '@angular/core';\n\
+         @Directive({ selector: '[d]' })\n\
+         export class D {\n  @Input({ alias: y }) value: any;\n}",
+    );
+    let messages: Vec<String> = result.diagnostics.iter().map(|d| format!("{d}")).collect();
+    assert_eq!(messages, ["@Input depends on 'y', which is declared outside of the file."]);
+    assert!(!result.has_errors());
 }
 
 #[test]
 fn test_lone_surrogate_host_listener_argument_is_diagnostic() {
     // A `@HostListener` argument with a lone surrogate (`'\uD800'`) can't be
-    // read. It is reported, and the call never shifts the later arguments
-    // into its place.
+    // read. It is reported, and the listener is left out: ngtsc doesn't get
+    // past it either ("Unsupported reification of ir.Expression kind:
+    // EmptyExpr"). It must never be called with the later arguments shifted.
     let result = expect_result(
         "import { Directive, HostListener } from '@angular/core';\n\
          @Directive({ selector: '[d]' })\n\
@@ -19623,26 +19711,22 @@ fn test_lone_surrogate_host_listener_argument_is_diagnostic() {
         ["Failed to resolve @HostListener.args at position 1 to a string Value could not be \
              determined statically."]
     );
-    assert!(!result.code.contains("ctx.onClick($event.a,$event.c)"), "{}", result.code);
-    assert!(result.code.contains("ctx.onClick()"), "{}", result.code);
+    assert!(!result.code.contains("ctx.onClick("), "{}", result.code);
 
+    // ngtsc compiles these.
     for (member, expected) in [
-        (
-            r"@HostBinding('\uD800') b = 1;",
-            "@HostBinding's argument must be a string Value could not be determined statically.",
-        ),
-        (
-            r"@HostListener('\uD800') onX() {}",
-            "@HostListener's event name argument must be a string Value could not be \
-             determined statically.",
-        ),
+        (r"@HostBinding('\uD800') b = 1;", "@HostBinding has a value that OXC can't evaluate."),
+        (r"@HostListener('\uD800') onX() {}", "@HostListener has a value that OXC can't evaluate."),
     ] {
         let source = format!(
             "import {{ Directive, HostBinding, HostListener }} from '@angular/core';\n\
              @Directive({{ selector: '[d]' }})\n\
              export class D {{\n  {member}\n}}"
         );
-        assert_eq!(expect_diagnostics(&source), [expected], "`{member}`");
+        let result = expect_result(&source);
+        let messages: Vec<String> = result.diagnostics.iter().map(|d| format!("{d}")).collect();
+        assert_eq!(messages, [expected], "`{member}`");
+        assert!(!result.has_errors(), "`{member}`");
     }
 }
 

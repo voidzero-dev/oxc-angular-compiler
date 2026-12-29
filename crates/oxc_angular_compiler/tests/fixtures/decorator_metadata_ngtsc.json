@@ -451,7 +451,7 @@
         "util.ts": "\n            interface InternalType {\n              foo: boolean;\n            }\n\n            export function toNumber(val: InternalType) { return 1; }\n          ",
         "test.ts": "\n            import {Directive, Input} from '@angular/core';\n            import {toNumber} from './util';\n\n            @Directive({selector: '[dir]'})\n            export class Dir {\n              @Input({transform: toNumber}) value!: number;\n            }\n          "
       },
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "ngtsc_spec: should produce a diangostic if a sub-type of the transform function cannot be referenced from the source file",
@@ -460,7 +460,7 @@
         "util.ts": "\n              interface InternalType {\n                foo: boolean;\n              }\n\n              export function toNumber(val: {value: InternalType}) { return 1; }\n            ",
         "test.ts": "\n              import {Directive, Input} from '@angular/core';\n              import {toNumber} from './util';\n\n              @Directive({selector: '[dir]'})\n              export class Dir {\n                @Input({transform: toNumber}) value!: number;\n              }\n            "
       },
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "ngtsc_spec: should produce a diangostic if a generic parameter of the transform function cannot be referenced from the source file",
@@ -469,7 +469,7 @@
         "util.ts": "\n              export interface GenericWrapper<T> {\n                value: T;\n              }\n\n              interface InternalType {\n                foo: boolean;\n              }\n\n              export function toNumber(val: GenericWrapper<InternalType>) { return 1; }\n            ",
         "test.ts": "\n              import {Directive, Input} from '@angular/core';\n              import {toNumber} from './util';\n\n              @Directive({selector: '[dir]'})\n              export class Dir {\n                @Input({transform: toNumber}) value!: number;\n              }\n            "
       },
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "ngtsc_spec: should compile an input with an external transform function",
@@ -478,7 +478,7 @@
         "node_modules/external/index.d.ts": "\n          export interface ExternalObj {\n            foo: boolean;\n          }\n\n          export type ExternalToNumberType = string | boolean | ExternalObj;\n\n          export declare function externalToNumber(val: ExternalToNumberType): number;\n        ",
         "test.ts": "\n          import {Directive, Input} from '@angular/core';\n          import {externalToNumber} from 'external';\n\n          @Directive({standalone: true})\n          export class Dir {\n            @Input({transform: externalToNumber}) value!: number;\n          }\n        "
       },
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "ngtsc_spec: should compile an input referencing an imported function with literal types",
@@ -487,7 +487,7 @@
         "transforms.ts": "\n          export function toBoolean(value: boolean | '' | 'true' | 'false'): boolean {\n            return !!value;\n          }\n        ",
         "test.ts": "\n          import {Directive, Input} from '@angular/core';\n          import {toBoolean} from './transforms';\n\n          @Directive({standalone: true})\n          export class Dir {\n            @Input({transform: toBoolean}) value!: number;\n          }\n        "
       },
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "ngtsc_spec: should compile an input with using an ambient type in the transform function",
@@ -496,7 +496,7 @@
         "node_modules/external/index.d.ts": "\n          import {ElementRef} from '@angular/core';\n\n          export declare function coerceElement(value: HTMLElement | ElementRef<HTMLElement>): HTMLElement;\n        ",
         "test.ts": "\n          import {Directive, Input, Component} from '@angular/core';\n          import {coerceElement} from 'external';\n\n          @Directive({standalone: true})\n          export class Dir {\n            @Input({transform: coerceElement}) element!: HTMLElement;\n          }\n        "
       },
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "authoring_inputs_spec: should fail if signal input is also declared in `inputs` decorator field.",
@@ -6588,7 +6588,7 @@
       "diagnostics": ["Input transform function cannot be generic Value is a reference to 'g'."],
       "classes": {},
       "dtsImports": [],
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "probe: transform-coreNamespaceMembers",
@@ -9092,7 +9092,7 @@
         }
       },
       "dtsImports": [],
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "probe: shorthandRef-importedShorthandDirect",
@@ -14905,7 +14905,7 @@
         }
       },
       "dtsImports": [],
-      "skip": "needs declarations from another file; oxc compiles one file at a time (imported consts, types and transforms are opaque)"
+      "skip": "needs declarations from another file, which this test does not read (imported consts, types and transforms are opaque)"
     },
     {
       "name": "probe: r6-tpl-enum-value",

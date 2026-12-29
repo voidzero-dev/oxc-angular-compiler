@@ -1,4 +1,6 @@
-import { resolve } from 'node:path'
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join, resolve } from 'node:path'
 
 import ts from 'typescript'
 import { describe, expect, it } from 'vitest'
@@ -72,6 +74,27 @@ describe('@oxc-angular/vite project-relative paths', () => {
       abs('/proj/src/app.component.ts'),
     )
     expect(code).toContain('filePath:"app.component.ts"')
+  })
+
+  // Vite and Rolldown name a file by its real path.
+  it('knows the files of a root that is a link', async () => {
+    const dir = realpathSync.native(mkdtempSync(join(tmpdir(), 'source-locations-')))
+    try {
+      const link = join(dir, 'link')
+      mkdirSync(join(dir, 'real/src'), { recursive: true })
+      symlinkSync(join(dir, 'real'), link, 'junction')
+      const id = abs(join(dir, 'real/src/app.component.ts'))
+
+      const options = { workspaceRoot: link, enableTemplateSourceLocations: true }
+      const code = await transform(options, link, id)
+      expect(code).toContain('filePath:"src/app.component.ts"')
+      expect(code).toContain('ɵɵattachSourceLocations("src/app.component.ts",')
+
+      const inSource = await transform({ ...options, rootDirs: ['src'] }, link, id)
+      expect(inSource).toContain('filePath:"app.component.ts"')
+    } finally {
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
+    }
   })
 
   it('emits ɵɵattachSourceLocations with enableTemplateSourceLocations', async () => {

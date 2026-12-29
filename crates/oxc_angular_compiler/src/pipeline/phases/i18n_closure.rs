@@ -15,7 +15,8 @@
 //!      */
 //!     var MSG_EXTERNAL_XXX = goog.getMsg(
 //!         "Some message with {$interpolation}!",
-//!         { "interpolation": "\uFFFD0\uFFFD" }
+//!         { "interpolation": "\uFFFD0\uFFFD" },
+//!         { original_code: { "interpolation": "{{ name }}" } }
 //!     );
 //!     i18n_1 = MSG_EXTERNAL_XXX;
 //! } else {
@@ -47,21 +48,48 @@ use crate::pipeline::constant_pool::ConstantPool;
 pub enum I18nParamExpr {
     /// A string literal, e.g. `"\uFFFD0\uFFFD"`.
     Literal(String),
-    /// A reference to another message's variable, e.g. `i18n_0`.
-    Var(String),
-    /// An array of message variables, e.g. `[i18n_0, i18n_1]`.
-    Vars(Vec<String>),
+    /// Another message, e.g. `i18n_0`.
+    Message(MessageValue),
+    /// An array of messages, e.g. `[i18n_0, i18n_1]`.
+    Messages(Vec<MessageValue>),
+}
+
+/// What reads a message.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MessageValue {
+    /// Its variable: `i18n_0`.
+    Variable(String),
+    /// A call of the function it was extracted to: `i18n_250()`.
+    Function(String),
+}
+
+impl MessageValue {
+    /// Builds the output expression for this value.
+    pub fn to_expr<'a>(&self, allocator: &'a oxc_allocator::Allocator) -> OutputExpression<'a> {
+        let (Self::Variable(name) | Self::Function(name)) = self;
+        let read_var = OutputExpression::ReadVar(AllocBox::new_in(
+            ReadVarExpr { name: Ident::from(allocator.alloc_str(name)), source_span: None },
+            &allocator,
+        ));
+        if matches!(self, Self::Variable(_)) {
+            return read_var;
+        }
+        OutputExpression::InvokeFunction(AllocBox::new_in(
+            InvokeFunctionExpr {
+                fn_expr: AllocBox::new_in(read_var, &allocator),
+                args: AllocVec::new_in(&allocator),
+                pure: false,
+                optional: false,
+                source_span: None,
+            },
+            &allocator,
+        ))
+    }
 }
 
 impl I18nParamExpr {
     /// Builds the output expression for this value.
     pub fn to_expr<'a>(&self, allocator: &'a oxc_allocator::Allocator) -> OutputExpression<'a> {
-        let read_var = |name: &str| {
-            OutputExpression::ReadVar(AllocBox::new_in(
-                ReadVarExpr { name: Ident::from(allocator.alloc_str(name)), source_span: None },
-                &allocator,
-            ))
-        };
         match self {
             Self::Literal(value) => OutputExpression::Literal(AllocBox::new_in(
                 LiteralExpr {
@@ -70,10 +98,10 @@ impl I18nParamExpr {
                 },
                 &allocator,
             )),
-            Self::Var(name) => read_var(name),
-            Self::Vars(names) => {
+            Self::Message(message) => message.to_expr(allocator),
+            Self::Messages(messages) => {
                 let mut entries = AllocVec::new_in(&allocator);
-                entries.extend(names.iter().map(|name| read_var(name)));
+                entries.extend(messages.iter().map(|message| message.to_expr(allocator)));
                 OutputExpression::LiteralArray(AllocBox::new_in(
                     crate::output::ast::LiteralArrayExpr { entries, source_span: None },
                     &allocator,
@@ -175,29 +203,13 @@ impl<'a> I18nMessageMeta<'a> {
 ///  */
 /// ```
 ///
-/// If no description is provided, adds `@suppress {msgDescriptions}` to suppress
-/// Closure Compiler warnings about missing message descriptions.
-pub fn create_i18n_jsdoc<'a>(
-    allocator: &'a oxc_allocator::Allocator,
-    meta: &I18nMessageMeta<'a>,
-) -> LeadingComment<'a> {
-    // Convert Option<Ident> to Option<Ident> with arena allocation
-    let desc = meta.description.as_ref().map(|d| {
-        let s = allocator.alloc_str(d.as_str());
-        Ident::from(s)
-    });
-    let meaning = meta.meaning.as_ref().map(|m| {
-        let s = allocator.alloc_str(m.as_str());
-        Ident::from(s)
-    });
-
-    // Suppress msgDescriptions warning if no description is provided
-    let suppress = desc.is_none();
-
+/// Without a description it has `@suppress {msgDescriptions}` instead, which hides Closure
+/// Compiler's warning about the missing one.
+pub fn create_i18n_jsdoc<'a>(meta: &I18nMessageMeta<'a>) -> LeadingComment<'a> {
+    let text = |text: Option<Ident<'a>>| text.filter(|text| !text.is_empty());
     LeadingComment::JSDoc(JsDocComment {
-        description: desc,
-        meaning,
-        suppress_msg_descriptions: suppress,
+        description: text(meta.description),
+        meaning: text(meta.meaning),
     })
 }
 
@@ -209,7 +221,7 @@ pub fn create_i18n_jsdoc<'a>(
 ///  * @desc description
 ///  * @meaning meaning
 ///  */
-/// var MSG_XXX = goog.getMsg("message", { placeholders });
+/// var MSG_XXX = goog.getMsg("message", { placeholders }, { original_code: { placeholders } });
 /// i18n_X = MSG_XXX;
 /// ```
 pub fn create_goog_get_msg_statements<'a>(
@@ -218,7 +230,8 @@ pub fn create_goog_get_msg_statements<'a>(
     closure_var_name: &Ident<'a>,
     message_string: &str,
     params: &[(String, I18nParamExpr)],
-    meta: Option<&I18nMessageMeta<'a>>,
+    placeholder_sources: &[(Ident<'a>, Ident<'a>)],
+    meta: &I18nMessageMeta<'a>,
 ) -> AllocVec<'a, OutputStatement<'a>> {
     let mut statements = AllocVec::new_in(&allocator);
 
@@ -235,20 +248,34 @@ pub fn create_goog_get_msg_statements<'a>(
     // Second arg: placeholder values object (if any)
     if !params.is_empty() {
         let mut entries = AllocVec::new_in(&allocator);
+        let mut sources = AllocVec::new_in(&allocator);
         for (name, value) in params {
             // Format placeholder name to camelCase for Closure
             let formatted_name = format_i18n_placeholder_name(name, true);
-            let key_str = allocator.alloc_str(&formatted_name);
-            entries.push(LiteralMapEntry::new(
-                Ident::from(key_str),
-                value.to_expr(allocator),
-                true,
-            ));
+            let key = Ident::from(allocator.alloc_str(&formatted_name));
+            entries.push(LiteralMapEntry::new(key, value.to_expr(allocator), true));
+            if let Some((_, source)) =
+                placeholder_sources.iter().find(|(placeholder, _)| placeholder.as_str() == name)
+            {
+                let source = OutputExpression::Literal(AllocBox::new_in(
+                    LiteralExpr { value: LiteralValue::String(*source), source_span: None },
+                    &allocator,
+                ));
+                sources.push(LiteralMapEntry::new(key, source, true));
+            }
         }
-        goog_args.push(OutputExpression::LiteralMap(AllocBox::new_in(
-            LiteralMapExpr { entries, source_span: None },
-            &allocator,
-        )));
+        let map = |entries| {
+            OutputExpression::LiteralMap(AllocBox::new_in(
+                LiteralMapExpr { entries, source_span: None },
+                &allocator,
+            ))
+        };
+        goog_args.push(map(entries));
+
+        // Third arg: the options, with the template source of each placeholder
+        let mut options = AllocVec::new_in(&allocator);
+        options.push(LiteralMapEntry::new(Ident::from("original_code"), map(sources), false));
+        goog_args.push(map(options));
     }
 
     // goog.getMsg reference
@@ -278,8 +305,7 @@ pub fn create_goog_get_msg_statements<'a>(
         &allocator,
     ));
 
-    // Create JSDoc comment if metadata is provided
-    let leading_comment = meta.map(|m| create_i18n_jsdoc(allocator, m));
+    let leading_comment = Some(create_i18n_jsdoc(meta));
 
     // var MSG_XXX = goog.getMsg(...)
     statements.push(OutputStatement::DeclareVar(AllocBox::new_in(
@@ -346,6 +372,8 @@ pub fn create_localize_statements<'a>(
         },
         &allocator,
     ));
+    // `$localize` may not be declared.
+    statements.push(OutputStatement::TsIgnore);
     statements.push(OutputStatement::Expression(AllocBox::new_in(
         ExpressionStatement { expr: assignment, source_span: None },
         &allocator,
@@ -376,8 +404,9 @@ pub fn create_translation_declaration<'a>(
     closure_var_name: Ident<'a>,
     message_for_closure: &str,
     params: &[(String, I18nParamExpr)],
+    placeholder_sources: &[(Ident<'a>, Ident<'a>)],
     localized_expr: OutputExpression<'a>,
-    meta: Option<&I18nMessageMeta<'a>>,
+    meta: &I18nMessageMeta<'a>,
 ) -> AllocVec<'a, OutputStatement<'a>> {
     let mut statements = AllocVec::new_in(&allocator);
 
@@ -401,6 +430,7 @@ pub fn create_translation_declaration<'a>(
         &closure_var_name,
         message_for_closure,
         params,
+        placeholder_sources,
         meta,
     );
     let false_case = create_localize_statements(allocator, &i18n_var_name, localized_expr);
@@ -470,8 +500,11 @@ fn sanitize_identifier(s: &str) -> String {
 /// Replaces non-alphanumeric characters with underscores and converts to uppercase.
 pub fn generate_file_based_i18n_suffix(file_path: &str) -> String {
     file_path
-        .chars()
-        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_uppercase() } else { '_' })
+        .encode_utf16()
+        .map(|unit| match u8::try_from(unit) {
+            Ok(byte) if byte.is_ascii_alphanumeric() => char::from(byte.to_ascii_uppercase()),
+            _ => '_',
+        })
         .collect::<String>()
         + "_"
 }

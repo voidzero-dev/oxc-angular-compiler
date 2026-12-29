@@ -242,7 +242,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(root, { recursive: true, force: true })
+  rmSync(root, { recursive: true, force: true, maxRetries: 5 })
 })
 
 // Each test runs tsc (a separate process, often two or three times), which
@@ -523,11 +523,204 @@ describe('augmentDeclarations with a tsconfig', { timeout: 60_000 }, () => {
 
     expect(result.errors).toHaveLength(1)
     expect(result.errors[0].file).toBe(join(dir, 'src/lib/foo.component.ts'))
-    expect(result.errors[0].message).toContain('COMPONENT_RESOURCE_NOT_FOUND')
+    expect(result.errors[0].message).toContain(
+      "Could not find template file './foo.component.html'.",
+    )
     expect(read(join(dir, 'dist/lib/foo.component.d.ts'))).toBe(plain)
     expect(read(join(dir, 'dist/lib/bar.directive.d.ts'))).toBe(NGC['lib/bar.directive.d.ts'])
   })
 })
+
+describe('augmentDeclarations with a value that is not known', { timeout: 60_000 }, () => {
+  it.each([
+    [
+      "import { MODULES } from 'not-installed'",
+      '@NgModule({ exports: MODULES }) export class A {}',
+      "Could not read what 'MODULES' in '@NgModule.exports' of 'A' is.",
+    ],
+    [
+      "import { X, Y } from 'not-installed'\nconst LIST = [X, Y]",
+      '@NgModule({ imports: [LIST] }) export class A {}',
+      "Could not read what 'LIST' in '@NgModule.imports' of 'A' is.",
+    ],
+    ...['template', 'templateUrl'].map((field) => [
+      '',
+      `@Component({ selector: 'a', ${field}: DEBUG ? 'a' : 'b' }) export class A {}`,
+      `@Component.${field} depends on 'DEBUG', which is declared outside of the file.`,
+    ]),
+  ])('is an error: %s, %s', async (before, declaration, message) => {
+    const dir = mkdtempSync(join(root, 'unknown-'))
+    const source = `import { Component, NgModule } from '@angular/core'\n${before}\n${declaration}\n`
+    writeFileSync(join(dir, 'a.ts'), source)
+    mkdirSync(join(dir, 'dist'))
+    const plain = 'export declare class A {\n}\n'
+    writeFileSync(join(dir, 'dist/a.d.ts'), plain)
+
+    const result = await augmentDeclarations({
+      declarationDir: 'dist',
+      sources: ['a.ts'],
+      cwd: dir,
+    })
+
+    expect(result.errors.map((error) => error.message.split('\n')[0])).toEqual([message])
+    expect(read(join(dir, 'dist/a.d.ts'))).toBe(plain)
+  })
+})
+
+describe('augmentDeclarations with a name that can not be read', { timeout: 60_000 }, () => {
+  // What a file of the library or another package has for it is mostly a class. For a list, an
+  // application that uses the library would lose the classes without a word.
+  it.each([
+    ["import { Unknown } from 'not-installed'", 'Unknown', 'not-installed'],
+    // The resolver can't read the package.json, which TypeScript can.
+    ["import { LIST } from './lib/list'", 'LIST', './lib/list'],
+  ])('lists it as one class, with a warning: %s', async (line, name, module) => {
+    const dir = mkdtempSync(join(root, 'listed-'))
+    mkdirSync(join(dir, 'lib'))
+    writeFileSync(join(dir, 'lib/package.json'), '// a comment\n{ "name": "lib" }\n')
+    writeFileSync(
+      join(dir, 'lib/list.ts'),
+      `import { Directive } from '@angular/core'
+@Directive({ selector: 'x' }) export class X {}
+export const LIST = [X]
+`,
+    )
+    writeFileSync(
+      join(dir, 'a.ts'),
+      `import { NgModule } from '@angular/core'
+${line}
+@NgModule({ imports: [${name}], exports: [${name}] }) export class A {}
+`,
+    )
+    mkdirSync(join(dir, 'dist'))
+    writeFileSync(join(dir, 'dist/a.d.ts'), 'export declare class A {\n}\n')
+
+    const augment = () =>
+      augmentDeclarations({ declarationDir: 'dist', sources: ['a.ts'], cwd: dir })
+    const result = await augment()
+
+    expect(result.errors).toEqual([])
+    const warnings = ['imports', 'exports'].map((field) => ({
+      file: join(dir, 'a.ts'),
+      message: `Could not read what '${name}' in '@NgModule.${field}' of 'A' is.\nThe declaration file lists it as one class.`,
+    }))
+    expect(result.warnings).toEqual(warnings)
+    const code = read(join(dir, 'dist/a.d.ts'))
+    expect(code).toContain(`import * as i1 from "${module}";`)
+    expect(code).toContain(`<A, never, [typeof i1.${name}], [typeof i1.${name}]>`)
+
+    expect(await augment()).toEqual({ ...result, written: [] })
+  })
+
+  it('tells that `generateDeepReexports` is not supported', async () => {
+    const dir = mkdtempSync(join(root, 'deep-'))
+    mkdirSync(join(dir, 'dist'))
+    writeFileSync(join(dir, 'a.ts'), 'export const a = 1\n')
+    writeFileSync(join(dir, 'dist/a.d.ts'), 'export declare const a = 1;\n')
+    const tsconfig = join(dir, 'tsconfig.json')
+    const augment = (angularCompilerOptions: object) => {
+      writeFileSync(tsconfig, JSON.stringify({ angularCompilerOptions }))
+      return augmentDeclarations({ declarationDir: 'dist', sources: ['a.ts'], tsconfig, cwd: dir })
+    }
+
+    expect((await augment({ generateDeepReexports: true })).warnings).toEqual([
+      { file: tsconfig, message: expect.stringContaining('`generateDeepReexports`') },
+    ])
+    const flat = { generateDeepReexports: true, flatModuleOutFile: 'lib.js' }
+    expect((await augment(flat)).warnings).toEqual([])
+    expect((await augment({})).warnings).toEqual([])
+  })
+
+  it('has no warning for a declaration file that an error leaves alone', async () => {
+    const dir = mkdtempSync(join(root, 'left-out-'))
+    writeFileSync(
+      join(dir, 'a.ts'),
+      `import { NgModule } from '@angular/core'
+import { Unknown } from 'not-installed'
+@NgModule({ imports: [Unknown], exports: [...Unknown] }) export class A {}
+`,
+    )
+    mkdirSync(join(dir, 'dist'))
+    writeFileSync(join(dir, 'dist/a.d.ts'), 'export declare class A {\n}\n')
+
+    const result = await augmentDeclarations({
+      declarationDir: 'dist',
+      sources: ['a.ts'],
+      cwd: dir,
+    })
+
+    expect(result.errors).toHaveLength(1)
+    expect(result.warnings).toEqual([])
+  })
+})
+
+// For TypeScript, a module that has `export import X = ns.A` exports the class.
+describe(
+  'augmentDeclarations with a class that is exported as an alias',
+  { timeout: 60_000 },
+  () => {
+    const alias = `import * as button from './button'
+import Own = button.Module
+export import Button = button.Button
+export { Own as ButtonModule }
+`
+    it.each([
+      [
+        'a package',
+        {
+          'node_modules/ui/package.json': '{ "name": "ui", "types": "index.d.ts" }',
+          'node_modules/ui/index.d.ts': alias,
+          'node_modules/ui/button.d.ts': `import * as i0 from '@angular/core';
+export declare class Button { static ɵdir: i0.ɵɵDirectiveDeclaration<Button, 'button', never, {}, {}, never, never, true, never>; }
+export declare class Module { static ɵmod: i0.ɵɵNgModuleDeclaration<Module, never, [typeof Button], [typeof Button]>; }
+`,
+        },
+      ],
+      [
+        'a library behind `paths`',
+        {
+          'ui/index.ts': alias,
+          'ui/button.ts': `import { Directive, NgModule } from '@angular/core'
+@Directive({ selector: 'button' }) export class Button {}
+@NgModule({ imports: [Button], exports: [Button] }) export class Module {}
+`,
+        },
+      ],
+    ])('lists the class of %s', async (_, files) => {
+      const dir = mkdtempSync(join(root, 'alias-'))
+      const project = {
+        ...files,
+        'tsconfig.json': JSON.stringify({
+          compilerOptions: 'ui/index.ts' in files ? { paths: { ui: ['./ui/index.ts'] } } : {},
+        }),
+        'a.ts': `import { NgModule } from '@angular/core'
+import { Button, ButtonModule } from 'ui'
+@NgModule({ imports: [Button, ButtonModule], exports: [ButtonModule] }) export class A {}
+`,
+        'dist/a.d.ts': 'export declare class A {\n}\n',
+      }
+      for (const [file, text] of Object.entries(project)) {
+        mkdirSync(dirname(join(dir, file)), { recursive: true })
+        writeFileSync(join(dir, file), text)
+      }
+
+      const result = await augmentDeclarations({
+        declarationDir: 'dist',
+        sources: ['a.ts'],
+        tsconfig: 'tsconfig.json',
+        cwd: dir,
+      })
+
+      expect(result.errors).toEqual([])
+      expect(result.warnings).toEqual([])
+      const code = read(join(dir, 'dist/a.d.ts'))
+      expect(code).toContain('import * as i1 from "ui";')
+      expect(code).toContain(
+        '<A, never, [typeof i1.Button, typeof i1.ButtonModule], [typeof i1.ButtonModule]>',
+      )
+    })
+  },
+)
 
 describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
   const sources = Object.keys(SOURCES).filter((file) => file.endsWith('.ts'))
@@ -601,7 +794,7 @@ describe('augmentDeclarations with sources', { timeout: 60_000 }, () => {
         augmentDeclarations({ declarationDir: 'dist', sources, cwd: dir }),
       ).rejects.toThrow(/holds no declaration files/)
     } finally {
-      rmSync(dir, { recursive: true, force: true })
+      rmSync(dir, { recursive: true, force: true, maxRetries: 5 })
     }
   })
 })

@@ -332,6 +332,8 @@ export class OptionsModule {}
     description: 'Accessors on @Component and query options',
     className: 'OptionsComponent',
     type: 'full-transform',
+    // ngtsc does not read the accessor, so the component imports nothing.
+    ngtscMode: 'full',
     sourceCode: `
 import { Component, ContentChild, InjectionToken, ViewChild } from '@angular/core';
 

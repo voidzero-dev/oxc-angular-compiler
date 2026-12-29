@@ -1,9 +1,11 @@
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
-import { createRequire } from 'node:module'
+import { existsSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 
 import { transformForBrowser } from '#binding'
 import type { DevEnvironment, Logger, Plugin, Rolldown, UserConfig } from 'vite'
+
+import { findInstalledPackageJson, readPackageJson } from './utils/package-json.js'
+import { readsSourcemap } from './utils/sourcemap.js'
 
 // Scripts, with an optional Vite query string (`?v=…`). `.cjs` only for package
 // files in builds: an app's `.cjs` is left out.
@@ -44,21 +46,28 @@ const OPTIMIZER_PLUGIN = '@oxc-angular/async-downlevel'
  * Rolldown transform the `config` hook adds; the served transform then leaves
  * that optimizer's output alone, unless native async is left in it).
  *
+ * Also on the server, where a page waits for the zone's tasks: after a native
+ * `await`, `setTimeout` would run outside of the Angular zone, and the page would
+ * be sent without what it leads to.
+ *
  * Helpers are imported from `@oxc-project/runtime`, which Vite and Rolldown
- * resolve themselves. Server transforms are left native.
+ * resolve themselves. The build of a library (`partial`) is left native: the one
+ * of the app that uses it knows whether it runs zone.js.
  */
 export function asyncDownlevelPlugin({
   zoneless,
   sourcemap,
+  partial,
 }: {
   zoneless: boolean | undefined
   sourcemap: boolean
+  partial: boolean
 }): Plugin {
   // Decided in `config`, then again in `configResolved` from the final root,
   // which every hook then uses.
   let downlevelAsync = false
   let logger: Logger | undefined
-  const decide = (root: string) => !(zoneless ?? !isZoneJsInstalled(root))
+  const decide = (root: string) => usesZoneJs(zoneless, root)
   const packageTypes = createPackageTypeResolver()
   // Package files that failed to parse, warned about once.
   const warned = new Set<string>()
@@ -78,7 +87,7 @@ export function asyncDownlevelPlugin({
       handler(code: string, id: string) {
         if (!downlevelAsync || id.startsWith('\0')) return
         // The optimizer logs nothing (`logLevel: 'silent'`): Vite's logger.
-        return downlevelPackageFile(code, id, true, (message) => logger?.warn(message))
+        return downlevelPackageFile(code, id, true, sourcemap, (message) => logger?.warn(message))
       },
     },
   } satisfies Rolldown.Plugin
@@ -108,6 +117,7 @@ export function asyncDownlevelPlugin({
     code: string,
     path: string,
     bundled: boolean,
+    sourcemap: boolean,
     warn: (message: string) => void,
   ) {
     let errors: string | undefined
@@ -132,6 +142,7 @@ export function asyncDownlevelPlugin({
 
   return {
     name: '@oxc-angular/vite-downlevel-async',
+    apply: partial ? 'serve' : undefined,
     // After TypeScript is stripped, and after Vitest hoists `vi.mock()`: downleveled
     // earlier, an async mock factory becomes an eager `_asyncToGenerator(...)` call
     // that the hoisting would move above the helper's import. A plugin-level
@@ -159,8 +170,8 @@ export function asyncDownlevelPlugin({
         id: SCRIPT_REGEX,
         code: ASYNC_REGEX,
       },
-      async handler(code, id, options) {
-        if (!downlevelAsync || options?.ssr) return
+      async handler(code, id) {
+        if (!downlevelAsync) return
 
         const env = this.environment
         const dev = env?.mode === 'dev'
@@ -175,6 +186,7 @@ export function asyncDownlevelPlugin({
         // runs it as a script, which cannot import the helpers.
         if (CLASSIC_WORKER_REGEX.test(id)) return
 
+        const map = sourcemap && readsSourcemap(this)
         const path = id.replace(POSTFIX_REGEX, '')
         // Another environment's prebundled files are package files too, wherever
         // `cacheDir` is.
@@ -183,7 +195,7 @@ export function asyncDownlevelPlugin({
           // JavaScript only: TypeScript there is already stripped, and must not be
           // read as TypeScript again. `.cjs` only when bundled.
           if (!(bundled ? /\.[cm]?js$/ : /\.m?js$/).test(path)) return
-          return downlevelPackageFile(code, path, bundled, (message) => this.warn(message))
+          return downlevelPackageFile(code, path, bundled, map, (message) => this.warn(message))
         }
         // In the app, modules with a query are not scripts of the app.
         if (path !== id || path.endsWith('.cjs')) return
@@ -198,7 +210,7 @@ export function asyncDownlevelPlugin({
           : id.replace(SCRIPT_EXT_REGEX, '.mjs')
         const result = await transformForBrowser(code, filename, {
           downlevelAsync: true,
-          sourcemap,
+          sourcemap: map,
         })
         if (result.errors.length > 0) {
           this.error(result.errors.map((error) => error.message).join('\n'))
@@ -257,13 +269,8 @@ function createPackageTypeResolver(): {
     let type: string | undefined
     const pkgPath = join(dir, 'package.json')
     if (existsSync(pkgPath)) {
-      try {
-        const raw = readFileSync(pkgPath, 'utf-8')
-        const value: unknown = JSON.parse(raw.charCodeAt(0) === 0xfeff ? raw.slice(1) : raw).type
-        type = typeof value === 'string' ? value : undefined
-      } catch {
-        type = undefined
-      }
+      const value = readPackageJson(pkgPath)?.type
+      type = typeof value === 'string' ? value : undefined
     } else if (dirname(dir) !== dir) {
       type = lookup(dirname(dir))
     }
@@ -284,22 +291,7 @@ function viteRoot(userConfig: UserConfig): string {
   }
 }
 
-/**
- * Without an explicit `zoneless`, an app that has zone.js installed is taken to use it. Looked up
- * in `node_modules` rather than with `require.resolve`, which also follows `NODE_PATH` (set by
- * pnpm to its hoisted store).
- */
-function isZoneJsInstalled(root: string): boolean {
-  if (process.versions['pnp']) {
-    try {
-      createRequire(join(root, 'package.json')).resolve('zone.js/package.json')
-      return true
-    } catch {
-      return false
-    }
-  }
-  for (let dir = root; ; dir = dirname(dir)) {
-    if (existsSync(join(dir, 'node_modules/zone.js/package.json'))) return true
-    if (dirname(dir) === dir) return false
-  }
+/** Without an explicit `zoneless`, an app that has zone.js installed is taken to use it. */
+export function usesZoneJs(zoneless: boolean | undefined, root: string): boolean {
+  return !(zoneless ?? findInstalledPackageJson('zone.js', root) === undefined)
 }

@@ -3,8 +3,6 @@ source: crates/oxc_angular_compiler/tests/integration_test.rs
 expression: result.code
 ---
 import { Component } from "@angular/core";
-import { ServiceA } from "./a.service";
-import { ServiceB } from "./b.service";
 import { ServiceC } from "./c.service";
 import { __decorate } from "tslib";
 let TestComponent = class TestComponent {

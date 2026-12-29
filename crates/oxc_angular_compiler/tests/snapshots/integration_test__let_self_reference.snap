@@ -10,7 +10,7 @@ function TestComponent_Template(rf,ctx) {
     i0.ɵɵelementEnd();
   }
   if ((rf & 2)) {
-    const x_r1 = (undefined + 1);
+    const x_r1 = (i0.ɵɵinvalid() + 1);
     i0.ɵɵadvance(2);
     i0.ɵɵtextInterpolate(x_r1);
   }

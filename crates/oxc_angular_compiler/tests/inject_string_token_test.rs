@@ -103,7 +103,7 @@ export class ACmp {
     );
     assert_contains(
         &code,
-        r#"(i0.ɵɵdirectiveInject("TPL"),i0.ɵɵdirectiveInject("PAREN"),i0.ɵɵdirectiveInject("CAST"))"#,
+        r#"(i0.ɵɵdirectiveInject(`TPL`),i0.ɵɵdirectiveInject(("PAREN")),i0.ɵɵdirectiveInject("CAST"))"#,
     );
 }
 

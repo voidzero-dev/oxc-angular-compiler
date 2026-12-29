@@ -308,7 +308,7 @@ fn parse_icu_cases(content: &str) -> Option<(IndexMap<String, Node>, usize)> {
             ParseSourceSpan::default(),
         ));
 
-        cases.insert(key, case_node);
+        crate::i18n::ast::set_js_property(&mut cases, key, case_node);
         pos += 1; // Skip closing }
     }
 

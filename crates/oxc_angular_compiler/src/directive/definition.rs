@@ -13,8 +13,9 @@
 //! - Manage directive lifecycle
 
 use oxc_allocator::{Allocator, Vec};
+use oxc_diagnostics::OxcDiagnostic;
 
-use super::compiler::compile_directive_from_metadata;
+use super::compiler::{DirectiveCompileResult, compile_directive_from_metadata};
 use super::metadata::R3DirectiveMetadata;
 use crate::CompilationMode;
 use crate::factory::{
@@ -41,6 +42,9 @@ pub struct DirectiveDefinitions<'a> {
 
     /// Constants the host bindings refer to, to be declared before the class.
     pub statements: oxc_allocator::Vec<'a, OutputStatement<'a>>,
+
+    /// What Angular throws while it compiles the host bindings.
+    pub errors: std::vec::Vec<OxcDiagnostic>,
 }
 
 /// Generate ɵdir and ɵfac definitions for a directive.
@@ -84,6 +88,7 @@ pub fn generate_directive_definitions<'a>(
     shared_pool: &mut SharedPool<'a>,
     compilation_mode: CompilationMode,
     angular_version: Option<crate::AngularVersion>,
+    legacy_optional_chaining: Option<bool>,
 ) -> DirectiveDefinitions<'a> {
     // IMPORTANT: Generate ɵfac BEFORE ɵdir to match Angular's namespace index assignment order.
     // Angular processes results in order [fac, def, ...] during the transform phase
@@ -93,15 +98,22 @@ pub fn generate_directive_definitions<'a>(
     match compilation_mode {
         CompilationMode::Full => {
             let fac_definition = generate_fac_definition(allocator, core_namespace, metadata);
-            let (dir_definition, next_pool_index, statements) = generate_dir_definition(
+            let dir = generate_dir_definition(
                 allocator,
                 core_namespace,
                 metadata,
                 pool_starting_index,
                 shared_pool,
                 angular_version,
+                legacy_optional_chaining,
             );
-            DirectiveDefinitions { dir_definition, fac_definition, next_pool_index, statements }
+            DirectiveDefinitions {
+                dir_definition: dir.expression,
+                fac_definition,
+                next_pool_index: dir.next_pool_index,
+                statements: dir.statements,
+                errors: dir.errors,
+            }
         }
         CompilationMode::Partial => {
             // Partial mode doesn't use the constant pool — the linker does
@@ -124,6 +136,7 @@ pub fn generate_directive_definitions<'a>(
                 fac_definition,
                 next_pool_index: pool_starting_index,
                 statements: oxc_allocator::Vec::new_in(&allocator),
+                errors: std::vec::Vec::new(),
             }
         }
     }
@@ -142,8 +155,6 @@ pub fn generate_directive_definitions<'a>(
 ///   features: [i0.ɵɵNgOnChangesFeature]
 /// })
 /// ```
-///
-/// Returns a tuple of (expression, next_pool_index).
 fn generate_dir_definition<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
@@ -151,16 +162,17 @@ fn generate_dir_definition<'a>(
     pool_starting_index: u32,
     shared_pool: &mut SharedPool<'a>,
     angular_version: Option<crate::AngularVersion>,
-) -> (OutputExpression<'a>, u32, oxc_allocator::Vec<'a, OutputStatement<'a>>) {
-    let result = compile_directive_from_metadata(
+    legacy_optional_chaining: Option<bool>,
+) -> DirectiveCompileResult<'a> {
+    compile_directive_from_metadata(
         allocator,
         core_namespace,
         metadata,
         pool_starting_index,
         shared_pool,
         angular_version,
-    );
-    (result.expression, result.next_pool_index, result.statements)
+        legacy_optional_chaining,
+    )
 }
 
 /// Generate the ɵfac factory function.
@@ -260,6 +272,7 @@ mod tests {
         R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[testDir]")),
@@ -267,6 +280,7 @@ mod tests {
             view_queries: Vec::new_in(&allocator),
             host: R3HostMetadata::new(allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&allocator),
             outputs: Vec::new_in(&allocator),
             uses_inheritance: false,
@@ -290,6 +304,7 @@ mod tests {
             0,
             &mut SharedPool::default(),
             CompilationMode::Full,
+            None,
             None,
         );
 
@@ -341,6 +356,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("ChildDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None, // No explicit constructor deps
             selector: Some(Ident::from("[childDir]")),
@@ -348,6 +364,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: true, // Key: extends a base class
@@ -380,6 +397,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: Some(Vec::new_in(&&allocator)), // Empty deps - has constructor but no params
             selector: Some(Ident::from("[testDir]")),
@@ -387,6 +405,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -429,6 +448,7 @@ mod tests {
         let metadata = R3DirectiveMetadata {
             name: Ident::from("TestDirective"),
             r#type: type_expr,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: Some(deps),
             selector: Some(Ident::from("[testDir]")),
@@ -436,6 +456,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: R3HostMetadata::new(&allocator),
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -461,14 +482,16 @@ mod tests {
         let allocator = Allocator::default();
         let metadata = create_test_metadata(&allocator);
 
-        let (dir, _next_pool_index, _statements) = generate_dir_definition(
+        let dir = generate_dir_definition(
             &allocator,
             "i0",
             &metadata,
             0,
             &mut SharedPool::default(),
             None,
-        );
+            None,
+        )
+        .expression;
 
         let emitter = JsEmitter::new();
         let js = emitter.emit_expression(&dir);
@@ -500,6 +523,7 @@ mod tests {
         let metadata1 = R3DirectiveMetadata {
             name: Ident::from("Dir1"),
             r#type: type_expr1,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[dir1]")),
@@ -507,6 +531,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: host1,
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -525,6 +550,7 @@ mod tests {
             0,
             &mut SharedPool::default(),
             CompilationMode::Full,
+            None,
             None,
         );
         let next_index = definitions1.next_pool_index;
@@ -545,6 +571,7 @@ mod tests {
         let metadata2 = R3DirectiveMetadata {
             name: Ident::from("Dir2"),
             r#type: type_expr2,
+            type_span: oxc_span::Span::empty(0),
             type_argument_count: 0,
             deps: None,
             selector: Some(Ident::from("[dir2]")),
@@ -552,6 +579,7 @@ mod tests {
             view_queries: Vec::new_in(&&allocator),
             host: host2,
             uses_on_changes: false,
+            control_create: None,
             inputs: Vec::new_in(&&allocator),
             outputs: Vec::new_in(&&allocator),
             uses_inheritance: false,
@@ -570,6 +598,7 @@ mod tests {
             next_index,
             &mut SharedPool::default(),
             CompilationMode::Full,
+            None,
             None,
         );
 

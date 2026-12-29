@@ -21,7 +21,8 @@ import {Component, Directive, Pipe, NgModule, Injectable, Inject, Service} from 
 const ABS_BASE: &str =
     "@Injectable() export abstract class AbsBase { constructor(x: string) {} }\n";
 
-/// `(kind, class, base)` of each NG2016, in order, and the other messages.
+/// `(kind, class, base)` of each NG2016, in order, with ` (NG2006)` after the
+/// kind for a base without a decorator, and the other messages.
 fn ng2016(body: &str, options: &TransformOptions) -> (Vec<(String, String, String)>, Vec<String>) {
     let source = format!("{PRELUDE}{body}");
     let allocator = Allocator::default();
@@ -44,7 +45,8 @@ fn ng2016(body: &str, options: &TransformOptions) -> (Vec<(String, String, Strin
         let label = &d.labels.as_slice()[0];
         let start = label.offset() as usize;
         assert_eq!(&source[start..start + label.len() as usize], class);
-        found.push((kind.to_string(), class.to_string(), base.to_string()));
+        let note = if d.code.to_string() == "NG2006" { " (NG2006)" } else { "" };
+        found.push((format!("{kind}{note}"), class.to_string(), base.to_string()));
     }
     (found, other)
 }
@@ -205,8 +207,7 @@ fn derived_kinds() {
 /// is an abstract or `useX` `@Injectable`, a selectorless `@Directive` (also
 /// when its `@Component` or concrete `@Injectable` fails with NG2003), or a
 /// class with a static `ɵprov`. A base whose only handler fails (a concrete
-/// `@Injectable`, a `@Pipe`) or a `jit: true` base gets NG2006 in ngtsc
-/// instead, which oxc does not report.
+/// `@Injectable`, a `@Pipe`) or a `jit: true` base gets NG2006 instead.
 #[test]
 fn base_kinds() {
     let body = "\
@@ -233,11 +234,14 @@ export class HB { constructor(x: string) {} static ɵprov = null as any; }
     assert_eq!(
         found,
         triples(&[
+            ("injectable (NG2006)", "I4", "CB"),
             ("injectable", "I30", "CB2"),
+            ("injectable (NG2006)", "I31", "JB"),
             ("injectable", "I32", "HB"),
             ("directive", "D5", "UV"),
             ("component", "C5", "SD"),
             ("injectable", "I33", "DI"),
+            ("injectable (NG2006)", "I19", "PB"),
             ("injectable", "I13", "AbsDir"),
         ])
     );
@@ -269,6 +273,32 @@ export function make(v: string) {{
             ("component", "C6", "AbsBase"),
             ("injectable", "I40", "AbsBase"),
             ("injectable", "D7", "AbsBase"),
+        ])
+    );
+}
+
+/// ngtsc resolves no component or directive whose metadata has an error, so
+/// only its `@Injectable` is checked (22.3.3). A template error comes later.
+#[test]
+fn failed_metadata_is_not_resolved() {
+    let body = format!(
+        "{ABS_BASE}\
+declare const v: string;
+@Component({{selector: 'c1', template: v}}) export class C1 extends AbsBase {{}}
+@Component({{selector: 'c2', template: ''}}) export class C2 extends AbsBase {{}}
+@Directive({{selector: v}}) export class C3 extends AbsBase {{}}
+@Component({{selector: v, template: ''}}) @Injectable() export class C4 extends AbsBase {{}}
+@Component({{selector: 'c5', template: '', styles: [v]}}) export class C5 extends AbsBase {{}}
+@Component({{selector: 'c6', template: '<b></c>'}}) export class C6 extends AbsBase {{}}
+"
+    );
+    let (found, _) = ng2016(&body, &strict());
+    assert_eq!(
+        found,
+        triples(&[
+            ("component", "C2", "AbsBase"),
+            ("injectable", "C4", "AbsBase"),
+            ("component", "C6", "AbsBase"),
         ])
     );
 }
@@ -376,9 +406,8 @@ export function h<T>() {
 /// give one NG2016 (D1, C1), and a first `jit: true` copy skips the check
 /// (D2) while a later one does not (D3). For the base, a first
 /// `@Directive` with a selector or a first concrete `@Injectable()` fails
-/// the base's analysis (ngtsc's NG2006 for I1 and I3, not reported by oxc),
-/// while a first selectorless `@Directive` or `useValue` `@Injectable`
-/// registers it (I2, I4).
+/// the base's analysis (NG2006 for I1 and I3), while a first selectorless
+/// `@Directive` or `useValue` `@Injectable` registers it (I2, I4).
 #[test]
 fn first_decorator_of_each_kind() {
     let body = format!(
@@ -403,7 +432,9 @@ fn first_decorator_of_each_kind() {
         triples(&[
             ("directive", "D1", "AbsBase"),
             ("directive", "D3", "AbsBase"),
+            ("injectable (NG2006)", "I1", "SB"),
             ("injectable", "I2", "SB2"),
+            ("injectable (NG2006)", "I3", "IB"),
             ("injectable", "I4", "IB2"),
             ("component", "C1", "AbsBase"),
         ])

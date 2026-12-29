@@ -6,7 +6,8 @@
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::{
     ComponentResourceUrls, ResolvedResources, TransformOptions, TransformResult,
-    compile_template_for_hmr, extract_component_resource_urls, transform_angular_file,
+    compile_template_for_hmr, extract_component_resource_urls, extract_component_resources,
+    transform_angular_file,
 };
 
 fn extract(path: &str, source: &str, options: &TransformOptions) -> ComponentResourceUrls {
@@ -153,7 +154,10 @@ export class B {}
     let result = transform("/app/a.component.ts", source, &options, &without);
     assert_eq!(result.missing_link_urls, vec!["./link.css", "./link.css"]);
     assert_eq!(result.diagnostics.len(), 2, "{}", error_messages(&result));
-    assert!(error_messages(&result).contains("COMPONENT_RESOURCE_NOT_FOUND"));
+    assert!(
+        error_messages(&result)
+            .contains("Could not find stylesheet file './link.css' linked from the template.")
+    );
     assert!(result.dependencies.contains(&"./link.css".to_string()), "{:?}", result.dependencies);
 
     // With it: compiled after the decorator's `styleUrl`, as ngtsc does.
@@ -329,6 +333,73 @@ export class B {}
         );
     }
 
+    /// The other files are only looked at when a URL or style needs one, however it names it.
+    #[test]
+    fn every_way_to_name_an_imported_url_or_style_is_read() {
+        let dir = TempDir::new().unwrap();
+        write(
+            dir.path(),
+            "app/shared.ts",
+            "export const URL = './x.html';
+             export const DIR = './';
+             export const CSS = ['.x {}'];
+             export const NAMES = { url: './x.html' };
+             export class Paths { static readonly url = './x.html'; }
+             export function html(name: string) { return './' + name + '.html'; }
+             export default './x.html';
+",
+        );
+        write(dir.path(), "app/barrel.ts", "export * from './shared';\n");
+        let options = TransformOptions { resolve_imported_values: true, ..Default::default() };
+        for (import, before, fields) in [
+            ("{ URL }", "", "templateUrl: URL"),
+            ("{ URL as URI }", "", "templateUrl: URI"),
+            ("HTML", "", "templateUrl: HTML"),
+            ("{ DIR }", "", "templateUrl: `${DIR}x.html`"),
+            ("{ DIR }", "", "templateUrl: DIR + 'x.html'"),
+            ("{ DIR }", "const X = DIR + 'x.html';", "templateUrl: X"),
+            ("{ NAMES }", "", "templateUrl: NAMES.url"),
+            ("{ NAMES }", "const { url } = NAMES;", "templateUrl: url"),
+            ("{ NAMES }", "const ALL = { ...NAMES };", "templateUrl: ALL.url"),
+            ("{ Paths }", "", "templateUrl: Paths.url"),
+            ("{ html }", "", "templateUrl: html('x')"),
+            ("* as shared", "", "templateUrl: shared.URL"),
+            ("* as shared", "", "templateUrl: shared.html('x')"),
+            ("* as shared", "const ALL = { ...shared };", "templateUrl: ALL.URL"),
+            ("{ CSS }", "", "templateUrl: './x.html', styles: CSS"),
+            ("{ CSS }", "", "templateUrl: './x.html', styles: [...CSS]"),
+        ] {
+            for module in ["./shared", "./barrel"] {
+                if import == "HTML" && module == "./barrel" {
+                    continue; // `export *` leaves the default export out.
+                }
+                let source = format!(
+                    "import {{ Component }} from '@angular/core';
+import {import} from '{module}';
+{before}
+@Component({{ selector: 'x', {fields} }})
+export class X {{}}
+"
+                );
+                let path = write(dir.path(), "app/x.component.ts", &source);
+                let allocator = Allocator::default();
+                let urls =
+                    extract_component_resources(&allocator, &path, &source, Some(&options), true);
+                assert_eq!(urls.template_urls, ["./x.html"], "{source}");
+                let styles = if import == "{ CSS }" { vec![".x {}"] } else { vec![] };
+                assert_eq!(urls.inline_styles, styles, "{source}");
+                let read: Vec<_> = urls
+                    .value_dependencies
+                    .iter()
+                    .filter_map(|file| std::path::Path::new(file).file_name()?.to_str())
+                    .collect();
+                let expected: &[&str] =
+                    if module == "./barrel" { &["barrel.ts", "shared.ts"] } else { &["shared.ts"] };
+                assert_eq!(read, expected, "{source}");
+            }
+        }
+    }
+
     /// Without the resolver the extractor and the transform agree that the
     /// imported URLs are unknown.
     #[test]
@@ -338,4 +409,53 @@ export class B {}
         assert_eq!(urls.template_urls, Vec::<String>::new());
         assert_eq!(urls.style_urls, Vec::<String>::new());
     }
+}
+
+/// A build tool that processes the styles before the first compile finds the ones that the
+/// transform would list, written the same way.
+#[test]
+fn reads_the_inline_styles_that_the_transform_lists() {
+    let source = r"
+import { Component, Directive } from '@angular/core';
+const GAP = '1px';
+const SHARED = [`.s { top: ${GAP} }`, '.t { left: 0 }'];
+@Component({ selector: 'a', template: '', styles: '.a { color: red }' })
+export class A {}
+@Component({ selector: 'b', template: '', styles: [...SHARED, `.b { content: '\\e001' }`, '  '] })
+export class B {}
+@Component({ selector: 'c', template: '', styles: ['.old {}'], 'styles': ['.new {}'] })
+export class C {}
+@Component({ selector: 'd', template: '', styles: ['.d {}', Math.random()] })
+export class D {}
+@Directive({ selector: 'e', styles: ['.e {}'] })
+export class E {}
+function f() {
+  @Component({ selector: 'g', template: '', styles: ['.g {}'] })
+  class G {}
+}
+";
+    let options =
+        TransformOptions { processed_styles: Some(Vec::new()), ..TransformOptions::default() };
+    let path = "/app/a.component.ts";
+    let listed: Vec<String> = transform(path, source, &options, &ResolvedResources::default())
+        .unprocessed_styles
+        .into_iter()
+        .map(|style| style.source)
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            ".a { color: red }",
+            ".s { top: 1px }",
+            ".t { left: 0 }",
+            ".b { content: '\\e001' }",
+            ".new {}",
+            ".g {}"
+        ]
+    );
+
+    let allocator = Allocator::default();
+    let read = extract_component_resources(&allocator, path, source, Some(&options), true);
+    assert_eq!(read.inline_styles, listed);
+    assert!(extract(path, source, &options).inline_styles.is_empty());
 }

@@ -466,7 +466,11 @@ fn slash_after_postfix_update_matches_ngtsc() {
     ] {
         let errors = diagnostics(&component(template));
         assert!(
-            errors.iter().any(|e| e.starts_with("Lexer Error: Unterminated regular expression at column 15")),
+            errors.iter().any(|e| {
+                e.starts_with(
+                    "Parser Error: Lexer Error: Unterminated regular expression at column 15",
+                )
+            }),
             "{template}: {errors:?}"
         );
     }

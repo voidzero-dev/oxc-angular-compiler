@@ -41,12 +41,11 @@
 use indexmap::IndexMap;
 use oxc_allocator::Allocator;
 use oxc_ast::ast::{
-    Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Expression, ObjectPropertyKind,
-    Program, Statement, TSLiteral, TSType,
+    Class, ClassElement, Declaration, ExportDefaultDeclarationKind, Program, Statement, TSLiteral,
+    TSType,
 };
 
-use crate::ast::expression::AngularExpression;
-use crate::ast::expression::BindingType;
+use crate::ast::expression::{AngularExpression, BindingPipe, BindingType};
 use crate::ast::r3::{
     R3BoundAttribute, R3BoundEvent, R3BoundText, R3BoundaryErrorBlock, R3Component,
     R3DeferredBlock, R3Directive, R3Element, R3ForLoopBlock, R3Icu, R3IcuPlaceholder,
@@ -57,7 +56,10 @@ use crate::class_metadata::{
     R3DeferPerComponentDependency, compile_component_metadata_async_resolver,
     compile_deferred_dependency_import,
 };
-use crate::directive::StringConsts;
+use crate::directive::{
+    Evaluator, StringConsts, Value, class_decorator_config, config_property,
+    find_angular_class_decorator,
+};
 use crate::i18n::serializer::is_i18n_attribute;
 use crate::output::ast::{
     ArrowFunctionBody, ArrowFunctionExpr, LiteralArrayExpr, OutputExpression, ReadPropExpr,
@@ -221,10 +223,8 @@ pub fn build_defer_resolver_expression<'a>(
 }
 
 /// The [`ClassUse`] of the top-level class `local` declares in `program`,
-/// exported or not, when it is a standalone `@Component`, `@Directive` or
-/// `@Pipe` whose `selector` (or `name`) and `standalone` are literals: an
-/// `imports` entry that names a class of the file being compiled. `consts`
-/// are the program's.
+/// exported or not (see [`decorated_class_selector`]): an `imports` entry that
+/// names a class of the file being compiled. `consts` are the program's.
 pub(super) fn local_standalone_class_selector<'a>(
     program: &'a Program<'a>,
     consts: &StringConsts<'a>,
@@ -232,7 +232,7 @@ pub(super) fn local_standalone_class_selector<'a>(
     implicit_standalone: bool,
 ) -> Option<ClassUse> {
     let is_local = |class: &Class| class.id.as_ref().is_some_and(|id| id.name == local);
-    let class = program.body.iter().find_map(|stmt| match stmt {
+    let class: &'a Class<'a> = program.body.iter().find_map(|stmt| match stmt {
         Statement::ClassDeclaration(class) if is_local(class) => Some(&**class),
         Statement::ExportDeclaration(decl) => match &decl.declaration {
             Declaration::ClassDeclaration(class) if is_local(class) => Some(&**class),
@@ -258,49 +258,42 @@ pub enum ClassUse {
     Pipe(String),
 }
 
-/// The [`ClassUse`] of `class` when it is a standalone `@Component` or
-/// `@Directive` whose `selector` and `standalone` are literals, or a
-/// standalone `@Pipe` whose `name` and `standalone` are.
+/// The [`ClassUse`] of `class` when it is a standalone `@Component`,
+/// `@Directive` or `@Pipe` whose `selector` (or `name`) and `standalone` the
+/// evaluator can read, as ngtsc's handlers do.
 pub(super) fn decorated_class_selector<'a>(
-    class: &Class<'a>,
+    class: &'a Class<'a>,
     consts: &StringConsts<'a>,
     implicit_standalone: bool,
 ) -> Option<ClassUse> {
-    let (decorator, name_key) =
-        [("Component", "selector"), ("Directive", "selector"), ("Pipe", "name")].iter().find_map(
-            |(name, key)| {
-                crate::directive::find_angular_class_decorator(&class.decorators, name, consts)
-                    .map(|decorator| (decorator, *key))
-            },
-        )?;
-    let Expression::CallExpression(call) = &decorator.expression else { return None };
-    let Some(Expression::ObjectExpression(object)) =
-        call.arguments.first().and_then(|arg| arg.as_expression())
-    else {
-        return None;
-    };
+    let (decorator, kind) = ["Component", "Directive", "Pipe"].iter().find_map(|kind| {
+        find_angular_class_decorator(&class.decorators, kind, consts)
+            .map(|decorator| (decorator, *kind))
+    })?;
+    let config = class_decorator_config(decorator)?;
+    let evaluator = Evaluator::new(consts);
+    let field = |key| config_property(config, key).map(|value| evaluator.evaluate(value));
 
-    let mut selector = None;
-    let mut standalone = implicit_standalone;
-    for property in &object.properties {
-        let property = match property {
-            ObjectPropertyKind::ObjectProperty(property) => property,
-            // Like ngtsc's `reflectObjectLiteral`, a method is not a field.
-            ObjectPropertyKind::MethodProperty(_) => continue,
-            ObjectPropertyKind::SpreadProperty(_) => return None,
-        };
-        // A computed key can override `selector` or `standalone`.
-        let key = property.key.static_name()?;
-        if key == name_key {
-            let Expression::StringLiteral(value) = &property.value else { return None };
-            selector = Some(value.value.as_str()?.to_string());
-        } else if key == "standalone" {
-            let Expression::BooleanLiteral(value) = &property.value else { return None };
-            standalone = value.value;
-        }
+    let standalone = match field("standalone") {
+        None => implicit_standalone,
+        Some(Value::Bool(standalone)) => standalone,
+        Some(_) => return None,
+    };
+    if !standalone {
+        return None;
     }
-    let selector = selector.filter(|selector| standalone && !selector.trim().is_empty())?;
-    Some(if name_key == "name" { ClassUse::Pipe(selector) } else { ClassUse::Selector(selector) })
+    let name = match field(if kind == "Pipe" { "name" } else { "selector" }) {
+        Some(Value::String(name)) => name,
+        None => String::new(),
+        Some(_) => return None,
+    };
+    if name.is_empty() && kind == "Component" {
+        return Some(ClassUse::Selector("ng-component".to_string()));
+    }
+    if name.trim().is_empty() {
+        return None;
+    }
+    Some(if kind == "Pipe" { ClassUse::Pipe(name) } else { ClassUse::Selector(name) })
 }
 
 /// The [`ClassUse`] of a class a `.d.ts` file declares, when it is a
@@ -364,6 +357,37 @@ impl CandidateUse {
 
 /// An `imports` class `@defer` may lazy-load, by the name it is known by.
 pub(super) type Candidate<'a> = (Ident<'a>, CandidateUse);
+
+/// Orders `candidates` as ngc does: from v20.1 its declarations have the pipes after the directives
+/// (`componentDependenciesToDeclarations`), those of `imports` first. Of the pipes of a name only
+/// the last one counts, those of `imports` again before the `deferred` ones, which come first in
+/// `candidates`: from v20.1 it has the place of the first.
+pub(super) fn order_candidates(
+    candidates: &mut std::vec::Vec<Candidate<'_>>,
+    deferred: usize,
+    version: Option<super::metadata::AngularVersion>,
+) {
+    let has_pipes_last = version.is_none_or(|v| v.lists_pipes_after_directives());
+    let mut placed = std::vec::Vec::with_capacity(candidates.len());
+    for (index, candidate) in candidates.drain(..).enumerate() {
+        let mut place = (false, false, index);
+        if let CandidateUse::Pipe(name) = &candidate.1 {
+            if has_pipes_last {
+                place = (true, index < deferred, index);
+            }
+            let is_same = |(_, (_, other)): &(_, Candidate<'_>)| matches!(other, CandidateUse::Pipe(other) if other == name);
+            if let Some(earlier) = placed.iter().position(is_same) {
+                let (first, _) = placed.remove(earlier);
+                if has_pipes_last {
+                    place = place.min(first);
+                }
+            }
+        }
+        placed.push((place, candidate));
+    }
+    placed.sort_by_key(|(place, _)| *place);
+    candidates.extend(placed.into_iter().map(|(_, candidate)| candidate));
+}
 
 /// The `candidates` matched only inside the main content of `@defer` blocks
 /// (`resolveDeferBlocks` in ngc's component `handler.ts`). `@placeholder`,
@@ -519,13 +543,14 @@ pub(super) fn compile_defer_block_resolver<'a>(
                     &allocator,
                 ))
             }
-            Some(import) if import_map.contains_key(name) => {
+            Some(import) if import_map.contains_key(&import.name) => {
                 OutputExpression::WrappedNode(oxc_allocator::Box::new_in(
-                    WrappedNodeExpr { node_id: *name, source_span: Some(import.span) },
+                    WrappedNodeExpr { node_id: import.name, source_span: Some(import.span) },
                     &allocator,
                 ))
             }
-            _ => read_var(*name),
+            Some(import) => read_var(import.name),
+            None => read_var(*name),
         }));
     }
     let array = OutputExpression::LiteralArray(oxc_allocator::Box::new_in(
@@ -577,9 +602,9 @@ impl<'c, 'a> CandidateMatcher<'c, 'a> {
     /// Records the pipes `expr` uses (`visitPipe` in t2_binder's
     /// `TemplateBinder`).
     fn record_pipes(&mut self, expr: &AngularExpression<'_>) {
-        visit_pipe_names(expr, &mut |name| {
+        visit_pipes(expr, &mut |used| {
             for (index, (_, class_use)) in self.candidates.iter().enumerate() {
-                if matches!(class_use, CandidateUse::Pipe(pipe) if pipe == name) {
+                if matches!(class_use, CandidateUse::Pipe(name) if name == used.name.as_str()) {
                     self.mark(index);
                 }
             }
@@ -595,60 +620,63 @@ impl<'c, 'a> CandidateMatcher<'c, 'a> {
     }
 }
 
-/// Calls `f` with the name of each pipe `expr` uses.
-fn visit_pipe_names(expr: &AngularExpression<'_>, f: &mut dyn FnMut(&str)) {
-    let all = |exprs: &[AngularExpression<'_>], f: &mut dyn FnMut(&str)| {
+/// Calls `f` with each pipe `expr` uses.
+pub(super) fn visit_pipes<'e, 'a>(
+    expr: &'e AngularExpression<'a>,
+    f: &mut dyn FnMut(&'e BindingPipe<'a>),
+) {
+    let all = |exprs: &'e [AngularExpression<'a>], f: &mut dyn FnMut(&'e BindingPipe<'a>)| {
         for expr in exprs {
-            visit_pipe_names(expr, f);
+            visit_pipes(expr, f);
         }
     };
     match expr {
         AngularExpression::BindingPipe(pipe) => {
-            f(&pipe.name);
-            visit_pipe_names(&pipe.exp, f);
+            f(pipe);
+            visit_pipes(&pipe.exp, f);
             all(&pipe.args, f);
         }
         AngularExpression::Binary(b) => {
-            visit_pipe_names(&b.left, f);
-            visit_pipe_names(&b.right, f);
+            visit_pipes(&b.left, f);
+            visit_pipes(&b.right, f);
         }
         AngularExpression::Conditional(c) => {
-            visit_pipe_names(&c.condition, f);
-            visit_pipe_names(&c.true_exp, f);
-            visit_pipe_names(&c.false_exp, f);
+            visit_pipes(&c.condition, f);
+            visit_pipes(&c.true_exp, f);
+            visit_pipes(&c.false_exp, f);
         }
-        AngularExpression::PropertyRead(p) => visit_pipe_names(&p.receiver, f),
-        AngularExpression::SafePropertyRead(p) => visit_pipe_names(&p.receiver, f),
+        AngularExpression::PropertyRead(p) => visit_pipes(&p.receiver, f),
+        AngularExpression::SafePropertyRead(p) => visit_pipes(&p.receiver, f),
         AngularExpression::KeyedRead(k) => {
-            visit_pipe_names(&k.receiver, f);
-            visit_pipe_names(&k.key, f);
+            visit_pipes(&k.receiver, f);
+            visit_pipes(&k.key, f);
         }
         AngularExpression::SafeKeyedRead(k) => {
-            visit_pipe_names(&k.receiver, f);
-            visit_pipe_names(&k.key, f);
+            visit_pipes(&k.receiver, f);
+            visit_pipes(&k.key, f);
         }
         AngularExpression::Call(c) => {
-            visit_pipe_names(&c.receiver, f);
+            visit_pipes(&c.receiver, f);
             all(&c.args, f);
         }
         AngularExpression::SafeCall(c) => {
-            visit_pipe_names(&c.receiver, f);
+            visit_pipes(&c.receiver, f);
             all(&c.args, f);
         }
-        AngularExpression::PrefixNot(p) => visit_pipe_names(&p.expression, f),
-        AngularExpression::Unary(u) => visit_pipe_names(&u.expr, f),
-        AngularExpression::TypeofExpression(t) => visit_pipe_names(&t.expression, f),
-        AngularExpression::VoidExpression(v) => visit_pipe_names(&v.expression, f),
-        AngularExpression::NonNullAssert(n) => visit_pipe_names(&n.expression, f),
-        AngularExpression::ParenthesizedExpression(p) => visit_pipe_names(&p.expression, f),
-        AngularExpression::SpreadElement(s) => visit_pipe_names(&s.expression, f),
-        AngularExpression::ArrowFunction(a) => visit_pipe_names(&a.body, f),
+        AngularExpression::PrefixNot(p) => visit_pipes(&p.expression, f),
+        AngularExpression::Unary(u) => visit_pipes(&u.expr, f),
+        AngularExpression::TypeofExpression(t) => visit_pipes(&t.expression, f),
+        AngularExpression::VoidExpression(v) => visit_pipes(&v.expression, f),
+        AngularExpression::NonNullAssert(n) => visit_pipes(&n.expression, f),
+        AngularExpression::ParenthesizedExpression(p) => visit_pipes(&p.expression, f),
+        AngularExpression::SpreadElement(s) => visit_pipes(&s.expression, f),
+        AngularExpression::ArrowFunction(a) => visit_pipes(&a.body, f),
         AngularExpression::LiteralArray(a) => all(&a.expressions, f),
         AngularExpression::LiteralMap(m) => all(&m.values, f),
         AngularExpression::Chain(c) => all(&c.expressions, f),
         AngularExpression::Interpolation(i) => all(&i.expressions, f),
         AngularExpression::TaggedTemplateLiteral(t) => {
-            visit_pipe_names(&t.tag, f);
+            visit_pipes(&t.tag, f);
             all(&t.template.expressions, f);
         }
         AngularExpression::TemplateLiteral(t) => all(&t.expressions, f),
@@ -786,55 +814,43 @@ impl<'a> R3Visitor<'a> for CandidateMatcher<'_, 'a> {
     }
 }
 
-/// Whether any element or template anywhere in the template (`@defer` blocks
-/// included) matches one of `selectors`, as ngc's `R3TargetBinder` matches a
-/// scope's directives. A selectorless component or directive counts as a
-/// match, since nothing here can tell what it resolves to.
-pub(super) fn template_may_match_selectors(
+/// Where a component's template uses a component, directive or pipe.
+#[derive(Default)]
+pub(super) struct TemplateUse {
+    /// Outside the main content of every `@defer` block.
+    pub eager: bool,
+    /// In the main content of a `@defer` block.
+    pub deferred: bool,
+    /// The template is a selectorless one, where nothing here can tell what a
+    /// component or directive resolves to.
+    pub selectorless: bool,
+}
+
+/// Where `nodes`, parsed from `template`, match the `candidate` the component
+/// itself is: its own class is the first entry of a standalone component's
+/// scope (`StandaloneComponentScopeReader`).
+pub(super) fn own_use(nodes: &[R3Node<'_>], candidate: &Candidate<'_>) -> TemplateUse {
+    template_uses(nodes, std::slice::from_ref(candidate)).pop().unwrap_or_default()
+}
+
+/// Where `nodes` match each of the `candidates`, as ngc's `R3TargetBinder`
+/// matches a scope's directives and pipes.
+pub(super) fn template_uses(
     nodes: &[R3Node<'_>],
-    selectors: &[CssSelector],
-) -> bool {
-    struct Matcher<'s> {
-        selectors: &'s [CssSelector],
-        matched: bool,
-    }
-
-    impl Matcher<'_> {
-        fn record(&mut self, element: &CssSelector) {
-            self.matched |= self.selectors.iter().any(|selector| selector.matches(element));
-        }
-    }
-
-    impl<'a> R3Visitor<'a> for Matcher<'_> {
-        fn visit_element(&mut self, element: &R3Element<'a>) {
-            self.matched |= !element.directives.is_empty();
-            self.record(&element_selector(
-                &element.name,
-                &element.attributes,
-                &element.inputs,
-                &element.outputs,
-            ));
-            self.visit_element_children(element);
-        }
-
-        fn visit_template(&mut self, template: &R3Template<'a>) {
-            self.matched |= !template.directives.is_empty();
-            self.record(&template_selector(template));
-            self.visit_template_children(template);
-        }
-
-        fn visit_component(&mut self, _component: &R3Component<'a>) {
-            self.matched = true;
-        }
-
-        fn visit_directive(&mut self, _directive: &R3Directive<'a>) {
-            self.matched = true;
-        }
-    }
-
-    let mut matcher = Matcher { selectors, matched: false };
+    candidates: &[Candidate<'_>],
+) -> std::vec::Vec<TemplateUse> {
+    let mut matcher = CandidateMatcher::new(candidates);
     visit_all(&mut matcher, nodes);
-    matcher.matched
+    let CandidateMatcher { eager, deferred, selectorless, .. } = matcher;
+    eager
+        .into_iter()
+        .zip(deferred)
+        .map(|(eager, deferred)| TemplateUse {
+            eager: eager && !selectorless,
+            deferred: deferred && !selectorless,
+            selectorless,
+        })
+        .collect()
 }
 
 /// An element as Angular matches directives against it
@@ -844,7 +860,7 @@ pub(super) fn template_may_match_selectors(
 /// outputs, and its `class` attribute as classes. A binding replaces the value
 /// of a static attribute with the same name, and namespace prefixes
 /// (`:svg:`, `:xlink:`) are dropped.
-fn element_selector(
+pub(super) fn element_selector(
     name: &str,
     attributes: &[R3TextAttribute<'_>],
     inputs: &[R3BoundAttribute<'_>],
@@ -885,7 +901,7 @@ fn element_selector(
 /// like an element, a structural directive's template (`*ngIf`) by the names
 /// of its template attributes. `isNgTemplate` strips the namespace, so
 /// `<svg><ng-template>` counts as an `<ng-template>`.
-fn template_selector(template: &R3Template<'_>) -> CssSelector {
+pub(super) fn template_selector(template: &R3Template<'_>) -> CssSelector {
     match &template.tag_name {
         Some(tag_name) if split_ns_name(tag_name).1 == "ng-template" => element_selector(
             "ng-template",

@@ -11,7 +11,7 @@ fn make_directive_source(inputs_block: &str) -> String {
     format!(
         r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", inputs: {{ {inputs_block} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", inputs: {{ {inputs_block} }} }});"#
     )
 }
 
@@ -20,7 +20,7 @@ fn make_directive_source_with_outputs(outputs_block: &str) -> String {
     format!(
         r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", outputs: {{ {outputs_block} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", outputs: {{ {outputs_block} }} }});"#
     )
 }
 
@@ -52,7 +52,7 @@ fn test_link_inputs_simple_identifier() {
 fn test_link_inputs_object_format_dotted_key() {
     let allocator = Allocator::default();
     let code = make_directive_source(
-        r#""fxFlexAlign.xs": { classPropertyName: "fxFlexAlignXs", publicName: "fxFlexAlign.xs", isRequired: false, isSignal: false }"#,
+        r#""fxFlexAlign.xs": { classPropertyName: "fxFlexAlignXs", publicName: "fxFlexAlign.xs", isRequired: false, isSignal: false, transformFunction: null }"#,
     );
     let result = link(&allocator, &code, "test.mjs");
     insta::assert_snapshot!(result.code);
@@ -110,7 +110,7 @@ fn test_link_control_feature_pass_through_input() {
     let allocator = Allocator::default();
     let code = r#"import * as i0 from "@angular/core";
 export class FormField {}
-FormField.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", type: FormField, selector: "[formField]", inputs: { field: { classPropertyName: "field", publicName: "formField", isRequired: true, isSignal: true } }, controlCreate: { passThroughInput: "formField" }, isStandalone: true, isSignal: true });"#;
+FormField.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", ngImport: i0, type: FormField, selector: "[formField]", inputs: { field: { classPropertyName: "field", publicName: "formField", isRequired: true, isSignal: true, transformFunction: null } }, controlCreate: { passThroughInput: "formField" }, isStandalone: true, isSignal: true });"#;
     let result = link(&allocator, code, "test.mjs");
     insta::assert_snapshot!(result.code);
 }
@@ -120,7 +120,7 @@ fn test_link_control_feature_null_pass_through_input() {
     let allocator = Allocator::default();
     let code = r#"import * as i0 from "@angular/core";
 export class MyControl {}
-MyControl.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", type: MyControl, selector: "[myControl]", controlCreate: { passThroughInput: null }, isStandalone: true, isSignal: true });"#;
+MyControl.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.2.8", ngImport: i0, type: MyControl, selector: "[myControl]", controlCreate: { passThroughInput: null }, isStandalone: true, isSignal: true });"#;
     let result = link(&allocator, code, "test.mjs");
     insta::assert_snapshot!(result.code);
 }
@@ -130,7 +130,7 @@ fn make_component_source_with_styles(styles: &str) -> String {
     format!(
         r#"import * as i0 from "@angular/core";
 export class MyCmp {{}}
-MyCmp.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "17.0.0", type: MyCmp, selector: "my-cmp", template: "<div></div>", styles: [{styles}] }});"#
+MyCmp.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyCmp, selector: "my-cmp", template: "<div></div>", styles: [{styles}] }});"#
     )
 }
 
@@ -156,7 +156,7 @@ fn test_link_host_bindings_template_literal_matches_string_literal() {
         format!(
             r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", host: {{ properties: {{ "id": {prop} }}, listeners: {{ "click": {listener} }} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", host: {{ properties: {{ "id": {prop} }}, listeners: {{ "click": {listener} }} }} }});"#
         )
     };
     let allocator = Allocator::default();
@@ -175,7 +175,7 @@ fn test_link_host_attributes_template_literal_matches_string_literal() {
         format!(
             r#"import * as i0 from "@angular/core";
 export class MyDir {{}}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", host: {{ attributes: {{ "aria-label": {value} }} }} }});"#
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", host: {{ attributes: {{ "aria-label": {value} }} }} }});"#
         )
     };
     let allocator = Allocator::default();
@@ -227,14 +227,14 @@ fn test_link_inputs_template_literal_matches_string_literal() {
     let template = link(
         &allocator,
         &make_directive_source(
-            r#"prop: { classPropertyName: `prop`, publicName: `publicProp`, isRequired: false, isSignal: false }"#,
+            r#"prop: { classPropertyName: `prop`, publicName: `publicProp`, isRequired: false, isSignal: false, transformFunction: null }"#,
         ),
         "test.mjs",
     );
     let string = link(
         &allocator,
         &make_directive_source(
-            r#"prop: { classPropertyName: "prop", publicName: "publicProp", isRequired: false, isSignal: false }"#,
+            r#"prop: { classPropertyName: "prop", publicName: "publicProp", isRequired: false, isSignal: false, transformFunction: null }"#,
         ),
         "test.mjs",
     );
@@ -395,25 +395,25 @@ fn test_link_angular_version_keeps_legacy_safe_navigation() {
     }
 }
 
-/// Keys and values with a lone surrogate (`'\uD800'`) have no `&str`: the
-/// linker keeps them as written instead of a lossy rendering.
+/// Keys and values with a lone surrogate (`'\uD800'`) have no `&str`: they are
+/// written with the escape, not with a lossy rendering.
 #[test]
-fn test_link_lone_surrogate_keys_kept_as_written() {
+fn test_link_keeps_lone_surrogates() {
     let allocator = Allocator::default();
     let code = r#"import * as i0 from "@angular/core";
 export class MyDir {}
-MyDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "17.0.0", type: MyDir, selector: "[myDir]", inputs: { '\uD800': "pub", ok: '\uDC00', '\uD801': ["pub", "priv"], '\uD802': { classPropertyName: '\uD802', publicName: "p", isSignal: true }, '\uD803': { isRequired: true, isSignal: true }, named: { classPropertyName: "named", publicName: '\uDC01', isSignal: false } }, host: { attributes: { '\uD800': "v", title: '\uDBFF' } } });"#;
+MyDir.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "17.0.0", ngImport: i0, type: MyDir, selector: "[myDir]", inputs: { '\uD800': "pub", ok: '\uDC00', '\uD801': ["pub", "priv"], '\uD802': { classPropertyName: '\uD802', publicName: "p", isRequired: false, isSignal: true, transformFunction: null }, named: { classPropertyName: "named", publicName: '\uDC01', isRequired: false, isSignal: false, transformFunction: null } }, host: { attributes: { '\uD800': "v", title: '\uDBFF' } } });"#;
     let result = link(&allocator, code, "test.mjs");
     assert!(
         result.code.contains(
-            r#"inputs: { '\uD800': "pub", ok: '\uDC00', '\uD801': [0, "pub", "priv"], '\uD802': [1, "p", '\uD802'], '\uD803': [1, '\uD803', '\uD803'], named: [0, '\uDC01', "named"] }"#
+            r#"inputs: { "\uD800": [0, "pub", "\uD800"], ok: [0, "\uDC00", "ok"], "\uD801": [0, "pub", "priv"], "\uD802": [1, "p", "\uD802"], named: [0, "\uDC01", "named"] }"#
         ),
-        "inputs not kept as written:\n{}",
+        "inputs changed:\n{}",
         result.code
     );
     assert!(
-        result.code.contains(r#"hostAttrs: ['\uD800', "v", "title", '\uDBFF']"#),
-        "hostAttrs not kept as written:\n{}",
+        result.code.contains(r#"hostAttrs: ["\uD800", "v", "title", '\uDBFF']"#),
+        "hostAttrs changed:\n{}",
         result.code
     );
 }
@@ -546,7 +546,7 @@ i0.ɵɵngDeclareClassMetadata({ minVersion: "12.0.0", version: "21.0.0", ngImpor
     // `registerNgModuleType` is a side effect: only the define call inside the IIFE is pure.
     assert!(
         result.code.contains(
-            r#"(() => { i0.ɵɵregisterNgModuleType(Mod, "foo"); return /*@__PURE__*/ i0.ɵɵdefineNgModule("#
+            r#"(function () { i0.ɵɵregisterNgModuleType(Mod, "foo"); return /*@__PURE__*/ i0.ɵɵdefineNgModule("#
         ),
         "{}",
         result.code
@@ -572,8 +572,8 @@ class D {
 })(core);
 "#;
     let result = link(&allocator, code, "test.mjs");
-    assert!(result.code.contains("static ɵcmp = /*@__PURE__*/ (() => {"), "{}", result.code);
-    assert!(result.code.contains("static ɵdir = /*@__PURE__*/ (() => {"), "{}", result.code);
+    assert!(result.code.contains("static ɵcmp = /*@__PURE__*/ (function () {"), "{}", result.code);
+    assert!(result.code.contains("static ɵdir = /*@__PURE__*/ (function () {"), "{}", result.code);
     assert!(result.code.contains("return /*@__PURE__*/ i0.ɵɵdefineComponent("), "{}", result.code);
     assert!(result.code.contains("return /*@__PURE__*/ i0.ɵɵdefineDirective("), "{}", result.code);
 }
@@ -653,7 +653,7 @@ D.ɵdir = i0.ɵɵngDeclareDirective({ minVersion: "14.0.0", version: "21.0.0", n
     for expected in [
         r#"name: "a\"+x+\"""#,
         r#"selectors: [["", "t", "a\\b"]]"#,
-        r#"inputs: { "a.b\"c": "c" }"#,
+        r#"inputs: { "a.b\"c": [0, "c", "a.b\"c"] }"#,
         r#"hostAttrs: [1, "k\"+x+\""]"#,
         r#"ɵɵControlFeature("f\"+x+\"")"#,
     ] {
@@ -909,7 +909,7 @@ fn test_link_shares_constants_across_a_module() {
         };
         last += at + expected.len();
     }
-    assert!(!code.contains("(() =>"), "no IIFE:\n{code}");
+    assert!(!code.contains("(function ()"), "no IIFE:\n{code}");
 }
 
 /// A long style is inline on its first use and shared from its second, across the
@@ -991,8 +991,8 @@ fn test_link_constant_scopes() {
         "classB{}B.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
         "i0.ɵɵpureFunction0(1,_c0)",
         "constf=function(i0){const_c0=()=>[1,2];classF{}F.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
-        "constg=(i0)=>{classG{}G.ɵcmp=/*@__PURE__*/(()=>{const_c0=()=>[1,2];",
-        "classE{m(i0){classM{}M.ɵcmp=/*@__PURE__*/(()=>{const_c0=()=>[1,2];",
+        "constg=(i0)=>{classG{}G.ɵcmp=/*@__PURE__*/(function(){const_c0=()=>[1,2];",
+        "classE{m(i0){classM{}M.ɵcmp=/*@__PURE__*/(function(){const_c0=()=>[1,2];",
     ] {
         let Some(at) = linked[last..].find(expected) else {
             panic!("missing `{expected}` after byte {last} in\n{code}");
@@ -1054,7 +1054,7 @@ B.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "17.0.0", version: "22.2.2", t
     let mut last = 0;
     for expected in [
         r#"import*asi0from"@angular/core";constB_Defer_1_DepsFn=()=>[import("./c").then(m=>m.C)];"#,
-        "exportfunctionmake(){classChild{}classA{}A.ɵcmp=/*@__PURE__*/(()=>{constA_Defer_2_DepsFn=()=>[Child];",
+        "exportfunctionmake(){classChild{}classA{}A.ɵcmp=/*@__PURE__*/(function(){constA_Defer_2_DepsFn=()=>[Child];",
         "i0.ɵɵdefer(2,0,A_Defer_2_DepsFn,null,1);",
         "exportclassB{}B.ɵcmp=/*@__PURE__*/i0.ɵɵdefineComponent(",
         "i0.ɵɵdefer(1,0,B_Defer_1_DepsFn);",
@@ -1079,9 +1079,9 @@ A.ɵcmp = i0.ɵɵngDeclareComponent({ minVersion: "14.0.0", version: "22.2.2", t
     assert!(result.linked);
     let linked: String = result.code.chars().filter(|c| !c.is_whitespace()).collect();
     for expected in [
-        r#"constMSG__X_LIB_A_COMPONENT_MJS_0=goog.getMsg("Hello");"#,
+        r#"constMSG__X_LIB_A_COMPONENT_MJS_0=/*@ts-ignore*/goog.getMsg("Hello");"#,
         "i18n_0=MSG__X_LIB_A_COMPONENT_MJS_0",
-        r#"constMSG__X_LIB_A_COMPONENT_MJS_1=goog.getMsg("Bye");"#,
+        r#"constMSG__X_LIB_A_COMPONENT_MJS_1=/*@ts-ignore*/goog.getMsg("Bye");"#,
         "i18n_1=MSG__X_LIB_A_COMPONENT_MJS_1",
     ] {
         assert!(linked.contains(expected), "missing `{expected}` in\n{}", result.code);
@@ -1205,10 +1205,10 @@ Tip.ɵdir = i0.ɵɵngDeclareDirective({{ minVersion: "14.0.0", version: "{versio
 
 /// Like Angular's linker, `?.` in a declaration of v22 or later links natively
 /// (`undefined`), also a prerelease's; one before v22 the legacy way (`null`).
-/// The placeholder, and a version that doesn't parse, mean the latest.
+/// The placeholder means the latest.
 #[test]
 fn test_link_safe_navigation_follows_declaration_version() {
-    for version in ["22.0.0", "22.2.3", "22.0.0-next.1", "23.0.0", "0.0.0-PLACEHOLDER", "nope"] {
+    for version in ["22.0.0", "22.2.3", "22.0.0-next.1", "23.0.0", "0.0.0-PLACEHOLDER"] {
         let code = link_for_version(&safe_nav_declarations(version), None);
         assert!(code.contains("ɵɵtextInterpolate(ctx.item?.label)"), "{version}:\n{code}");
         assert!(code.contains(r#"ɵɵdomProperty("title",ctx.item?.label)"#), "{version}:\n{code}");
@@ -1654,7 +1654,10 @@ fn test_link_keys_that_are_not_identifiers_stay_quoted() {
             make_directive_source_with_outputs(r#""some event": "changed""#),
             r#""some event": "changed""#,
         ),
-        (make_directive_source(r#""some input": "someInput""#), r#""some input": "someInput""#),
+        (
+            make_directive_source(r#""some input": "someInput""#),
+            r#""some input": [0, "someInput", "some input"]"#,
+        ),
         (make_directive_source_with_outputs(r#""1": "one""#), r#""1": "one""#),
     ] {
         let allocator = Allocator::default();
@@ -1706,7 +1709,11 @@ fn test_link_reports_a_template_error() {
     assert_eq!(
         errors,
         [(
-            "Errors found in the template:\nUnsupported expression in a two-way binding (line 1, column 8 of the template)".to_string(),
+            format!(
+                "Errors found in the template:\nUnsupported expression in a two-way binding \
+                 (lib.mjs:4:{})",
+                template_column + 8
+            ),
             Some(format!("lib.mjs:4:{template_column}")),
         )]
     );
@@ -1781,15 +1788,20 @@ fn test_link_reports_a_template_error_and_links_the_rest() {
         "{:?}",
         result.errors
     );
-    // An expression error is reported once, at its `{{ }}` (line 2, column 1 in Angular's
-    // `parseTemplate`).
+    // An expression error is reported once, at its `{{ }}`.
     let code = code.replace("<div></span>", "<p>\\n{{ a + }}</p>");
     let result = link(&allocator, &code, "lib.mjs");
     assert_eq!(result.errors.len(), 1, "{:?}", result.errors);
+    let (line, text) = code.lines().enumerate().find(|(_, line)| line.contains("{{")).unwrap();
+    let column = text[..text.find("{{").unwrap()].chars().count();
     assert_eq!(
         result.errors[0].message,
-        "Errors found in the template:\nUnexpected end of expression:  a +  at the end of the \
-         expression [ a + ] (line 2, column 1 of the template)"
+        format!(
+            "Errors found in the template:\nParser Error: Unexpected end of expression:  a +  at \
+             the end of the expression [ a + ] in lib.mjs@{line}:{column} (lib.mjs:{}:{})",
+            line + 1,
+            column + 1
+        )
     );
 }
 
@@ -1819,16 +1831,28 @@ fn test_link_reports_host_binding_errors() {
                     .to_string(),
             ),
             (r#"{ properties: { "": "v" } }"#, "Property name is missing in binding".to_string()),
+            (
+                r#"{ listeners: { "click": "$any()" } }"#,
+                "The $any builtin function expects exactly one argument.".to_string(),
+            ),
+            (
+                r#"{ properties: { id: "a | b", "@t": "a | b" }, listeners: { x: "", y: "a b" } }"#,
+                "Empty expressions are not allowed\nParser Error: Unexpected token 'b' at column 3 \
+                 in [a b] in lib.mjs@3:{column}\nParser Error: Host binding expression cannot \
+                 contain pipes[a | b] in lib.mjs@3:{column}"
+                    .to_string(),
+            ),
         ] {
             let code = declare(kind, host);
             let allocator = Allocator::default();
             let result = link(&allocator, &code, "lib.mjs");
             let messages: Vec<String> =
                 result.errors.iter().map(|e| e.message.to_string()).collect();
-            assert_eq!(messages, [expected.clone()], "{kind} {host}");
-            let help = result.errors[0].help.as_deref().unwrap_or_default();
             let line = code.lines().nth(3).unwrap();
             let column = line[..line.find("host: ").unwrap()].chars().count() + 7;
+            let expected = expected.replace("{column}", &(column - 1).to_string());
+            assert_eq!(messages, [expected], "{kind} {host}");
+            let help = result.errors[0].help.as_deref().unwrap_or_default();
             assert_eq!(help, format!("lib.mjs:4:{column}"), "{kind} {host}");
             assert!(result.code.contains(&format!("ɵɵngDeclare{kind}")), "{kind} {host}: not kept");
         }
@@ -1853,4 +1877,94 @@ fn test_link_reports_host_binding_errors() {
         assert!(result.errors.is_empty(), "{kind}: {:?}", result.errors);
         assert!(!result.code.contains("ɵɵngDeclare"), "{kind}: not linked");
     }
+}
+
+/// `parseInterpolationConfig` of Angular's linker, which 21.0.0-next.6 dropped. Compared with the
+/// linkers of 20.3.36 and 22.3.0.
+#[test]
+fn links_custom_interpolation_markers_before_21() {
+    let link_with = |interpolation: &str, template: &str, version: AngularVersion| {
+        let code = format!(
+            r#"import * as i0 from "@angular/core";
+class C {{}}
+C.ɵcmp = i0.ɵɵngDeclareComponent({{ minVersion: "14.0.0", version: "19.0.0", type: C, selector: "c", ngImport: i0, template: "{template}", isInline: true, interpolation: {interpolation} }});"#
+        );
+        let allocator = Allocator::default();
+        let options = LinkOptions { angular_version: Some(version), ..LinkOptions::default() };
+        let result = link_with_options(&allocator, &code, "lib.mjs", &options);
+        let errors: Vec<String> = result.errors.iter().map(|e| e.message.to_string()).collect();
+        (result.code, errors.join("\n"))
+    };
+    let next = |patch| AngularVersion::new(21, 0, 0).with_prerelease(Prerelease::Next(patch));
+    for (version, expected) in [
+        (AngularVersion::new(19, 0, 0), r#"i0.ɵɵtextInterpolate1("a ",ctx.a,"")"#),
+        (AngularVersion::new(20, 3, 0), r#"i0.ɵɵtextInterpolate1("a ",ctx.a)"#),
+        (next(5), r#"i0.ɵɵtextInterpolate1("a ",ctx.a)"#),
+        (next(6), r#"i0.ɵɵtext(0,"a [[a]]")"#),
+        (AngularVersion::new(22, 3, 0), r#"i0.ɵɵtext(0,"a [[a]]")"#),
+    ] {
+        let (code, errors) = link_with(r#"["[[", "]]"]"#, "a [[a]]", version);
+        assert_eq!(errors, "", "{version:?}");
+        assert!(code.contains(expected), "{version:?}: {code}");
+    }
+    for (interpolation, message) in [
+        (
+            r#"["[["]"#,
+            "Unsupported interpolation config, expected an array containing exactly two strings",
+        ),
+        (r#"[1, "]]"]"#, "Unsupported syntax, expected a string literal."),
+        (r#""x""#, "Unsupported syntax, expected an array literal."),
+        (r#"["<", ">"]"#, "['<', '>'] contains unusable interpolation symbol."),
+        (r#"["", ""]"#, "['', ''] contains unusable interpolation symbol."),
+        (r#"["{", "}"]"#, "['{', '}'] contains unusable interpolation symbol."),
+        (r#"["&amp", "&"]"#, "['&amp', '&'] contains unusable interpolation symbol."),
+    ] {
+        let (_, errors) = link_with(interpolation, "a", AngularVersion::new(20, 3, 0));
+        assert_eq!(errors, message, "{interpolation}");
+        assert_eq!(link_with(interpolation, "a", AngularVersion::new(21, 0, 0)).1, "");
+    }
+}
+
+/// Angular's plugin visits the code it puts in, so it links the declarations the arguments of
+/// another one have. Compared with the linker of 22.3.0.
+#[test]
+fn links_declarations_nested_in_another_one() {
+    let declare = |kind: &str, fields: &str| {
+        format!(
+            r#"i0.ɵɵngDeclare{kind}({{ minVersion: "12.0.0", version: "19.0.0", ngImport: i0, {fields} }})"#
+        )
+    };
+    let factory = declare("Factory", "type: C, deps: [], target: i0.ɵɵFactoryTarget.Component");
+    let injector = declare("Injector", "type: C, providers: [1]");
+    let nested = declare("Injectable", &format!("type: C, useFactory: () => {injector}"));
+    // Not in the linked code, so its error isn't one.
+    let dropped = declare("Pipe", "type: C");
+    let component = declare(
+        "Component",
+        &format!(
+            r#"type: C, selector: "c", template: "", unknown: {dropped}, viewProviders: [{{ provide: C, useValue: {factory} }}]"#
+        ),
+    );
+    let metadata = declare(
+        "ClassMetadata",
+        &format!(
+            "type: C, decorators: [{{ type: C, args: [{injector}, {nested}, () => {{ {factory}.name; }}] }}]"
+        ),
+    );
+    let code =
+        format!("import * as i0 from '@angular/core';\nclass C {{}}\n{component};\n{metadata};\n");
+    let allocator = Allocator::default();
+    let result = link(&allocator, &code, "lib.mjs");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    assert!(!result.code.contains("ngDeclare"), "{}", result.code);
+    for expected in [
+        "useValue: function C_Factory(__ngFactoryType__) {",
+        "factory: () => (() => /*@__PURE__*/ i0.ɵɵdefineInjector({ providers: [1] }))()",
+        "args: [/*@__PURE__*/ i0.ɵɵdefineInjector({ providers: [1] }), /*@__PURE__*/ i0.ɵɵdefineInjectable(",
+        "() => { ;(function C_Factory(__ngFactoryType__) {",
+    ] {
+        assert!(result.code.contains(expected), "missing `{expected}` in:\n{}", result.code);
+    }
+    let parsed = Parser::new(&allocator, &result.code, SourceType::mjs()).parse();
+    assert!(parsed.diagnostics.is_empty(), "{:?}\n{}", parsed.diagnostics, result.code);
 }

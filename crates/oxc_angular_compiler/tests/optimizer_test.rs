@@ -157,18 +157,13 @@ fn test_optimize_disabled_transformations() {
     let allocator = Allocator::default();
 
     let code = r"
-i0.ɵsetClassMetadata(MyComponent, [], null, null);
+(() => { i0.ɵsetClassMetadata(MyComponent, [], null, null); })();
 const x = createInjector();
+const token = new InjectionToken('token');
 ";
 
     // Disable all transformations
-    let options = OptimizeOptions {
-        sourcemap: false,
-        elide_metadata: false,
-        wrap_static_members: false,
-        mark_pure: false,
-        adjust_enums: false,
-    };
+    let options = OptimizeOptions::default();
 
     let result = optimize(&allocator, code, "test.js", options);
 
@@ -220,4 +215,47 @@ export { Foo };
         "`export` line {out_line} should map to source line {src_line}:\n{}",
         result.code
     );
+}
+
+/// The map stays right with many edits, some of them inside a removed statement.
+#[test]
+fn test_optimize_sourcemap_with_edits_inside_a_removed_statement() {
+    let code = "class A {}\nA.ɵfac = f;\nA.decorators = [{ type: Pipe, args: [foo(), bar()] }];\nlet z = foo(bar()); let y = 1;";
+    let options = OptimizeOptions { sourcemap: true, ..OptimizeOptions::all() };
+    let result = optimize(&Allocator::default(), code, "x.mjs", options);
+    assert_eq!(
+        result.code,
+        "let A = /* @__PURE__ */ (() => {\nclass A {}\nA.ɵfac = f;\n  return A;\n})();\n\nlet z = /* @__PURE__ */ foo(/* @__PURE__ */ bar()); let y = 1;"
+    );
+    let json = result.map.expect("map requested");
+    let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
+    let last_line = result.code.lines().count() as u32 - 1;
+    let out_col = result.code.lines().last().unwrap().find("let y").unwrap() as u32;
+    let token = map
+        .get_tokens()
+        .find(|t| t.get_dst_line() == last_line && t.get_dst_col() == out_col)
+        .expect("a mapping for `let y`");
+    let src_col = code.lines().last().unwrap().find("let y").unwrap() as u32;
+    assert_eq!((token.get_src_line(), token.get_src_col()), (3, src_col));
+}
+
+/// Without a change there is no map either: the one the code came with stays right.
+#[test]
+fn test_optimize_unchanged_code_has_no_map() {
+    let options = OptimizeOptions { sourcemap: true, ..OptimizeOptions::all() };
+    let result = optimize(&Allocator::default(), "const a = 1;", "x.mjs", options);
+    assert_eq!((result.code.as_str(), result.map), ("const a = 1;", None));
+}
+
+/// The code of an application's `.ts` file is JavaScript when the optimizer gets it.
+#[test]
+fn test_optimize_compiled_typescript_file() {
+    let code = "let r = f(a < b, c > (d()));";
+    for filename in ["/app/a.ts", "/app/a.mts", "/app/a.js", "/app/a.ts?x"] {
+        assert_eq!(
+            optimize(&Allocator::default(), code, filename, OptimizeOptions::all()).code,
+            "let r = /* @__PURE__ */ f(a < b, c > (/* @__PURE__ */ d()));",
+            "{filename}"
+        );
+    }
 }

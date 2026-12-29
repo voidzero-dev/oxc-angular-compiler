@@ -77,6 +77,15 @@ fn colon(kind: &str, name: &str, text: &str, start: usize) -> Error {
     )
 }
 
+/// `splitNsName` throws it, in every version before 22.3.0-rc.0.
+fn no_local_name(name: &str, text: &str, start: usize) -> Error {
+    (
+        format!("Unsupported format \"{name}\" expecting \":namespace:name\""),
+        text.to_string(),
+        start,
+    )
+}
+
 fn other(msg: &str, text: &str, start: usize) -> Error {
     (msg.to_string(), text.to_string(), start)
 }
@@ -184,8 +193,8 @@ fn cases() -> Vec<Case> {
         case(
             r#"<div [:foo]="x"></div>"#,
             vec![colon("property", ":foo", r#"[:foo]="x""#, 5)],
-            Differs(vec![]),
-            vec![],
+            Differs(vec![no_local_name(":foo", r#"[:foo]="x""#, 5)]),
+            vec![no_local_name(":foo", r#"[:foo]="x""#, 5)],
         ),
         case(
             r#"<div [attr.:onclick]="x"></div>"#,
@@ -242,8 +251,8 @@ fn cases() -> Vec<Case> {
         case(
             r#"<div [:onclick]="x"></div>"#,
             vec![colon("property", ":onclick", r#"[:onclick]="x""#, 5)],
-            Differs(vec![]),
-            vec![],
+            Differs(vec![no_local_name(":onclick", r#"[:onclick]="x""#, 5)]),
+            vec![no_local_name(":onclick", r#"[:onclick]="x""#, 5)],
         ),
         case(r#"<div [@attr.onclick]="x"></div>"#, vec![], Same, vec![]),
         case(r#"<div bind-animate-attr.onclick="x"></div>"#, vec![], Same, vec![]),

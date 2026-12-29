@@ -55,10 +55,16 @@ pub struct I18nMessage<'a> {
     /// The serialized message string for goog.getMsg and $localize.
     /// Contains the message text with placeholder markers like "{$interpolation}".
     pub message_string: Ident<'a>,
+    /// The name and template source of each placeholder, for the `original_code` of
+    /// `goog.getMsg`. That of an ICU is the ICU itself.
+    pub placeholder_sources: Vec<'a, (Ident<'a>, Ident<'a>)>,
     /// For an ICU sub-message, its `$localize` id (Angular's
     /// `computeMsgId(message.messageString, message.meaning)`), written on the parent message's
     /// ICU placeholder. Empty otherwise.
     pub associated_message_id: Ident<'a>,
+    /// The span of the message in the template and those of its pieces, as
+    /// [`crate::i18n::ast::localize_spans`] has them. Empty without a source map.
+    pub spans: Vec<'a, Span>,
 }
 
 /// i18n AST node.
@@ -208,6 +214,10 @@ impl<'a> I18nMessage<'a> {
         for id in self.legacy_ids.iter() {
             legacy_ids.push(id.clone());
         }
+        let mut placeholder_sources = Vec::new_in(&allocator);
+        placeholder_sources.extend(self.placeholder_sources.iter().copied());
+        let mut spans = Vec::new_in(&allocator);
+        spans.extend(self.spans.iter().copied());
         I18nMessage {
             instance_id: self.instance_id,
             nodes,
@@ -217,7 +227,9 @@ impl<'a> I18nMessage<'a> {
             id: self.id.clone(),
             legacy_ids,
             message_string: self.message_string.clone(),
+            placeholder_sources,
             associated_message_id: self.associated_message_id,
+            spans,
         }
     }
 }
@@ -392,6 +404,8 @@ pub enum R3Node<'a> {
     BoundaryBlock(Box<'a, R3BoundaryBlock<'a>>),
     /// An error block of a boundary (`@error` after `@boundary`).
     BoundaryErrorBlock(Box<'a, R3BoundaryErrorBlock<'a>>),
+    /// The content of a property of a foreign component (`@content`).
+    ContentBlock(Box<'a, R3ContentBlock<'a>>),
     /// An unknown block (for error recovery).
     UnknownBlock(Box<'a, R3UnknownBlock<'a>>),
     /// A let declaration (`@let`).
@@ -429,6 +443,7 @@ impl<'a> R3Node<'a> {
             Self::IfBlockBranch(n) => n.source_span,
             Self::BoundaryBlock(n) => n.source_span,
             Self::BoundaryErrorBlock(n) => n.source_span,
+            Self::ContentBlock(n) => n.source_span,
             Self::UnknownBlock(n) => n.source_span,
             Self::LetDeclaration(n) => n.source_span,
             Self::Component(n) => n.source_span,
@@ -461,6 +476,7 @@ impl<'a> R3Node<'a> {
             Self::IfBlockBranch(n) => visitor.visit_if_block_branch(n),
             Self::BoundaryBlock(n) => visitor.visit_boundary_block(n),
             Self::BoundaryErrorBlock(n) => visitor.visit_boundary_error_block(n),
+            Self::ContentBlock(n) => visitor.visit_content_block(n),
             Self::UnknownBlock(n) => visitor.visit_unknown_block(n),
             Self::LetDeclaration(n) => visitor.visit_let_declaration(n),
             Self::Component(n) => visitor.visit_component(n),
@@ -945,6 +961,27 @@ pub struct R3BoundaryErrorBlock<'a> {
     pub i18n: Option<I18nMeta<'a>>,
 }
 
+/// The content of a property of a foreign component (`@content (header) {…}`).
+#[derive(Debug)]
+pub struct R3ContentBlock<'a> {
+    /// Name of the property.
+    pub name: Ident<'a>,
+    /// The parameters of the content (`let item, index`). They have no value.
+    pub variables: Vec<'a, R3Variable<'a>>,
+    /// Child nodes.
+    pub children: Vec<'a, R3Node<'a>>,
+    /// Name span.
+    pub name_span: Span,
+    /// Source span.
+    pub source_span: Span,
+    /// Start span.
+    pub start_source_span: Span,
+    /// End span.
+    pub end_source_span: Option<Span>,
+    /// i18n metadata.
+    pub i18n: Option<I18nMeta<'a>>,
+}
+
 // ============================================================================
 // Deferred Blocks
 // ============================================================================
@@ -1194,7 +1231,7 @@ pub struct R3DeferredBlockPlaceholder<'a> {
     /// Child nodes.
     pub children: Vec<'a, R3Node<'a>>,
     /// Minimum time to show.
-    pub minimum_time: Option<u32>,
+    pub minimum_time: Option<f64>,
     /// Source span.
     pub source_span: Span,
     /// Name span.
@@ -1213,9 +1250,9 @@ pub struct R3DeferredBlockLoading<'a> {
     /// Child nodes.
     pub children: Vec<'a, R3Node<'a>>,
     /// Minimum time before showing.
-    pub after_time: Option<u32>,
+    pub after_time: Option<f64>,
     /// Minimum time to show.
-    pub minimum_time: Option<u32>,
+    pub minimum_time: Option<f64>,
     /// Source span.
     pub source_span: Span,
     /// Name span.
@@ -1564,6 +1601,13 @@ pub trait R3Visitor<'a> {
         }
     }
 
+    /// Visit a content block.
+    fn visit_content_block(&mut self, block: &R3ContentBlock<'a>) {
+        for child in &block.children {
+            child.visit(self);
+        }
+    }
+
     /// Visit an unknown block.
     fn visit_unknown_block(&mut self, _block: &R3UnknownBlock<'a>) {}
 
@@ -1617,6 +1661,8 @@ pub struct R3ParseResult<'a> {
     pub ng_content_selectors: Vec<'a, Ident<'a>>,
     /// Comment nodes (if collected).
     pub comment_nodes: Option<Vec<'a, R3Comment<'a>>>,
+    /// Whether the nodes can have a `@content` block.
+    pub has_content_blocks: bool,
 }
 
 #[cfg(test)]

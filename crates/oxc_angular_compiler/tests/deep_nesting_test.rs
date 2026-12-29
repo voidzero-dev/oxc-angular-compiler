@@ -7,8 +7,14 @@
 //! size exceeded`), and everything below the limits compiles, which covers all that
 //! ngc compiles (ngc overflows below 1000 levels).
 //!
+//! The TypeScript source itself is limited too (`MAX_SOURCE_DEPTH`): `oxc_parser` recurses
+//! without a limit.
+//!
 //! Compiling near the limits needs a large stack (unoptimized test builds use very
 //! large frames), so those tests run on a thread with one, as the NAPI binding does.
+
+#[path = "utils/parser_error.rs"]
+mod parser_error;
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -17,12 +23,16 @@ use oxc_allocator::Allocator;
 use oxc_angular_compiler::parser::expression::{BindingParser, Lexer};
 use oxc_angular_compiler::parser::html::HtmlParser;
 use oxc_angular_compiler::parser::{
-    DepthLimits, MAX_CALL_STACK_ERROR, MAX_EXPRESSION_DEPTH, MAX_TEMPLATE_DEPTH, with_depth_limits,
+    DepthLimits, MAX_CALL_STACK_ERROR, MAX_EXPRESSION_DEPTH, MAX_SOURCE_DEPTH, MAX_TEMPLATE_DEPTH,
+    with_depth_limits,
 };
 use oxc_angular_compiler::{
-    AngularExpression, ResolvedResources, TransformOptions, transform_angular_file,
+    AngularExpression, DtsInjectDeclaration, OptimizeOptions, ResolvedResources, TransformOptions,
+    component_hmr_fingerprint, extract_component_resource_urls, inject_dts_declarations, link,
+    optimize, transform_angular_file,
 };
 use oxc_span::Span;
+use parser_error::without_parser_position;
 
 /// Runs `f` on a thread with a stack of `size` bytes.
 fn on_stack<T: Send>(size: usize, f: impl FnOnce() -> T + Send) -> T {
@@ -65,7 +75,7 @@ fn compile_inline(template: &str) -> (Vec<(String, Vec<String>)>, String) {
                     source[start..start + label.len() as usize].to_string()
                 })
                 .collect();
-            (d.message.to_string(), labels)
+            (without_parser_position(&d.message), labels)
         })
         .collect();
     (diagnostics, result.code)
@@ -86,7 +96,7 @@ fn compile_url(template: &str) -> Vec<String> {
     transform_angular_file(&allocator, "/x/cut.ts", source, Some(&options), Some(&resources))
         .diagnostics
         .iter()
-        .map(|d| d.message.to_string())
+        .map(|d| without_parser_position(&d.message))
         .collect()
 }
 
@@ -416,6 +426,37 @@ fn lower_limits_need_a_small_stack() {
     });
 }
 
+/// The queries of a class are created by one chain of calls (`ɵɵviewQuery(…)(…)…`),
+/// a call inside the other for each query. The chain is built and printed in a loop:
+/// any number of queries compiles on a default stack.
+#[test]
+fn many_queries_compile_on_a_default_stack() {
+    let count = 5_000;
+    let field = |i: usize| match i % 4 {
+        0 => format!("@ViewChild('r{i}') q{i};\n"),
+        1 => format!("q{i} = viewChildren('r{i}');\n"),
+        2 => format!("@ContentChild('r{i}') q{i};\n"),
+        _ => format!("q{i} = contentChildren('r{i}');\n"),
+    };
+    let source = format!(
+        "import {{ Component, ContentChild, ViewChild, contentChildren, viewChildren }} from \
+         '@angular/core';\n\
+         @Component({{ selector: 'x-a', template: '' }})\nexport class A {{\n{}}}\n",
+        (0..4 * count).map(field).collect::<String>()
+    );
+    on_stack(DEFAULT_STACK, || {
+        let allocator = Allocator::default();
+        let result = transform_angular_file(&allocator, "/x/a.ts", &source, None, None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        for name in ["ɵɵviewQuery", "ɵɵviewQuerySignal", "ɵɵcontentQuery", "ɵɵcontentQuerySignal"]
+        {
+            let chain = result.code.split(&format!("i0.{name}(")).nth(1).expect(name);
+            let chain = chain.split(";\n").next().expect(name);
+            assert_eq!(chain.matches(")(").count(), count - 1, "{name}");
+        }
+    });
+}
+
 /// An ICU and each of its cases are a level each.
 #[test]
 fn icu_cases_count_as_levels() {
@@ -457,5 +498,118 @@ fn too_deep_parse_results() {
         let result = parser.parse_template_bindings("ngIf", &deep, Span::new(0, 4), span);
         assert!(result.bindings.is_empty());
         assert_eq!(result.errors, [MAX_CALL_STACK_ERROR]);
+    });
+}
+
+/// Statements that nest `n` levels deep each.
+fn deep_statements(n: usize) -> [String; 13] {
+    [
+        format!("x = {};", nested(n, "[", "", "]")),
+        format!("x = {};", nested(n, "{ a: ", "1", " }")),
+        format!("x = {};", nested(n, "(", "a", ")")),
+        format!("x = {}1;", "() => ".repeat(n)),
+        format!("x = {}c;", "a ? b : ".repeat(n)),
+        format!("x = {};", nested(n, "`${", "a", "}`")),
+        format!("let x: {};", nested(n, "A<", "B", ">")),
+        format!("{}{{}}", "if (a) {} else ".repeat(n)),
+        nested(n, "{", "", "}"),
+        nested(n, "function f() {", "", "}"),
+        nested(n, "namespace N { export ", "const a = 1;", "}"),
+        format!("x = {}a;", "a.b + ".repeat(8 * n)),
+        format!("{}a();", "if (a) ".repeat(4 * n)),
+    ]
+}
+
+/// A source that nests too deep for the parser is reported by every function that has a
+/// place for an error, and left as it is by the others. They all need a small stack for that.
+#[test]
+fn too_deep_sources_are_reported_on_a_default_stack() {
+    let component = "import { Component } from '@angular/core';\n\
+                     @Component({ selector: 'x-a', templateUrl: './a.html' })\n\
+                     export class A {}\n";
+    let declaration = "import * as i0 from '@angular/core';\nexport class A {}\n\
+                       A.ɵprov = i0.ɵɵngDeclareInjectable({ minVersion: '12.0.0', \
+                       version: '22.3.0', ngImport: i0, type: A });\n";
+    on_stack(DEFAULT_STACK, || {
+        for deep in deep_statements(20_000) {
+            let name = &deep[..20];
+            let source = format!("{component}{deep}\n");
+            for jit in [false, true] {
+                let allocator = Allocator::default();
+                let options = TransformOptions { jit, ..TransformOptions::default() };
+                let result =
+                    transform_angular_file(&allocator, "/x/a.ts", &source, Some(&options), None);
+                let messages: Vec<_> = result.diagnostics.iter().map(|d| &*d.message).collect();
+                assert_eq!(messages, [MAX_CALL_STACK_ERROR], "{name}");
+                assert_eq!(result.code, "", "{name}");
+            }
+
+            // The compilation of the same source reports the error.
+            let allocator = Allocator::default();
+            let urls = extract_component_resource_urls(&allocator, "/x/a.ts", &source, None);
+            assert!(urls.template_urls.is_empty(), "{name}");
+            let fingerprint = component_hmr_fingerprint(&allocator, "/x/a.ts", &source, &["A"]);
+            assert!(fingerprint.components.is_empty(), "{name}");
+
+            let code = format!("{declaration}{deep}\n");
+            let linked = link(&allocator, &code, "/x/a.mjs");
+            let messages: Vec<_> = linked.errors.iter().map(|d| &*d.message).collect();
+            assert_eq!(messages, [MAX_CALL_STACK_ERROR], "{name}");
+            assert!(!linked.linked && linked.code == code, "{name}");
+
+            let optimized = optimize(&allocator, &code, "/x/a.mjs", OptimizeOptions::default());
+            assert_eq!(optimized.code, code, "{name}");
+
+            let dts = format!("export declare class A {{}}\ndeclare {deep}\n");
+            let members = DtsInjectDeclaration {
+                class_name: "A".to_string(),
+                members: "static ɵprov: unknown;".to_string(),
+                namespace_imports: HashMap::default(),
+                source_file: None,
+            };
+            assert_eq!(inject_dts_declarations(&dts, &[members]), dts, "{name}");
+        }
+    });
+}
+
+/// Sources nested a little less than the limit compile, and so does any other source: what
+/// is not nested has no limit.
+#[test]
+fn sources_within_the_limit_compile() {
+    let component = "import { Component } from '@angular/core';\n\
+                     @Component({ selector: 'x-a', template: '' })\nexport class A {}\n";
+    let compile = |statements: &str| {
+        let allocator = Allocator::default();
+        let source = format!("{component}{statements}\n");
+        let result = transform_angular_file(&allocator, "/x/a.ts", &source, None, None);
+        assert!(result.diagnostics.is_empty(), "{:?}", result.diagnostics);
+        assert!(result.code.contains("static ɵcmp ="));
+    };
+    on_stack(LARGE_STACK, || {
+        for deep in deep_statements(MAX_SOURCE_DEPTH - 10) {
+            compile(&deep);
+        }
+    });
+    on_stack(DEFAULT_STACK, || {
+        for shallow in deep_statements(1) {
+            compile(&(shallow + "\n").repeat(MAX_SOURCE_DEPTH + 10));
+        }
+        // Large tables, which `<`s and regular expressions don't make deep
+        for item in [
+            "1 << 1",
+            "a < 0",
+            "a < b",
+            "a<b.c",
+            "a <= 0",
+            "(n) => n < 0",
+            "a ? b < 0 : c",
+            "new Map<string, number>()",
+        ] {
+            compile(&format!("const x = [{}];", format!("{item}, ").repeat(MAX_SOURCE_DEPTH + 10)));
+        }
+        let members: String =
+            (0..MAX_SOURCE_DEPTH + 10).map(|i| format!("E{i} = 1 << 1, ")).collect();
+        compile(&format!("enum E {{ {members} }}"));
+        compile(&"if (a) /\\(\\(/.test(b);\n".repeat(MAX_SOURCE_DEPTH + 10));
     });
 }

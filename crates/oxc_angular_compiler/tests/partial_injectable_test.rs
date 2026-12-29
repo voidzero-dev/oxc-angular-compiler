@@ -78,8 +78,8 @@ fn injectable_with_use_class_forward_ref_wraps() {
 
     let js = emit(&expr);
     assert!(
-        js.contains("useClass:i0.forwardRef(function") && js.contains("return ConcreteService"),
-        "forward-ref useClass should wrap in i0.forwardRef(function() {{ return X; }}), got: {js}"
+        js.contains("useClass:i0.forwardRef(() =>ConcreteService)"),
+        "forward-ref useClass should wrap in i0.forwardRef(() => X), got: {js}"
     );
     insta::assert_snapshot!(js);
 }

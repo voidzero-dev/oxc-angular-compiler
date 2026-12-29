@@ -407,7 +407,7 @@ fn rest_param_typed_with_a_class_type_parameter_has_no_token() {
 #[test]
 fn component_rest_param_typed_with_a_class_type_parameter_has_no_token() {
     // ngtsc rejects this class (NG2003, no suitable injection token), as it
-    // does `x: string`; we write the invalid factory for both, never `P`.
+    // does `x: string`, and doesn't compile it.
     let source = r"
 import {Component} from '@angular/core';
 @Component({selector: 'c', template: ''}) export class GenCmp<P extends any[]> { constructor(...args: P) {} }
@@ -420,17 +420,16 @@ import {Component} from '@angular/core';
             result.diagnostics.iter().map(|d| d.message.to_string()).collect();
         assert_eq!(
             messages,
-            ["No suitable injection token for parameter 'args' of class 'GenCmp'."]
+            ["No suitable injection token for parameter 'args' of class 'GenCmp'. \
+              Find more at https://angular.dev/errors/NG2003"]
         );
         result.code.chars().filter(|c| !c.is_whitespace()).collect::<String>()
     };
-    let code = compile(CompilationMode::Full);
-    assert!(
-        code.contains("functionGenCmp_Factory(__ngFactoryType__){i0.ɵɵinvalidFactory();}"),
-        "{code}"
-    );
-    let partial = compile(CompilationMode::Partial);
-    assert!(partial.contains("type:GenCmp,deps:\"invalid\""), "{partial}");
+    for mode in [CompilationMode::Full, CompilationMode::Partial] {
+        let code = compile(mode);
+        assert!(code.contains("@Component({selector:'c',template:''})exportclassGenCmp"), "{code}");
+        assert!(!code.contains("GenCmp_Factory") && !code.contains("type:GenCmp"), "{code}");
+    }
 }
 
 #[test]

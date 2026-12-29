@@ -35,7 +35,7 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(TMP, { recursive: true, force: true })
+  rmSync(TMP, { recursive: true, force: true, maxRetries: 5 })
 })
 
 interface ComponentSource {

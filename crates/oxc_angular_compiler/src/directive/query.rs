@@ -415,9 +415,10 @@ fn collapse_advance_statements<'a>(
 
 /// Simple temporary variable allocator.
 ///
-/// Creates a single temporary variable on first allocation and returns the same
-/// reference on subsequent calls. This matches Angular's `temporaryAllocator` in
-/// `render3/view/util.ts` which reuses the same `_t` variable.
+/// Declares a single temporary variable on first allocation, in the statement
+/// before the one that uses it, and returns the same reference on subsequent
+/// calls. This matches Angular's `temporaryAllocator` in `render3/view/util.ts`
+/// which reuses the same `_t` variable.
 struct TempAllocator {
     allocated: bool,
 }
@@ -427,17 +428,29 @@ impl TempAllocator {
         Self { allocated: false }
     }
 
-    fn allocate<'a>(&mut self, allocator: &'a Allocator) -> OutputExpression<'a> {
-        // Angular always reuses the same _t variable - see temporaryAllocator in util.ts
-        self.allocated = true;
+    fn allocate<'a>(
+        &mut self,
+        allocator: &'a Allocator,
+        statements: &mut Vec<'a, MaybeAdvanceStatement<'a>>,
+    ) -> OutputExpression<'a> {
+        if !self.allocated {
+            self.allocated = true;
+            let declaration = OutputStatement::DeclareVar(Box::new_in(
+                DeclareVarStmt {
+                    name: Ident::from(TEMPORARY_NAME),
+                    value: None,
+                    modifiers: StmtModifier::NONE,
+                    leading_comment: None,
+                    source_span: None,
+                },
+                &allocator,
+            ));
+            statements.push(MaybeAdvanceStatement::Statement(declaration));
+        }
         OutputExpression::ReadVar(Box::new_in(
             ReadVarExpr { name: Ident::from(TEMPORARY_NAME), source_span: None },
             &allocator,
         ))
-    }
-
-    fn needs_declaration(&self) -> bool {
-        self.allocated
     }
 }
 
@@ -543,7 +556,7 @@ pub fn create_view_queries_function<'a>(
         } else {
             // Regular queries need explicit refresh
             // ɵɵqueryRefresh(_t = ɵɵloadQuery()) && (ctx.prop = _t or _t.first)
-            let temp = temp_allocator.allocate(allocator);
+            let temp = temp_allocator.allocate(allocator, &mut update_statements);
 
             // _t = ɵɵloadQuery()
             let load_query = call_fn(
@@ -614,39 +627,16 @@ pub fn create_view_queries_function<'a>(
     // Flush the trailing chain (if any) as the final create statement.
     flush_chain(allocator, &mut current_chain, &mut create_statements);
 
-    // Build update statements with temp variable declarations
-    let mut final_update_statements = Vec::new_in(&allocator);
-
-    // Add temp variable declarations if needed
-    if temp_allocator.needs_declaration() {
-        final_update_statements.push(OutputStatement::DeclareVar(Box::new_in(
-            DeclareVarStmt {
-                name: Ident::from(TEMPORARY_NAME),
-                value: None,
-                modifiers: StmtModifier::NONE,
-                leading_comment: None,
-                source_span: None,
-            },
-            &allocator,
-        )));
-    }
-
-    // Collapse advances and add update statements
-    for stmt in collapse_advance_statements(allocator, core_namespace, update_statements) {
-        final_update_statements.push(stmt);
-    }
+    let update_statements =
+        collapse_advance_statements(allocator, core_namespace, update_statements);
 
     // Build function body
     let mut body = Vec::new_in(&allocator);
     if !create_statements.is_empty() {
         body.push(render_flag_check_if_stmt(allocator, render_flags::CREATE, create_statements));
     }
-    if !final_update_statements.is_empty() {
-        body.push(render_flag_check_if_stmt(
-            &allocator,
-            render_flags::UPDATE,
-            final_update_statements,
-        ));
+    if !update_statements.is_empty() {
+        body.push(render_flag_check_if_stmt(allocator, render_flags::UPDATE, update_statements));
     }
 
     // Build function parameters
@@ -762,7 +752,7 @@ pub fn create_content_queries_function<'a>(
         if query.is_signal {
             update_statements.push(MaybeAdvanceStatement::Advance);
         } else {
-            let temp = temp_allocator.allocate(allocator);
+            let temp = temp_allocator.allocate(allocator, &mut update_statements);
 
             let load_query = call_fn(
                 &allocator,
@@ -829,37 +819,16 @@ pub fn create_content_queries_function<'a>(
     // Flush the trailing chain (if any) as the final create statement.
     flush_chain(allocator, &mut current_chain, &mut create_statements);
 
-    // Build update statements with temp variable declarations
-    let mut final_update_statements = Vec::new_in(&allocator);
-
-    if temp_allocator.needs_declaration() {
-        final_update_statements.push(OutputStatement::DeclareVar(Box::new_in(
-            DeclareVarStmt {
-                name: Ident::from(TEMPORARY_NAME),
-                value: None,
-                modifiers: StmtModifier::NONE,
-                leading_comment: None,
-                source_span: None,
-            },
-            &allocator,
-        )));
-    }
-
-    for stmt in collapse_advance_statements(allocator, core_namespace, update_statements) {
-        final_update_statements.push(stmt);
-    }
+    let update_statements =
+        collapse_advance_statements(allocator, core_namespace, update_statements);
 
     // Build function body
     let mut body = Vec::new_in(&allocator);
     if !create_statements.is_empty() {
         body.push(render_flag_check_if_stmt(allocator, render_flags::CREATE, create_statements));
     }
-    if !final_update_statements.is_empty() {
-        body.push(render_flag_check_if_stmt(
-            &allocator,
-            render_flags::UPDATE,
-            final_update_statements,
-        ));
+    if !update_statements.is_empty() {
+        body.push(render_flag_check_if_stmt(allocator, render_flags::UPDATE, update_statements));
     }
 
     // Build function parameters (rf, ctx, dirIndex)

@@ -105,12 +105,15 @@ oxc_codegen = "0.163"
 oxc_angular_compiler = { path = "crates/oxc_angular_compiler" }
 
 # NAPI dependencies
-napi = { version = "3", features = ["tokio_rt"] }
+napi = { version = "3", features = ["object_indexmap", "tokio_rt"] }
 napi-build = "2"
 napi-derive = "3"
 
 # Common dependencies
 indexmap = "2"
+# Not used directly: `oxc_sourcemap` only asks for `^3`, but before 3.1.0 `escape_into` writes past the end
+# of its buffer, so a source map with a large string corrupted the heap. This is the lower bound.
+json-escape-simd = "3.1"
 rustc-hash = "2"
 serde = "1"
 serde_json = "1"
@@ -125,13 +128,15 @@ project-root = "0.2.2"
 similar = "3.0.0"
 
 [workspace.metadata.cargo-shear]
-ignored = []
+ignored = ["json-escape-simd"]
 
 [profile.dev]
 debug = false
 
 [profile.test]
 debug = false
+# Each file in `tests` is a program of up to 90 MB, which together can fill the disk of a CI runner.
+strip = "symbols"
 
 [profile.dev.package]
 insta.opt-level = 3

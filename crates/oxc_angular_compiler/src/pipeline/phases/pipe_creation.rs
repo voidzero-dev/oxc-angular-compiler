@@ -12,11 +12,10 @@
 //!
 //! Ported from Angular's `template/pipeline/src/phases/pipe_creation.ts`.
 
-use std::collections::HashSet;
 use std::ptr::NonNull;
 
 use oxc_str::Ident;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet as HashSet};
 
 use crate::ir::enums::{CompatibilityMode, OpKind};
 use crate::ir::expression::{IrExpression, SlotHandle};
@@ -53,7 +52,7 @@ fn process_pipe_bindings_in_view(job: &mut ComponentCompilationJob<'_>, view_xre
         };
 
         let mut bindings = Vec::new();
-        let mut seen_xrefs = HashSet::new();
+        let mut seen_xrefs = HashSet::default();
 
         for op in view.update.iter() {
             // Visit all expressions in this operation to find PipeBinding

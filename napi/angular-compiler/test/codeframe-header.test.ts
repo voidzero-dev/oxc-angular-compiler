@@ -2,6 +2,7 @@ import { describe, it, expect } from 'vitest'
 
 import {
   compileTemplate,
+  linkAngularPackageSync,
   transformAngularFile,
   transformAngularFileSync,
   transformForBrowser,
@@ -93,8 +94,7 @@ describe('code frame header position', () => {
     ]) {
       expect(result.errors).toHaveLength(1)
       expect(headers(result.errors[0].codeframe)).toEqual([',-[/x/a.ts:1:25]'])
-      // Label offsets stay UTF-8 byte offsets.
-      expect(result.errors[0].labels[0].start).toBe(28)
+      expect(result.errors[0].labels[0].start).toBe(24)
     }
   })
 
@@ -135,5 +135,39 @@ describe('code frame header position', () => {
   it('keeps a Windows path with `:` in the header (tsc: a.ts(1,25))', () => {
     const [error] = transformForBrowserSync("const s = '😀😀'; let = ;\n", 'C:\\x\\a.ts').errors
     expect(headers(error.codeframe)).toEqual([',-[C:\\x\\a.ts:1:25]'])
+  })
+})
+
+describe('label offsets', () => {
+  // Of one, two, three and four UTF-8 bytes; the last is two UTF-16 units.
+  for (const before of ['', 'a', 'é', '漢\u2028', '😀é😀', '\ud800']) {
+    it(`index the source string after ${JSON.stringify(before)}`, async () => {
+      const source =
+        `\uFEFFimport { Component, Pipe } from '@angular/core';\n// ${before}\n` +
+        `@Component({ selector: '${before}', template: 1 })\nexport class A {}\n` +
+        `/* ${before} */ @Pipe({ name: 'é😀', pure: 2 }) export class P {}\n`
+      for (const { errors } of [
+        transformAngularFileSync(source, '/x/a.ts', {}),
+        await transformAngularFile(source, '/x/a.ts', {}),
+      ]) {
+        const labelled = errors.map(({ labels }) =>
+          labels.map(({ start, end }) => source.slice(start, end)),
+        )
+        expect(labelled).toEqual([['1'], ['2']])
+      }
+    })
+  }
+
+  it('index the source of a linked package and a template', async () => {
+    const linked =
+      "/* é😀 */ import * as i0 from '@angular/core';\ni0.ɵɵngDeclareComponent({ a: 1 });"
+    const [linkError] = linkAngularPackageSync(linked, '/x/a.mjs').errors
+    const { start, end } = linkError.labels[0]
+    expect(linked.slice(start, end)).toBe('{ a: 1 }')
+
+    const template = 'é😀<b (x)="a +"></b>'
+    const [templateError] = (await compileTemplate(template, 'Cut', '/x/cut.html', {})).errors
+    const [label] = templateError.labels
+    expect(template.slice(label.start, label.end)).toBe('a +')
   })
 })

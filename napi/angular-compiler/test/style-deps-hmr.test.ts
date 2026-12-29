@@ -7,7 +7,14 @@
  * compiled style and dispatch component HMR when one of them changes, for every
  * component whose style is built on top of it.
  */
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  appendFileSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -37,7 +44,7 @@ const componentSource = (selector: string, styleUrl: string) => `
 beforeAll(() => {
   // realpath: Sass canonicalizes loaded URLs (macOS /var -> /private/var),
   // and watcher events use canonical paths too.
-  tempDir = realpathSync(mkdtempSync(join(tmpdir(), 'style-deps-hmr-test-')))
+  tempDir = realpathSync.native(mkdtempSync(join(tmpdir(), 'style-deps-hmr-test-')))
   appDir = join(tempDir, 'src', 'app')
   mkdirSync(appDir, { recursive: true })
 
@@ -53,11 +60,12 @@ beforeAll(() => {
 })
 
 afterAll(() => {
-  rmSync(tempDir, { recursive: true, force: true })
+  rmSync(tempDir, { recursive: true, force: true, maxRetries: 5 })
 })
 
 function getAngularPlugin() {
-  const plugin = angular({ liveReload: true }).find(
+  // The ids of components are lowercase on a disk that ignores case. Here they are the same on all.
+  const plugin = angular({ liveReload: true, caseSensitiveFileNames: true }).find(
     (candidate) => candidate.name === '@oxc-angular/vite',
   )
 
@@ -76,6 +84,7 @@ function createMockServer() {
       add: vi.fn(),
       unwatch: vi.fn(),
       on: vi.fn(),
+      prependListener: vi.fn(),
       emit: vi.fn(),
     },
     ws: {
@@ -96,6 +105,13 @@ function createMockServer() {
     },
     _wsMessages: wsMessages,
   }
+}
+
+let edits = 0
+/** Adds a rule to a stylesheet. A component is only updated if its CSS changes. */
+function edited(file: string): string {
+  appendFileSync(file, `\n.edited-${edits++} { top: 0; }`)
+  return file
 }
 
 function createMockHmrContext(file: string, server: any, modules: ModuleNode[] = []): HmrContext {
@@ -183,7 +199,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
       secondComponentPath,
     )
 
-    const ctx = createMockHmrContext(sharedScssPath, mockServer)
+    const ctx = createMockHmrContext(edited(sharedScssPath), mockServer)
     const result = await (plugin.handleHotUpdate as Function).call(plugin, ctx)
 
     // Handled by the plugin: no modules left for Vite's default pipeline.
@@ -218,7 +234,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
 
     await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(sharedScssPath, mockServer),
+      createMockHmrContext(edited(sharedScssPath), mockServer),
     )
 
     // Two owning components, one class each: exactly two events.
@@ -261,7 +277,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
     // Sanity: the initially registered dep is tracked.
     let result = await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(firstDepPath, mockServer),
+      createMockHmrContext(edited(firstDepPath), mockServer),
     )
     expect(result).toEqual([])
     expect(componentUpdateCount(mockServer)).toBe(1)
@@ -279,7 +295,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
     // dispatches a third update (previously it fell through to Vite).
     result = await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(secondDepPath, mockServer),
+      createMockHmrContext(edited(secondDepPath), mockServer),
     )
     expect(result).toEqual([])
     expect(componentUpdateCount(mockServer)).toBe(3)
@@ -312,7 +328,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
     // Sanity: the initially registered transitive dep is tracked.
     let result = await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(firstDepPath, mockServer),
+      createMockHmrContext(edited(firstDepPath), mockServer),
     )
     expect(result).toEqual([])
     expect(componentUpdateCount(mockServer)).toBe(1)
@@ -330,7 +346,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
     // it dispatches a third update (previously it fell through to Vite).
     result = await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(secondDepPath, mockServer),
+      createMockHmrContext(edited(secondDepPath), mockServer),
     )
     expect(result).toEqual([])
     expect(componentUpdateCount(mockServer)).toBe(3)
@@ -358,13 +374,12 @@ describe('handleHotUpdate for transitive style dependencies', () => {
       bComponentPath,
     )
     // Transform A last: its transitive dep on shared.component.scss must NOT
-    // clobber B's direct-owner mapping in resourceToComponent (which is
-    // single-owner). This order previously left B without updates.
+    // clobber that B owns it directly.
     await transformComponent(plugin, componentSource('app-a', 'a.component.scss'), aComponentPath)
 
     const result = await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(sharedStylePath, mockServer),
+      createMockHmrContext(edited(sharedStylePath), mockServer),
     )
     expect(result).toEqual([])
 
@@ -451,7 +466,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
     // Simulate the partial also being imported by a global stylesheet, which
     // puts that stylesheet's module in Vite's HMR context.
     const globalModule = { id: join(appDir, 'styles.scss') } as ModuleNode
-    const ctx = createMockHmrContext(sharedScssPath, mockServer, [globalModule])
+    const ctx = createMockHmrContext(edited(sharedScssPath), mockServer, [globalModule])
     const result = await (plugin.handleHotUpdate as Function).call(plugin, ctx)
 
     // Component HMR is dispatched for the owning style...
@@ -491,7 +506,7 @@ describe('handleHotUpdate for transitive style dependencies', () => {
 
     const result = await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(partialPath, mockServer),
+      createMockHmrContext(edited(partialPath), mockServer),
     )
     expect(result).toEqual([])
 
@@ -531,8 +546,8 @@ describe('handleHotUpdate for transitive style dependencies', () => {
       bComponentPath,
     )
 
-    // B switches to a different style; its prune removes the single-valued
-    // resourceToComponent entry for the shared style.
+    // B switches to a different style; its prune removes it from the owners of
+    // the shared style.
     writeFileSync(bComponentPath, componentSource('app-owner-b', 'owner-b-other.component.scss'))
     await transformComponent(
       plugin,
@@ -540,11 +555,10 @@ describe('handleHotUpdate for transitive style dependencies', () => {
       bComponentPath,
     )
 
-    // Editing the shared root style must still update A (reachable via
-    // styleComponentOwners even though resourceToComponent no longer has it).
+    // Editing the shared root style must still update A.
     const result = await (plugin.handleHotUpdate as Function).call(
       plugin,
-      createMockHmrContext(sharedStylePath, mockServer),
+      createMockHmrContext(edited(sharedStylePath), mockServer),
     )
     expect(result).toEqual([])
 

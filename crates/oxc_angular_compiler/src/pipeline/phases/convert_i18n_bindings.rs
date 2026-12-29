@@ -7,7 +7,6 @@
 
 use std::ptr::NonNull;
 
-use oxc_diagnostics::OxcDiagnostic;
 use oxc_str::Ident;
 use rustc_hash::FxHashMap;
 
@@ -173,13 +172,12 @@ fn process_update_ops_for_view(
             // of placeholders, e.g. `title="a {{x}}" title="u" i18n-title`: both read
             // the last `title` message, which has none. ngtsc emits nothing then.
             // With placeholders, ingest already reported the mismatch (`ir.Interpolation`).
-            // Angular throws only once, so skip if an error is already there.
             let (placeholders, expressions) =
                 (interp_info.i18n_placeholders.len(), interp_info.expressions.len());
-            if expressions > 0 && placeholders == 0 && job.emit_errors.is_empty() {
-                job.emit_errors.push(OxcDiagnostic::error(format!(
+            if expressions > 0 && placeholders == 0 {
+                job.emit_error(format!(
                     "AssertionError: An i18n attribute binding instruction requires the same number of expressions and placeholders, but found {placeholders} placeholders and {expressions} expressions"
-                )));
+                ));
             }
             if let Some(i18n_attrs) = i18n_attributes_by_elem.get(&conversion.target) {
                 // Create I18nExpression ops for each expression in the interpolation
