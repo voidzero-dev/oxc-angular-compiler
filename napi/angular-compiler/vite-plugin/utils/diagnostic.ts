@@ -103,12 +103,15 @@ export function overlayError(errors: ReportedError[], plugin: string): ErrorPayl
   return { type: 'error', err: { message, stack: '', id, loc, frame, plugin } }
 }
 
-/** The lines around `loc`, in the format Vite's code frames have. */
-export function codeFrame(loc: Rolldown.RollupError['loc']): string | undefined {
+/**
+ * The lines around `loc`, in the format Vite's code frames have. `text` is what the file is
+ * compiled as, if that is another text.
+ */
+export function codeFrame(loc: Rolldown.RollupError['loc'], text?: string): string | undefined {
   if (!loc?.file) return undefined
   let lines: string[]
   try {
-    lines = readFileSync(loc.file, 'utf-8').split(/\r?\n/)
+    lines = (text ?? readFileSync(loc.file, 'utf-8')).split(/\r?\n/)
   } catch {
     return undefined
   }

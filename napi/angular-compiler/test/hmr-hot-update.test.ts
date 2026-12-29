@@ -11,7 +11,15 @@
  * HMR updates for global stylesheets and prevented PostCSS/Tailwind from
  * processing changes.
  */
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -890,7 +898,7 @@ describe('pendingHmrUpdates race condition', () => {
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
 
-    writeFileSync(templatePath, '<h1>Hello!</h1>')
+    writeFileSync(templatePath, '<h1>Hello!</h2>')
     const componentHtmlFile = normalizePath(templatePath)
     const ctx = createMockHmrContext(componentHtmlFile, [{ id: componentHtmlFile }], mockServer)
     await callHandleHotUpdate(plugin, ctx)
@@ -904,19 +912,45 @@ describe('pendingHmrUpdates race condition', () => {
     const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
     expect(middleware, 'expected middleware to be registered').toBeDefined()
 
-    // Rename the component .ts file so readFile(resolvedId) throws ENOENT,
-    // guaranteeing the catch path fires without corrupting templatePath.
+    try {
+      const errorBody = await invokeAngularMiddleware(middleware, componentId)
+      expect(expectFailedUpdate(mockServer, errorBody).message).toContain('NG5002')
+
+      // The pending entry must have been consumed: without another event, the next request
+      // compiles nothing, although that would give an update now.
+      writeFileSync(templatePath, '<h1>Hello!</h1>')
+      expect(await invokeAngularMiddleware(middleware, componentId)).toBe('')
+    } finally {
+      writeFileSync(templatePath, '<h1>Hello</h1>')
+    }
+  })
+
+  it('keeps the pending entry and shows no error while the component is gone', async () => {
+    const plugin = getAngularPlugin()
+    const mockServer = await setupPluginWithServer(plugin)
+    await transformComponent(plugin)
+
+    writeFileSync(templatePath, '<h1>Hello!</h1>')
+    const componentHtmlFile = normalizePath(templatePath)
+    await callHandleHotUpdate(
+      plugin,
+      createMockHmrContext(componentHtmlFile, [{ id: componentHtmlFile }], mockServer),
+    )
+    const updateMsg = mockServer._wsMessages.find(
+      (m: any) => m.event === 'angular:component-update',
+    )
+    const componentId = decodeURIComponent(updateMsg.data.id)
+    const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
+
     const hiddenPath = componentPath + '.hidden'
     renameSync(componentPath, hiddenPath)
     try {
-      const errorBody = await invokeAngularMiddleware(middleware, componentId)
-      expect(expectFailedUpdate(mockServer, errorBody).message).toContain('ENOENT')
-
-      // Pending entry must have been consumed — subsequent request returns ''
-      const afterErrorBody = await invokeAngularMiddleware(middleware, componentId)
-      expect(afterErrorBody, 'expected pending entry to be consumed after error').toBe('')
-    } finally {
+      expect(await invokeAngularMiddleware(middleware, componentId)).toBe('')
+      expect(mockServer._wsMessages).not.toContainEqual(expect.objectContaining({ type: 'error' }))
       renameSync(hiddenPath, componentPath)
+      expect(await invokeAngularMiddleware(middleware, componentId)).toContain('Hello!')
+    } finally {
+      if (existsSync(hiddenPath)) renameSync(hiddenPath, componentPath)
       writeFileSync(templatePath, '<h1>Hello</h1>')
     }
   })

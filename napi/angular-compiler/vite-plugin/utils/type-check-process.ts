@@ -122,6 +122,17 @@ export class TypeCheckProcess {
     return this.#check
   }
 
+  /** The text that is used instead of that on the disk, if there is one. */
+  textOf(path: string): string | undefined {
+    return this.#files.get(pathKey(path))?.text
+  }
+
+  /** Is called before each check, for which an {@link update} in here counts. */
+  protected onCheck(): void {}
+
+  /** Is called with each result. After an {@link update} in here, another check follows. */
+  protected onResult(_result: TypeCheckResult): void {}
+
   /** Ends the process. A check that runs is rejected. */
   close(): void {
     this.#isClosed = true
@@ -148,6 +159,7 @@ export class TypeCheckProcess {
     this.#isRunning = true
     try {
       for (;;) {
+        this.onCheck()
         const revision = this.#revision
         const worker = (this.#worker ??= this.#start())
         const hasChecked = worker.memory !== undefined
@@ -155,6 +167,7 @@ export class TypeCheckProcess {
           const result = await this.#request(worker)
           const { first, last } = worker.memory!
           if (last - first > MAX_GROWTH) this.#stop(worker)
+          this.onResult(result)
           if (revision === this.#revision) return result
         } catch (error) {
           // What led to the crash may be gone with the process, if it was not its first check.
