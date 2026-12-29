@@ -266,7 +266,7 @@ Vite reads `.postcssrc.json`, and not `postcss.config.json`: rename that file. F
 ```
 
 Do not go to `@tailwindcss/vite` if stylesheets of components use `@apply`: the plugin does not see them, and the
-`@apply` stays in the CSS without a message.
+`@apply` stays in the CSS, with a warning.
 
 The CLI finds a `tailwind.config.js` (Tailwind 3) without a PostCSS config, Vite does not. It needs a
 `.postcssrc.json` with `tailwindcss` and `autoprefixer` as plugins, and both packages. This was not tried.

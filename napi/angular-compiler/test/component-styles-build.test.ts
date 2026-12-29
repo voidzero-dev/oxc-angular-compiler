@@ -633,6 +633,30 @@ describe('component styles: warnings', () => {
       'Sass @import index.scss',
     ])
   })
+
+  // `@tailwindcss/vite` does not see them.
+  it('tell of at-rules of Tailwind CSS that nothing has compiled, once per file', async () => {
+    const files = {
+      'main.ts': `import './b'\n${component("styleUrls: ['./a.css'], styles: '.i { @apply flex; }'")}`,
+      'b.ts': component("styleUrls: ['./a.css', './c.css']"),
+      'a.css': "@reference 'tailwindcss'; .a { @apply underline; } .b { @apply flex; }",
+      'c.css': '/* @apply is not used */ .c::before { content: "me@theme.com" }',
+    }
+    const messages = await warnings(files)
+    const about = (file: string) => messages.filter((message) => message.includes(file))
+    expect(messages).toHaveLength(2)
+    expect(about('a.css still has @reference')).toHaveLength(1)
+    expect(about('main.ts still has @apply')).toHaveLength(1)
+    expect(messages[0]).toContain('@tailwindcss/postcss')
+
+    const tailwind = {
+      postcssPlugin: 'tailwind',
+      AtRule: (rule: { name: string; remove(): void }) => {
+        if (/^(?:apply|reference)$/.test(rule.name)) rule.remove()
+      },
+    }
+    expect(await warnings(files, { postcss: { plugins: [tailwind as never] } })).toEqual([])
+  })
 })
 
 describe('component styles: url()', () => {

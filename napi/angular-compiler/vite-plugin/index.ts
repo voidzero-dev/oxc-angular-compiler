@@ -522,6 +522,8 @@ const EXPORT_NAME_REGEX = /\bexport\s*(?:\{|default\s+[\w$]+\s*(?:;|$))/m
 const IMPORT_REGEX = /\b(?:import|from)\b/
 const DERIVED_CLASS_REGEX = /\bclass\b[^{;]*\bextends\b/
 const TEMPLATE_REGEX = /\.html?$/
+// At-rules of Tailwind CSS, which it replaces.
+const TAILWIND_REGEX = /(?:^|[\s;{}])(@(?:apply|reference|theme|variant|tailwind))\b/
 const DTS_REGEX = /\.d\.[cm]?ts$/
 // A file the compiler can read a value from: TypeScript or JavaScript, `.d.ts` included.
 const SCRIPT_REGEX = /\.[cm]?[jt]sx?$/
@@ -1580,10 +1582,34 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const compiled = await (config === rolldownStyles.config
       ? rolldownStyles.compile(compile)
       : compile())
+    warnOfTailwind(compiled.code, stylePath, config)
     // Builds never start a cycle and `resourceCache` already serves their
     // repeat reads, so only the dev server keeps entries.
     if (watchMode && cycle === styleCycle) compiledStyles.set(key, compiled)
     return compiled
+  }
+
+  /**
+   * Warns once per file when the CSS of a component still has at-rules of
+   * Tailwind CSS. `@tailwindcss/vite`, which the docs of Tailwind name for Vite,
+   * gets the stylesheets that are modules of their own only.
+   */
+  function warnOfTailwind(css: string, stylePath: string, config: ResolvedConfig): void {
+    if (!TAILWIND_REGEX.test(css)) return
+    const [, atRule] = TAILWIND_REGEX.exec(css.replace(/\/\*[\s\S]*?\*\//g, '')) ?? []
+    if (!atRule) return
+    // An inline style has the path of its file, with the language after it.
+    const file = stylePath.replace(/(\.(?:[cm]?tsx?|html?))\.\w+$/, '$1')
+    const key = `${file}\0tailwind`
+    if (shared.warnings.has(key)) return
+    shared.warnings.add(key)
+    // Tests hand the hooks a partial config.
+    const logger = config.logger ?? console
+    logger.warn(
+      `[@oxc-angular/vite] ${file} still has ${atRule} after it was compiled, so browsers ignore ` +
+        'that rule. The styles of components do not go through other Vite plugins, such as ' +
+        '@tailwindcss/vite. Use the PostCSS plugin of Tailwind CSS instead (@tailwindcss/postcss).',
+    )
   }
 
   /**

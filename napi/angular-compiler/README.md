@@ -787,6 +787,8 @@ interface PluginOptions {
 }
 ```
 
+Component styles go through Sass, Less and the PostCSS config, but not through other Vite plugins. So with Tailwind CSS, a stylesheet of a component that has `@apply` needs `@tailwindcss/postcss` in the PostCSS config: `@tailwindcss/vite` does not see it, and the plugin warns that the `@apply` is left.
+
 `minifyComponentStyles` resolves like this:
 
 - `true`: always minify component styles
