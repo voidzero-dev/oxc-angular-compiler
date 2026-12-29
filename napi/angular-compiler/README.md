@@ -796,7 +796,7 @@ For `"auto"`, the plugin uses `build.cssMinify` when it is set, otherwise it fal
 
 Minified component styles only use syntax the browsers of `build.cssTarget` support, like the CSS that Vite minifies. That rewrites `light-dark()` too, see the note on it in [the guide](#a-normal-project).
 
-Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import.
+Files that component styles refer to with a relative `url()` are emitted or inlined like Vite's other assets. The URL is relative to the file that contains it, which can be one that the stylesheet imports. In `compilationMode: 'partial'` they are always inlined, as ng-packagr does, and so is a file with a `#` or `?` in its path, which Vite cannot import. A URL like `/logo.png` leads to the file in `public`, also when Vite has a `base`.
 
 ### Decorators without `experimentalDecorators`
 

@@ -904,6 +904,45 @@ export class A {
     for (const url of ['url(./string.png)', ...urls]) expect(code).toContain(url)
   })
 
+  // The page has the files of `publicDir` below `base`, as in the CSS that Vite bundles.
+  it('leads to a file of publicDir below the base', async () => {
+    const other = ['url(/app/logo.png)', 'url(/not-there.png)', 'url(//cdn.test/logo.png)']
+    const files = {
+      'main.ts': component("styleUrl: './css/a.scss'"),
+      'css/a.scss': `.a { background: url(/logo.png), url("/i/a b.svg?v=1#c"), ${other.join()} }`,
+      'public/logo.png': 'png',
+      'public/i/a b.svg': '<svg/>',
+    }
+    const inPage = (base: string) => [`url(${base}logo.png)`, `url(${base}i/a b.svg?v=1#c)`]
+    /** The code with the URLs in the styles, without quotes and encoding. */
+    const urls = async (options: PluginOptions, overrides: InlineConfig) => {
+      const { code, assets } = await buildUrls(files, options, overrides)
+      expect(assets).toEqual([])
+      expect(code).not.toContain('__OXC')
+      const values = new Map([...code.matchAll(/([\w$]+)=`([^`]*)`/g)].map(([, a, b]) => [a, b]))
+      return code
+        .replace(/`\+([\w$]+)\+`/g, (all, name: string) => values.get(name) ?? all)
+        .replaceAll('%20', ' ')
+        .replace(/\\?"(?=\))|(?<=url\()\\?"/g, '')
+    }
+    for (const options of [{}, { jit: true }, { emitClassMetadata: true }]) {
+      const withBase = await urls(options, { base: '/app/' })
+      for (const url of [...inPage('/app/'), ...other]) expect(withBase).toContain(url)
+      const onCdn = await urls(options, { base: 'https://cdn.test/' })
+      for (const url of [...inPage('https://cdn.test/'), ...other]) expect(onCdn).toContain(url)
+
+      expect(await urls(options, { base: './' })).toContain('import.meta.url')
+      const renderBuiltUrl = (file: string) => `https://files.test/${file}`
+      const rendered = await urls(options, { experimental: { renderBuiltUrl } })
+      expect(rendered).toContain('https://files.test/logo.png')
+    }
+    const library = await urls({ compilationMode: 'partial' }, { base: '/app/' })
+    for (const url of inPage('/')) expect(library).toContain(url)
+    for (const url of inPage('/')) expect(await urls({}, {})).toContain(url)
+    const noPublicDir = await urls({}, { base: '/app/', publicDir: false })
+    for (const url of inPage('/')) expect(noPublicDir).toContain(url)
+  })
+
   it('warns about a file that does not exist', async () => {
     const warnings: string[] = []
     const collect: Plugin = {

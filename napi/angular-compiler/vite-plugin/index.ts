@@ -100,7 +100,14 @@ import { SharedRuns } from './utils/shared-runs.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 import { styleError } from './utils/style-error.js'
 import { renewStyleImports } from './utils/style-imports.js'
-import { devUrl, INLINED, rebaseImportedUrls, StyleAssets } from './utils/style-urls.js'
+import {
+  devUrl,
+  IMPORTED,
+  INLINED,
+  isPublicFile,
+  rebaseImportedUrls,
+  StyleAssets,
+} from './utils/style-urls.js'
 import {
   readAngularCompilerOptions,
   readTsconfigState,
@@ -1596,6 +1603,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const root = (resolvedConfig ?? config).root ?? workspaceRoot
     const base = (resolvedConfig ?? config).base ?? '/'
     const isLibrary = pluginOptions.compilationMode === 'partial'
+    const importsUrls = !watchMode || imports
     const { minifyComponentStyles, componentStyleTargets } = minifyOptionsFor(plugin)
     return {
       errors,
@@ -1612,14 +1620,24 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
               : await plugin?.resolve?.(url, importer, { skipSelf: true })
             return resolved && !resolved.external ? resolved.id : undefined
           },
-          urlOf:
-            watchMode && !imports
-              ? (file) => devUrl(file, { root, base, origin: server?.origin })
-              : // The linker reads the styles of a library as string literals. And
-                // outside Vite, there is no module for the URL of a file.
-                isLibrary || !resolvedConfig
-                ? () => INLINED
-                : undefined,
+          urlOf(file) {
+            if (!importsUrls) return devUrl(file, { root, base, origin: server?.origin })
+            // The linker reads the styles of a library as string literals. And
+            // outside Vite, there is no module for the URL of a file.
+            return isLibrary || !resolvedConfig ? INLINED : IMPORTED
+          },
+          // Most apps have the files of `publicDir` at `/`, which is where the URLs lead.
+          publicUrlOf:
+            !resolvedConfig ||
+            isLibrary ||
+            (base === '/' && !resolvedConfig.experimental?.renderBuiltUrl)
+              ? undefined
+              : (path) => {
+                  if (!isPublicFile(path, resolvedConfig!)) return undefined
+                  return importsUrls
+                    ? IMPORTED
+                    : encodeURI(`${server?.origin ?? ''}${base}${path.slice(1)}`)
+                },
           warn: watchMode ? undefined : (message) => plugin?.warn(message),
         },
         source,

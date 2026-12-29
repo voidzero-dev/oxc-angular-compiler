@@ -9,15 +9,20 @@ import { normalizePath, preprocessCSS, type ResolvedConfig } from 'vite'
 /** For a file whose contents become the URL. */
 export const INLINED = Symbol('inlined')
 
+/** For a file whose URL the module imports from Vite, see `StyleAssets`. */
+export const IMPORTED = Symbol('imported')
+
 /** Where `url()`s of component styles are looked up, and what becomes of them. */
 export interface StyleAssetHost {
   /** Resolves a URL that names no file next to the stylesheet (`@/logo.png`) to a file. */
   resolve(url: string, importer: string): Promise<string | undefined>
+  /** The URL of `file` in the page, or `INLINED` for a data URL. */
+  urlOf(file: string): string | typeof INLINED | typeof IMPORTED
   /**
-   * The URL of `file` in the page, or `INLINED` for a data URL. Without it, the module imports the
-   * URL, see `apply`.
+   * The URL in the page for `/logo.png` if that is a file of `publicDir`. Without the function,
+   * these URLs stay as they are.
    */
-  urlOf?: (file: string) => string | typeof INLINED
+  publicUrlOf?: (path: string) => string | typeof IMPORTED | undefined
   /** Called for a URL that names no file. It stays as it is. */
   warn?(message: string): void
 }
@@ -35,12 +40,16 @@ const CSS_URL_REGEX =
  */
 const NOT_RELATIVE_REGEX = /^(?:[/#]|[a-z][a-z\d+.-]+:|$)/i
 
+/** `/a.png`, which can be a file of Vite's `publicDir`, but not `//host/a.png`. */
+const ROOT_RELATIVE_REGEX = /^\/(?!\/)/
+
 /**
  * The files that the component styles of one module refer to with relative `url()`s.
  *
  * The Angular CLI bundles a component's stylesheets with esbuild, which emits such files and
  * rewrites the URLs. Vite only does that for the CSS it bundles itself, not in `preprocessCSS`. A
- * component style ends up in the page, where a URL relative to its stylesheet has no meaning.
+ * component style ends up in the page, where a URL relative to its stylesheet has no meaning. Nor
+ * does the page have the files of `publicDir` at `/` when Vite has another `base`.
  *
  * In a build, the module imports each URL from Vite (`import url from './logo.png?url'`), which
  * then emits or inlines the file like any other.
@@ -59,7 +68,7 @@ export class StyleAssets {
   ) {}
 
   /**
-   * `css` of the stylesheet `importer` with its relative `url()`s replaced, and the `files` whose
+   * `css` of the stylesheet `importer` with the `url()`s of files replaced, and the `files` whose
    * contents are in the output for it: in a data URL, or in what the module imports. A build in
    * watch mode has to watch these, like the stylesheets that a stylesheet imports. Nor does Vite
    * watch the file of an `import url from './logo.png?url'`.
@@ -68,8 +77,10 @@ export class StyleAssets {
     const files = new Set<string>()
     let result = ''
     let end = 0
-    for (const { text, index, length } of relativeUrls(css)) {
-      const url = await this.#urlFor(text, importer, files)
+    for (const { text, index, length } of relativeUrls(css, this.host.publicUrlOf !== undefined)) {
+      const url = ROOT_RELATIVE_REGEX.test(text)
+        ? this.#urlForPublic(text)
+        : await this.#urlFor(text, importer, files)
       if (url === undefined) continue
       result += `${css.slice(end, index)}url("${url}")`
       end = index + length
@@ -125,24 +136,34 @@ export class StyleAssets {
       return undefined
     }
     // Vite has no module for a file with a `?` or `#` in its path, and does not serve it, either.
-    const urlInPage = /[?#]/.test(file) ? INLINED : this.host.urlOf?.(file)
-    if (urlInPage === undefined || urlInPage === INLINED) files.add(file)
+    const urlInPage = /[?#]/.test(file) ? INLINED : this.host.urlOf(file)
+    if (typeof urlInPage === 'string') return encodedForCss(urlInPage + postfix)
+    files.add(file)
     if (urlInPage === INLINED) {
       return (await dataUrl(file)) + (postfix.includes('#') ? encodedForCss(postfix) : '')
     }
-    if (urlInPage !== undefined) return encodedForCss(urlInPage + postfix)
     // Not inlined with a fragment (`sprite.svg#icon`), which a data URL cannot have in all browsers.
     // An inlined file has no use for a query either (`font.eot?v=1`).
     const hasFragment = postfix.includes('#')
-    const asset = {
-      id: `${normalizePath(file)}?${hasFragment ? 'no-inline&' : ''}url`,
-      postfix: hasFragment ? postfix : '',
-    }
-    this.#token ||= uniqueToken(this.source)
-    let index = this.#assets.findIndex(
-      ({ id, postfix }) => id === asset.id && postfix === asset.postfix,
+    return this.#tokenFor(
+      `${normalizePath(file)}?${hasFragment ? 'no-inline&' : ''}url`,
+      hasFragment ? postfix : '',
     )
-    if (index === -1) index = this.#assets.push(asset) - 1
+  }
+
+  #urlForPublic(url: string): string | undefined {
+    const [, path = url, postfix = ''] = /^([^?#]*)(.*)$/s.exec(url) ?? []
+    const file = decoded(path)
+    const urlInPage = this.host.publicUrlOf?.(file)
+    if (urlInPage === IMPORTED) return this.#tokenFor(`${file}?url`, postfix)
+    return urlInPage === undefined ? undefined : encodedForCss(urlInPage + postfix)
+  }
+
+  /** What stands for the URL that the module `id` exports, with `postfix` after it. */
+  #tokenFor(id: string, postfix: string): string {
+    this.#token ||= uniqueToken(this.source)
+    let index = this.#assets.findIndex((asset) => asset.id === id && asset.postfix === postfix)
+    if (index === -1) index = this.#assets.push({ id, postfix }) - 1
     // Without the fragment: in the CSS, preprocessors, the minifier and the compiler would see it.
     return `${this.#token}${index}__`
   }
@@ -159,9 +180,12 @@ export class StyleAssets {
 /**
  * The `url()`s of `css` that are relative to its stylesheet, with their `text` unescaped, and the
  * strings that stand for one, in an `image-set()`. Vite finds the files of those in its own CSS,
- * and Lightning CSS writes a `url()` there as a string.
+ * and Lightning CSS writes a `url()` there as a string. With `rootRelative`, also `/a.png`.
  */
-export function relativeUrls(css: string): { text: string; index: number; length: number }[] {
+export function relativeUrls(
+  css: string,
+  rootRelative = false,
+): { text: string; index: number; length: number }[] {
   if (!/url\(|image-set\(/i.test(css)) return []
   const urls: ReturnType<typeof relativeUrls> = []
   // The functions around a match: whether each is an `image-set()`.
@@ -172,7 +196,8 @@ export function relativeUrls(css: string): { text: string; index: number; length
     else if (all === ')') functions.pop()
     let text = doubleQuoted ?? singleQuoted ?? unquoted
     if (text === undefined && functions.at(-1) && /^["']/.test(all)) text = all.slice(1, -1)
-    if (text === undefined || NOT_RELATIVE_REGEX.test(text)) continue
+    if (text === undefined) continue
+    if (NOT_RELATIVE_REGEX.test(text) && !(rootRelative && ROOT_RELATIVE_REGEX.test(text))) continue
     urls.push({ text: unescapeCss(text), index: match.index, length: all.length })
   }
   return urls
@@ -408,6 +433,14 @@ function decoded(url: string): string {
 
 function isFile(path: string): boolean {
   return existsSync(path) && statSync(path).isFile()
+}
+
+/** Whether `/logo.png` is a file of Vite's `publicDir`. */
+export function isPublicFile(path: string, { publicDir }: { publicDir: string }): boolean {
+  // `publicDir: false` is an empty string in the resolved config.
+  if (!publicDir) return false
+  const file = nodePath.join(publicDir, path)
+  return file.startsWith(nodePath.join(publicDir, nodePath.sep)) && isFile(file)
 }
 
 /** The URL Vite's dev server serves `file` at. */
