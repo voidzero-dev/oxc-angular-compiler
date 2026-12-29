@@ -8,9 +8,10 @@ import type { ErrorPayload, Plugin, ResolvedConfig, ViteDevServer } from 'vite'
 
 import { hasVitestPlugin } from './angular-server-plugin.js'
 import { stampOf, statsOf } from './type-check/file-system.js'
-import { pathKey } from './utils/case-sensitive.js'
+import { isFileSystemCaseSensitive, pathKey } from './utils/case-sensitive.js'
 import { codeFrame } from './utils/diagnostic.js'
 import { realPathOrSelf } from './utils/dts.js'
+import { FileNames } from './utils/file-names.js'
 import type { TypeCheckProcess } from './utils/type-check-process.js'
 
 /** A page asks for the type errors with this event, and the server tells them with it. */
@@ -342,6 +343,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
   let files: Set<string> | undefined
   /** The files that Vite's watcher only has from here, by {@link pathKey}. */
   const outside = new Set<string>()
+  const names = new FileNames(() => !isFileSystemCaseSensitive(config.root))
   /** Those of them that were edited, with what they were like then, and what watches them again. */
   const edited = new Map<string, string | undefined>()
   let rewatch: NodeJS.Timeout | undefined
@@ -483,7 +485,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
       // Vite watches its root. Of other files it only knows those that a page has loaded.
       if (!key.startsWith(root) && !outside.has(pathKey(file))) {
         outside.add(pathKey(file))
-        added.push(file)
+        added.push(names.add(file))
       }
       return key
     })
@@ -522,6 +524,7 @@ function checkInDev(server: ViteDevServer, options: TypeCheckOptions) {
     change(file: string, event: string) {
       if (isClosed) return
       changed.add(file)
+      if (event !== 'update') names.forgetDirectories()
       if (event === 'delete' && outside.delete(pathKey(file))) {
         // The watcher forgets it, and could only see it again in a directory that is still there.
         deleted.set(file, undefined)

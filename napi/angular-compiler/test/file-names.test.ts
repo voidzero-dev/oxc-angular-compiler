@@ -1,0 +1,390 @@
+/**
+ * The names of files on a disk that ignores case. That of Linux does not: there, the plugin is told
+ * that it does, and links stand in for the names that such a disk would find.
+ */
+import { EventEmitter } from 'node:events'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
+import { tmpdir } from 'node:os'
+import { dirname, join } from 'node:path'
+
+import {
+  build,
+  createServer,
+  type HotPayload,
+  type InlineConfig,
+  normalizePath,
+  type Plugin,
+  type Rolldown,
+} from 'vite'
+import { beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
+
+import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { FileNames } from '../vite-plugin/utils/file-names.js'
+
+vi.setConfig({ testTimeout: 60_000 })
+
+const links = vi.hoisted(() => new Set<string>())
+
+vi.mock('node:fs', async (importOriginal) => {
+  const original = await importOriginal<typeof import('node:fs')>()
+  const readdirSync = (directory: string) =>
+    original.readdirSync(directory).filter((name) => !links.has(join(directory, name)))
+  return { ...original, readdirSync: vi.fn(readdirSync) }
+})
+
+vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../vite-plugin/utils/case-sensitive.js')>()),
+  isFileSystemCaseSensitive: () => false,
+}))
+
+beforeEach(() => void vi.mocked(readdirSync).mockClear())
+
+/** Writes `files` into a new directory. The function has the path of a file there. */
+function createFiles(files: Record<string, string>) {
+  const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'file-names-')))
+  onTestFinished(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+  for (const [file, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(root, file)), { recursive: true })
+    writeFileSync(join(root, file), text)
+  }
+  return (file = '') => join(root, file)
+}
+
+describe('FileNames', () => {
+  const ignoresCase = () => new FileNames(() => true)
+
+  it('has the name on the disk for a watcher', () => {
+    const path = createFiles({ 'src/views/app.html': '', 'src/_vars.scss': '', 'Lib/B.css': '' })
+    const names = ignoresCase()
+    for (const [name, onDisk] of [
+      ['src/views/App.html', 'src/views/app.html'],
+      ['src/Views/app.html', 'src/views/app.html'],
+      ['SRC/_Vars.scss', 'src/_vars.scss'],
+      ['lib/b.css', 'Lib/B.css'],
+      ['src/views/app.html', 'src/views/app.html'],
+      // Nothing to correct.
+      ['src/Missing.html', 'src/Missing.html'],
+      ['src/New/a.html', 'src/New/a.html'],
+      ['Src/New/a.html', 'src/New/a.html'],
+    ]) {
+      expect(names.add(path(name))).toBe(path(onDisk))
+    }
+  })
+
+  it('takes the two forms of an accent for one on macOS only', () => {
+    const path = createFiles({ 'src/cafe\u0301.html': '' })
+    const inCode = path('src/caf\u00e9.html')
+    const { platform } = process
+    onTestFinished(() => void Object.defineProperty(process, 'platform', { value: platform }))
+    Object.defineProperty(process, 'platform', { value: 'darwin' })
+    expect(ignoresCase().add(inCode)).toBe(path('src/cafe\u0301.html'))
+    // Windows has both files, as Linux does.
+    Object.defineProperty(process, 'platform', { value: 'win32' })
+    expect(ignoresCase().add(inCode)).toBe(inCode)
+  })
+
+  it('reads a directory once until files are created or deleted', () => {
+    const path = createFiles({ 'src/a.html': '', 'src/b.html': '' })
+    const names = ignoresCase()
+    expect(names.add(path('src/A.html'))).toBe(path('src/a.html'))
+    const { length } = vi.mocked(readdirSync).mock.calls
+    expect(names.add(path('src/B.html'))).toBe(path('src/b.html'))
+    expect(names.add(path('src/New.html'))).toBe(path('src/New.html'))
+    expect(readdirSync).toHaveBeenCalledTimes(length)
+    expect(new Set(vi.mocked(readdirSync).mock.calls.flat()).size).toBe(length)
+
+    writeFileSync(path('src/new.html'), '')
+    names.forgetDirectories()
+    expect(names.add(path('src/New.html'))).toBe(path('src/new.html'))
+  })
+
+  it('does nothing on a disk that does not ignore case', () => {
+    const path = createFiles({ 'src/app.html': '' })
+    const isIgnored = vi.fn(() => false)
+    const names = new FileNames(isIgnored)
+    expect(isIgnored).not.toHaveBeenCalled()
+    for (const name of ['src/App.html', 'src/app.html']) {
+      expect(names.add(path(name))).toBe(path(name))
+      expect(names.othersOf(path(name))).toEqual([])
+    }
+    expect(isIgnored).toHaveBeenCalledTimes(1)
+    expect(readdirSync).not.toHaveBeenCalled()
+  })
+
+  it('keeps the name of a link', () => {
+    const path = createFiles({ 'shared/real.txt': '', 'src/a.txt': '' })
+    // Windows lets only some users make a link to a file.
+    symlinkSync(path('shared'), path('src/linked'), 'junction')
+    expect(ignoresCase().add(path('src/Linked/Real.txt'))).toBe(path('src/linked/real.txt'))
+  })
+
+  it("has the root's name as Vite has it", () => {
+    const path = createFiles({ 'app/views/a.html': '' })
+    if (!existsSync(path('App'))) symlinkSync(path('app'), path('App'), 'junction')
+    const names = ignoresCase()
+    names.follow(new EventEmitter(), path('App'))
+    expect(names.add(path('App/Views/a.html'))).toBe(path('App/views/a.html'))
+    expect(names.add(path('app/Views/a.html'))).toBe(path('App/views/a.html'))
+  })
+
+  it('has a watcher tell of a file by all of its names in the code', () => {
+    const path = createFiles({ 'app.html': '', 'other.html': '', 'main.ts': '' })
+    const names = ignoresCase()
+    const watcher = new EventEmitter()
+    const told: string[] = []
+    for (const event of ['change', 'add', 'unlink']) {
+      watcher.on(event, (file: string) => told.push(`${event} ${normalizePath(file)}`))
+    }
+    names.follow(watcher, path())
+    // Vitest without projects has the same one again.
+    names.follow(watcher, path())
+    for (const name of ['App.html', 'APP.html', 'other.html', 'Main.ts']) names.add(path(name))
+
+    const events = (event: string, ...files: string[]) =>
+      files.map((file) => `${event} ${normalizePath(path(file))}`)
+    for (const event of ['change', 'add', 'unlink']) {
+      told.length = 0
+      watcher.emit(event, path('app.html'))
+      expect(told).toEqual(events(event, 'app.html', 'App.html', 'APP.html'))
+    }
+    told.length = 0
+    // Vite has two modules for a script that is imported by two names.
+    for (const file of ['other.html', 'main.ts']) watcher.emit('change', path(file))
+    // As Windows tells of a name that was added, too.
+    watcher.emit('change', path('App.html'))
+    expect(told).toEqual([
+      ...events('change', 'other.html', 'main.ts'),
+      ...events('change', 'App.html', 'APP.html'),
+    ])
+  })
+})
+
+const component = (name: string, metadata: string) => `import { Component } from '@angular/core'
+@Component({ selector: 'app-${name}', ${metadata} })
+export class A {}
+console.log(A)
+`
+
+const UPDATE = 'angular:component-update'
+
+/** Lets `name` lead to `file`, as on a disk that ignores case. */
+function standIn(name: string, file: string) {
+  if (existsSync(name)) return
+  symlinkSync(file, name)
+  links.add(name)
+}
+
+/** A project whose files are named in another case in the code. */
+function createProject() {
+  const path = createFiles({ 'tsconfig.json': '{}', ...APP.files })
+  for (const [name, file] of Object.entries(APP.names)) standIn(path(name), path(file))
+  return path
+}
+
+const APP = {
+  files: {
+    'template.ts': component('template', "templateUrl: './App.html'"),
+    'other.ts': component('other', "templateUrl: './app.html'"),
+    'late.ts': component('late', "templateUrl: './Late.html'"),
+    'alone.ts': component('alone', "templateUrl: './Alone.html'"),
+    'style.ts': component('style', "template: '', styleUrl: './App.scss'"),
+    'partial.ts': component('partial', "template: '', styleUrl: './use.scss'"),
+    'app.html': 'text-1',
+    'alone.html': 'text-1',
+    'app.scss': '.a { left: 1px }',
+    'use.scss': "@use './Partial';",
+    '_partial.scss': '.a { left: 1px }',
+  },
+  names: {
+    'App.html': 'app.html',
+    'Alone.html': 'alone.html',
+    'App.scss': 'app.scss',
+    '_Partial.scss': '_partial.scss',
+  },
+}
+
+const config = (root: string, plugins: Plugin[]): InlineConfig => ({
+  root,
+  configFile: false,
+  logLevel: 'silent',
+  // The links are no links on the disk that they stand for.
+  resolve: { preserveSymlinks: true },
+  plugins: [
+    {
+      name: 'external-packages',
+      enforce: 'pre',
+      resolveId: (id) => (/^(@angular\/|tslib$)/.test(id) ? { id, external: true } : null),
+    },
+    ...plugins,
+  ],
+})
+
+describe('the dev server', () => {
+  /** Starts a server. The events of its watcher come from the tests. */
+  async function start(options: PluginOptions = {}) {
+    const path = createProject()
+    const plugins = angular({ workspaceRoot: path(), zoneless: true, ...options })
+    const server = await createServer({
+      ...config(path(), plugins),
+      optimizeDeps: { noDiscovery: true },
+      server: {
+        middlewareMode: true,
+        ws: false,
+        preTransformRequests: false,
+        watch: { ignored: ['**'] },
+      },
+    })
+    onTestFinished(() => server.close())
+    const { client } = server.environments
+    const send = vi.spyOn(client.hot, 'send')
+    const load = async (url: string) => (await client.transformRequest(url))!.code
+    return {
+      server,
+      path,
+      edit: (file: string, text: string) => {
+        send.mockClear()
+        writeFileSync(path(file), text)
+        server.watcher.emit('change', path(file))
+      },
+      /** What the page was told: which components to update, or to load again. */
+      told: () =>
+        send.mock.calls.flatMap(([message]) => {
+          const payload = message as unknown as HotPayload
+          if (payload.type === 'full-reload') return payload.type
+          const isUpdate = payload.type === 'custom' && payload.event === UPDATE
+          return isUpdate ? decodeURIComponent(payload.data.id) : []
+        }),
+      load,
+      /** The module of the template or style that the component at `url` imports in JIT mode. */
+      loadResource: async (url: string) => {
+        const [, id] = /from "([^"]*(?:&raw|angular:jit)[^"]*)"/.exec(await load(url))!
+        // As Vite's middleware does.
+        return load(id!.replace('/@id/__x00__', '\0').replace('?import&', '?'))
+      },
+    }
+  }
+
+  it('updates the components of a file, whatever they call it', async () => {
+    const { edit, load, told } = await start()
+    const urls = ['/template.ts', '/other.ts', '/alone.ts', '/style.ts', '/partial.ts']
+    for (const url of urls) expect(await load(url)).toMatch(/text-1|left: 1px/)
+    for (const [file, text, expected, ids] of [
+      ['app.html', 'text-2', 'text-2', ['other.ts@A', 'template.ts@A']],
+      ['alone.html', 'text-3', 'text-3', ['alone.ts@A']],
+      ['app.scss', '.a { left: 2px }', 'left: 2px', ['style.ts@A']],
+      ['_partial.scss', '.a { left: 3px }', 'left: 3px', ['partial.ts@A']],
+      ['app.html', 'text-4', 'text-4', ['other.ts@A', 'template.ts@A']],
+    ] as const) {
+      edit(file, text)
+      await vi.waitFor(() => expect(told().sort()).toEqual(ids), 10_000)
+      for (const id of ids) expect(await load(`/${id.replace('@A', '')}`)).toContain(expected)
+    }
+  })
+
+  it('loads the page again in JIT mode', async () => {
+    const { edit, loadResource, told } = await start({ jit: true })
+    for (const [url, file, text, expected] of [
+      ['/template.ts', 'app.html', 'text-2', 'text-2'],
+      ['/style.ts', 'app.scss', '.a { left: 2px }', 'left: 2px'],
+      ['/partial.ts', '_partial.scss', '.a { left: 3px }', 'left: 3px'],
+    ] as const) {
+      expect(await loadResource(url)).toMatch(/text-1|left: 1px/)
+      edit(file, text)
+      await vi.waitFor(() => expect(told()).toContain('full-reload'), 10_000)
+      expect(await loadResource(url)).toContain(expected)
+    }
+  })
+
+  // The server of a project in Vitest does not watch. The one of Vitest itself does.
+  it('hears from the watcher of Vitest', async () => {
+    const { server, load, path } = await start()
+    const plugin = server.config.plugins.find(({ name }) => name === '@oxc-angular/vite')!
+    const watcher = Object.assign(new EventEmitter(), { add: vi.fn() })
+    const told: string[] = []
+    watcher.on('change', (file) => told.push(file))
+    const vitest = { vite: { watcher, config: { root: path() } } }
+    await (plugin as any).configureVitest({ vitest })
+    expect(await load('/template.ts')).toContain('text-1')
+    expect(watcher.add).toHaveBeenCalledWith(path('app.html'))
+    watcher.emit('change', path('app.html'))
+    // Vitest runs the tests of a module with this name.
+    expect(told.map((file) => normalizePath(file))).toContain(normalizePath(path('App.html')))
+
+    await expect(load('/late.ts')).rejects.toThrow('Late.html')
+    writeFileSync(path('late.html'), 'text-1')
+    standIn(path('Late.html'), path('late.html'))
+    watcher.emit('add', path('late.html'))
+    expect(await load('/late.ts')).toContain('text-1')
+    expect(watcher.add).toHaveBeenLastCalledWith(path('late.html'))
+  })
+})
+
+describe('a build', () => {
+  /** Builds the project once. Returns what the plugin has Rolldown watch. */
+  async function watchedFiles(
+    path: (file?: string) => string,
+    options: PluginOptions,
+    isWatched: boolean,
+  ) {
+    const files: string[] = []
+    const plugins = angular({ workspaceRoot: path(), zoneless: true, ...options })
+    for (const plugin of plugins) {
+      const hooks = [plugin.load, plugin.transform] as { handler: Function }[]
+      for (const hook of hooks) {
+        const handler = hook?.handler
+        if (!handler) continue
+        hook.handler = function (this: Rolldown.PluginContext, ...args: unknown[]) {
+          const addWatchFile = this.addWatchFile.bind(this)
+          this.addWatchFile = (file) => {
+            files.push(normalizePath(file))
+            addWatchFile(file)
+          }
+          return handler.apply(this, args)
+        }
+      }
+    }
+    const input = ['template.ts', 'style.ts', 'partial.ts'].map(path)
+    const result = await build({
+      ...config(path(), plugins),
+      build: { write: false, watch: isWatched ? {} : null, rolldownOptions: { input } },
+    })
+    if (isWatched) {
+      const watcher = result as Rolldown.RolldownWatcher
+      onTestFinished(() => watcher.close())
+      await new Promise<void>((resolve) => {
+        watcher.on('event', ({ code }) => {
+          if (code === 'END') resolve()
+        })
+      })
+    }
+    return files
+  }
+
+  it.each([
+    ['AOT', false],
+    ['JIT', true],
+  ])('has Rolldown watch the names on the disk: %s', async (_, jit) => {
+    const path = createProject()
+    const files = await watchedFiles(path, { jit }, true)
+    expect(files).toEqual(
+      expect.arrayContaining(
+        ['app.html', 'app.scss', '_partial.scss'].map((file) => normalizePath(path(file))),
+      ),
+    )
+  })
+
+  it('does not look for names if nothing watches', async () => {
+    const path = createProject()
+    await watchedFiles(path, {}, false)
+    expect(readdirSync).not.toHaveBeenCalledWith(expect.stringContaining(normalizePath(path())))
+  })
+})

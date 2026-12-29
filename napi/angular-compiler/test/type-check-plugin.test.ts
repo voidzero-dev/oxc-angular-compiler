@@ -20,7 +20,7 @@ import {
 import { beforeAll, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
-import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
+import { isFileSystemCaseSensitive, swapCase } from '../vite-plugin/utils/case-sensitive.js'
 import type { TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
 import { createProject as createFiles, type TypeCheckProject } from './type-check-project.js'
 
@@ -54,6 +54,11 @@ vi.mock('../vite-plugin/utils/type-check-process.js', async (importOriginal) => 
       }
     },
   }
+})
+
+vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../vite-plugin/utils/case-sensitive.js')>()
+  return { ...original, isFileSystemCaseSensitive: vi.fn(original.isFileSystemCaseSensitive) }
 })
 
 vi.mock('node:child_process', async (importOriginal) => {
@@ -1087,6 +1092,21 @@ describe('dev server', () => {
     project.setResult({ files })
     await change('lib/a.ts')
     await logs(log, [expect.anything(), expect.stringContaining('no errors')])
+  })
+
+  it('watches a file outside of the root by its name on the disk', async () => {
+    vi.mocked(isFileSystemCaseSensitive).mockReturnValueOnce(false)
+    const project = createFakeProject({ files: ['src/app.ts', 'lib/Page.html', 'lib/New.html'] })
+    project.write('lib/page.html', '')
+    const { server, change, open } = await start(project, {}, { root: project.path('src') })
+    const add = vi.spyOn(server.watcher, 'add')
+    const files = () => add.mock.calls.flat(2).map((file) => file.replaceAll('\\', '/'))
+    await (await open()).shows(null)
+    expect(files()).toEqual(['lib/page.html', 'lib/New.html'].map(project.path))
+    // The watcher forgets a file that is deleted, and is told of it again.
+    project.write('lib/new.html', '')
+    await change('lib/New.html', 'delete')
+    await vi.waitFor(() => expect(files().slice(2)).toEqual([project.path('lib/new.html')]), WAIT)
   })
 
   // The checker tells of the name in the code, and the watcher of macOS of the one on the disk.
