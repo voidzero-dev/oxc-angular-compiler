@@ -5,21 +5,23 @@ import { normalizePath } from 'vite'
 import { realPathOrSelf } from './dts.js'
 
 /**
- * The two names of a file if Vite's root is not spelled like its real path: it can be a link, or be
- * in another case than on the disk. All paths are normalized.
+ * The two names of a file if a directory above it, such as Vite's root, is not spelled like its real
+ * path: it can be a link, or be in another case than on the disk. All paths are normalized.
  *
  * Vite names most modules by its root, and its watcher all files below that. The compiler names a
  * file by its real path if it does not find it by an import of the compiled file.
+ *
+ * This is for scripts. `FileNames` is for templates and styles, whatever part of a path differs.
  */
 export class RootNames {
-  /** The root and directories above it, by the root and by their real path. The root is first. */
+  /** The directory and those above it, by its name and by their real path. The deepest is first. */
   readonly #directories: [name: string, real: string][]
 
   private constructor(directories: [name: string, real: string][]) {
     this.#directories = directories
   }
 
-  /** Nothing if `root` is a real path. */
+  /** Nothing if `root`, a directory, is a real path. */
   static of(root: string, realPath = realPathOrSelf): RootNames | undefined {
     const directory = (path: string) => normalizePath(path).replace(/\/?$/, '/')
     const directories: [name: string, real: string][] = []

@@ -4,6 +4,9 @@ import { basename, dirname, join, resolve } from 'node:path'
 import type { Plugin } from 'vite'
 import { normalizePath } from 'vite'
 
+import { pathKey } from './utils/case-sensitive.js'
+import { RootNames } from './utils/root-names.js'
+
 /**
  * Applies `fileReplacements` to every module, as the Angular CLI does: a module
  * that resolves to a replaced file resolves to its replacement instead, so the
@@ -39,14 +42,24 @@ export function fileReplacementsPlugin(
       map = new Map()
       for (const [from, to] of Object.entries(replacements)) {
         const id = toId(to)
-        map.set(toId(from), id)
+        map.set(pathKey(toId(from)), id)
         // Also as written (through `workspaceRoot`), for an earlier resolver
         // that returns that spelling without asking Vite's resolver.
-        map.set(normalizePath(from), id)
+        map.set(pathKey(normalizePath(from)), id)
       }
       byPath.set(preserveSymlinks, map)
     }
     return map
+  }
+
+  // By the id of the replaced file, once for all that import it.
+  const names = new Map<string, string>()
+  const replacementFor = (id: string, preserveSymlinks: boolean) => {
+    const replacement = replacementsFor(preserveSymlinks).get(pathKey(id))
+    if (!replacement) return undefined
+    let name = names.get(id)
+    if (name === undefined) names.set(id, (name = nameLike(id, replacement, preserveSymlinks)))
+    return name
   }
 
   // A plain Rolldown / tsdown build has no Vite environment: its own
@@ -108,7 +121,7 @@ export function fileReplacementsPlugin(
         const path = query === -1 ? resolved.id : resolved.id.slice(0, query)
         const preserveSymlinks =
           this.environment?.config.resolve.preserveSymlinks ?? bundlerPreservesSymlinks
-        const replacement = replacementsFor(preserveSymlinks).get(normalizePath(path))
+        const replacement = replacementFor(normalizePath(path), preserveSymlinks)
         if (!replacement) return resolved
         if (emitsDeclarations()) {
           const key = `${cwd}\0fileReplacements`
@@ -166,6 +179,25 @@ async function hasPluginNamed(plugins: unknown, name: string, exact = false): Pr
   }
   const own = (plugin as { name?: unknown } | null | undefined)?.name
   return typeof own === 'string' && (exact ? own === name : own.startsWith(name))
+}
+
+/**
+ * The name that Vite has for `file` if it has `id` for another one. It can keep the root as it was
+ * typed: `c:/app` for `C:/App`, or a network drive for its real path. What a replacement with another
+ * name for it imports would be a second module of a file that the app imports too.
+ */
+function nameLike(id: string, file: string, preserveSymlinks: boolean): string {
+  try {
+    const directory = dirname(id)
+    // Unlike the native one, this function only follows links, and keeps the rest as it is.
+    const names = RootNames.of(preserveSymlinks ? directory : realpathSync(directory))
+    const real = normalizePath(realPath(file))
+    const name = names?.byRoot(real) ?? real
+    // Else `file` is behind a link, which Vite keeps.
+    return !preserveSymlinks || pathKey(name) === pathKey(file) ? name : file
+  } catch {
+    return file
+  }
 }
 
 /** The real path of `path`, or of its directory when the file does not exist (yet). */

@@ -1,15 +1,29 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { basename, dirname, join } from 'node:path'
 
 import { build, createLogger, createServer, normalizePath, type Plugin, type Rolldown } from 'vite'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import {
   fileReplacementsPlugin,
   type FileReplacementsPlugin,
 } from '../vite-plugin/angular-file-replacements-plugin.js'
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
+import { foldCase, pathKey, swapCase } from '../vite-plugin/utils/case-sensitive.js'
+
+vi.mock('../vite-plugin/utils/case-sensitive.js', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../vite-plugin/utils/case-sensitive.js')>()
+  return { ...original, pathKey: vi.fn(original.pathKey) }
+})
 
 const roots: string[] = []
 // Newest first: a symlink goes before its target, which `rmSync` cannot remove once dangling.
@@ -393,4 +407,41 @@ describe('fileReplacements', () => {
       ).resolves.toEqual({ id: `${ids}/src/replacements/environment.prod.ts?raw` })
     },
   )
+
+  // Without the replacement, a production build has the environment for development.
+  it('replaces a file that Vite has in another case', async () => {
+    const root = tempRoot()
+    const other = join(dirname(root), swapCase(basename(root)))
+    if (!existsSync(other)) {
+      // The link leads there like the other name, on a disk that ignores case.
+      symlinkSync(root, other, 'junction')
+      roots.push(other)
+      vi.mocked(pathKey).mockImplementation((path) => foldCase(normalizePath(path)))
+      onTestFinished(() => void vi.mocked(pathKey).mockReset())
+    }
+    const code = await buildApp(other, { workspaceRoot: root, fileReplacements }, [], true)
+    expect(code).toContain('PROD_ENVIRONMENT')
+    expect(code).not.toContain('DEV_ENVIRONMENT')
+  })
+
+  // On Windows, Vite can have `c:/app` for `C:/App`, or `Z:/app` for a network drive.
+  it('names the replacement as Vite names the replaced file', async () => {
+    const root = normalizePath(tempRoot())
+    const real = `${dirname(root)}/real-path`
+    const native = vi.spyOn(realpathSync, 'native')
+    native.mockImplementation((path) => normalizePath(String(path)).replace(root, real))
+    onTestFinished(() => native.mockRestore())
+    const plugin = fileReplacementsPlugin({
+      [join(root, 'src/environment.ts')]: join(root, 'src/replacements/environment.prod.ts'),
+    })
+    const { handler } = plugin.resolveId as { handler: Function }
+    const resolveTo = (id: string) =>
+      handler.call({ resolve: async () => ({ id }) }, './environment', undefined, {})
+
+    const id = await resolveTo(`${root}/src/environment.ts`)
+    expect(id).toEqual({ id: `${root}/src/replacements/environment.prod.ts` })
+    // It has the real path of each file later, once it knows that.
+    const realId = await resolveTo(`${real}/src/environment.ts`)
+    expect(realId).toEqual({ id: `${real}/src/replacements/environment.prod.ts` })
+  })
 })
