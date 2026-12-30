@@ -5,6 +5,8 @@
 
 #![cfg(feature = "cross_file_elision")]
 
+use std::path::Path;
+
 use oxc_allocator::Allocator;
 use oxc_angular_compiler::linker::{LinkOptions, link, link_with_options};
 use oxc_angular_compiler::{
@@ -286,8 +288,8 @@ import {{ Cmp }} from './{name}';
         // A change of one of these files changes the code.
         if name == "recursive" {
             let files = transform(&dir, "src/module.ts", &module, &full()).dependencies;
-            for file in ["recursive.ts", "recursive.html"] {
-                assert!(files.iter().any(|it| it.ends_with(&format!("src/{file}"))), "{files:?}");
+            for file in ["src/recursive.ts", "src/recursive.html"] {
+                assert!(files.iter().any(|it| Path::new(it).ends_with(file)), "{files:?}");
             }
         }
     }
