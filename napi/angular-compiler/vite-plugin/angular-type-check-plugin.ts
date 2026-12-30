@@ -59,6 +59,16 @@ const PLUGIN = '@oxc-angular/vite'
 /** More than the 50 ms in which Vite's watcher tells of one change of a file only. */
 const DELAY = 100
 
+/**
+ * How long no page loads anything until the first check in dev starts, in ms: together they would
+ * take longer, and the page is what one waits for.
+ */
+const QUIET = 300
+/** How long it waits for a page. One that is open looks for a restarted server each second. */
+const PAGE_WAIT = 1000
+/** The longest that it waits. A request can stay open, such as one for events of a proxied server. */
+const MAX_PAGE_WAIT = 15_000
+
 /** How many errors the overlay lists below the first one. */
 const MAX_LISTED = 10
 
@@ -99,6 +109,7 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
   const outputs = new Set<string>()
   let config: ResolvedConfig | undefined
   let server: ViteDevServer | undefined
+  let page: PageLoad | undefined
   let dev: ReturnType<typeof checkInDev> | undefined
   let project: WatchedProject | undefined
   /** Whether the system tells of no changes. */
@@ -144,6 +155,7 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
     },
     configureServer(started) {
       server = started
+      page = new PageLoad(started)
     },
     buildApp: {
       order: 'pre',
@@ -162,7 +174,7 @@ export function typeCheckPlugin(getOptions: () => PluginTypeCheckOptions): Plugi
         if (config?.isWorker) return
         if (config?.command === 'serve') {
           // Not awaited, as the server listens after this hook.
-          if (server) dev ??= checkInDev(server, getOptions())
+          if (server) dev ??= checkInDev(server, getOptions(), page!)
           return
         }
         const build = this.environment ?? self
@@ -388,7 +400,52 @@ function watchProject(
   return project
 }
 
-function checkInDev(server: ViteDevServer, options: PluginTypeCheckOptions) {
+/** Knows when the first page has loaded, from the requests to the server. */
+class PageLoad {
+  /** Settled then, or if there is no page. */
+  readonly end: Promise<void>
+  #requests = 0
+  #isOver = false
+  #settle!: () => void
+  #quiet: NodeJS.Timeout | undefined
+  #limit: NodeJS.Timeout | undefined
+
+  constructor({ middlewares }: ViteDevServer) {
+    this.end = new Promise((resolve) => (this.#settle = resolve))
+    middlewares.use((_request, response, next) => {
+      if (!this.#isOver) {
+        this.#requests++
+        clearTimeout(this.#quiet)
+        response.once('close', () => {
+          if (--this.#requests === 0) this.#waitFor(QUIET)
+        })
+      }
+      next()
+    })
+  }
+
+  /** The server starts. */
+  start() {
+    this.#limit = setTimeout(() => this.stop(), MAX_PAGE_WAIT)
+    if (this.#requests === 0) this.#waitFor(PAGE_WAIT)
+  }
+
+  /** Does not wait any longer. */
+  stop() {
+    this.#isOver = true
+    clearTimeout(this.#quiet)
+    clearTimeout(this.#limit)
+    this.#settle()
+  }
+
+  #waitFor(time: number) {
+    if (this.#isOver) return
+    clearTimeout(this.#quiet)
+    this.#quiet = setTimeout(() => this.stop(), time)
+  }
+}
+
+function checkInDev(server: ViteDevServer, options: PluginTypeCheckOptions, page: PageLoad) {
   const { config, watcher, environments } = server
   const { logger } = config
   const { hot } = environments.client
@@ -427,13 +484,18 @@ function checkInDev(server: ViteDevServer, options: PluginTypeCheckOptions) {
     })
   }
   const text = process.stdout.hasColors?.() ? 'color' : 'plain'
-  void open(options, { diagnostics: showsErrors, text }).then((opened) => {
+  page.start()
+  void page.end.then(async () => {
+    if (isClosed) return
+    const opened = await open(options, { diagnostics: showsErrors, text })
     if (isClosed) return
     checker = opened
     void check()
   })
 
   function checkSoon() {
+    // Who edits has a page, or wants none.
+    page.stop()
     shown = undefined
     timer ??= setTimeout(() => void check(), DELAY)
   }
@@ -605,6 +667,7 @@ function checkInDev(server: ViteDevServer, options: PluginTypeCheckOptions) {
     },
     close() {
       isClosed = true
+      page.stop()
       clearTimeout(timer)
       clearTimeout(search)
       clearTimeout(rewatch)

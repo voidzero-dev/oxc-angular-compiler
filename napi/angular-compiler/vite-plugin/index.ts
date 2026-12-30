@@ -101,7 +101,7 @@ import { identitySourceMap, prependJitCompilerImport } from './utils/jit-compile
 import { readPackageJson } from './utils/package-json.js'
 import { pluginsPerBuild } from './utils/plugins-per-build.js'
 import { readModifiedFile } from './utils/read-file.js'
-import { RolldownStyles } from './utils/rolldown-styles.js'
+import { isOfOtherVite, RolldownStyles } from './utils/rolldown-styles.js'
 import { RootNames } from './utils/root-names.js'
 import { SharedRuns } from './utils/shared-runs.js'
 import { readsSourcemap } from './utils/sourcemap.js'
@@ -116,6 +116,7 @@ import {
   StyleAssets,
 } from './utils/style-urls.js'
 import {
+  appProject,
   readAngularCompilerOptions,
   readTsconfigState,
   type TsconfigState,
@@ -153,11 +154,12 @@ export interface PluginOptions {
 
   /**
    * Report type errors, those of templates too, as `oxc-ngc` does for the files of the `tsconfig`
-   * and what they import. Default: `false`.
+   * and what they import. Default: `false`. If the `tsconfig` has no files and only `references`,
+   * as the `tsconfig.json` of `ng new`, the check is for the `tsconfig.app.json` among them.
    *
    * In dev, they are in the terminal and in an overlay. Neither the page nor HMR waits for the
-   * check, so the page runs the new code in spite of errors. Vite's `server.hmr.overlay: false`
-   * turns off this overlay and that of Vite.
+   * check, so the page runs the new code in spite of errors. The first check starts when the first
+   * page has loaded. Vite's `server.hmr.overlay: false` turns off this overlay and that of Vite.
    *
    * In a build, an error fails it before Vite empties the output directory, and a warning does not.
    * tsdown has emptied it before the build starts, so without Vite, a build that watches prints the
@@ -962,6 +964,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   const nativeDecorators = new NativeDecorators()
   // What compiles the styles of `rolldownBuild`.
   let rolldownStyles = new RolldownStyles()
+  // What compiles the styles if another copy of Vite runs than the one that is imported here, by its
+  // configs. Not set if it is the same.
+  let otherViteStyles: Map<ResolvedConfig, RolldownStyles> | undefined
   // The next `buildStart` is the first of a server, a build, or a build that watches.
   let isFirstBuild = true
   // `vite preview` serves a finished build and compiles nothing.
@@ -1556,6 +1561,17 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     const cached = compiledStyles.get(key)
     if (cached && cached.source === source) return cached
     const cycle = styleCycle
+    let styles = rolldownStyles
+    if (otherViteStyles) {
+      const known = otherViteStyles.get(config)
+      styles = known ?? new RolldownStyles()
+      if (!known) {
+        otherViteStyles.set(config, styles)
+        styles.startBuild()
+      }
+      await styles.loadLike(config)
+      config = styles.config!
+    }
     // The component is compiled next. Sass can take a second for one file, and
     // may be all that is left to do.
     const compile = async (): Promise<CompiledStyle> => {
@@ -1566,9 +1582,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         deps: deps ? Array.from(deps) : undefined,
       }
     }
-    const compiled = await (config === rolldownStyles.config
-      ? rolldownStyles.compile(compile)
-      : compile())
+    const compiled = await (config === styles.config ? styles.compile(compile) : compile())
     warnOfTailwind(compiled.code, stylePath, config)
     // Builds never start a cycle and `resourceCache` already serves their
     // repeat reads, so only the dev server keeps entries.
@@ -3466,6 +3480,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         if (rolldownBuild) {
           rolldownStyles.startBuild()
           checkRolldownBuild(this)
+        } else if (isOfOtherVite(this.environment)) {
+          otherViteStyles ??= new Map()
+          for (const styles of otherViteStyles.values()) styles.startBuild()
         }
         clearModuleCache()
         renewImports?.()
@@ -3485,8 +3502,9 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
         // stops (https://github.com/notify-rs/notify/issues/1051, not fixed in Rolldown 1.6).
         if (environments.size === 0) watchedTsconfig = undefined
       },
-      buildEnd() {
-        return rolldownStyles.endBuild()
+      async buildEnd() {
+        const all = [rolldownStyles, ...(otherViteStyles?.values() ?? [])]
+        await Promise.all(all.map((styles) => styles.endBuild()))
       },
       outputOptions(options) {
         outputMinify = options.minify
@@ -4871,9 +4889,10 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
     // The last one: a build that fails for another reason does not wait for the check.
     ...(options.typeCheck
       ? typeCheckPlugin(() => ({
-          tsconfig:
+          tsconfig: appProject(
             appTsconfigPath(resolvedConfig) ??
-            join(resolvedConfig?.root ?? workspaceRoot, 'tsconfig.json'),
+              join(resolvedConfig?.root ?? workspaceRoot, 'tsconfig.json'),
+          ),
           // The Angular CLI and ng-packagr set the options of source maps themselves. A tsconfig of
           // `ng generate library` has this one without `sourceMap`, which is an error (TS5051).
           args: ['--inlineSources', 'false'],

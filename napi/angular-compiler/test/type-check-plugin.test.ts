@@ -598,16 +598,56 @@ describe('build', () => {
     await expect(build(config)).rejects.toThrow(/Type checking .*: 1 error[^]*TS2339/)
   })
 
-  it('fails if the tsconfig has no files', async () => {
-    const project = createProject({
-      'tsconfig.app.json': '{ "extends": "./tsconfig.json" }',
-      'tsconfig.root.json': '{ "files": [], "references": [{ "path": "./tsconfig.app.json" }] }',
+  describe('with a tsconfig that only has references', () => {
+    const app = '{ "path": "./tsconfig.app.json" }'
+    const messageOf = async (files: Record<string, string>) => {
+      const project = createProject({
+        'tsconfig.app.json': '{ "extends": "./tsconfig.json" }',
+        ...files,
+      })
+      project.edit('src/app.html', 'user()', 'missing')
+      const { config } = buildConfig(project, { tsconfig: project.path('tsconfig.root.json') })
+      return build(config).then(
+        () => '',
+        (error: Error) => error.message,
+      )
+    }
+
+    it.each([
+      [
+        'of `ng new`',
+        `{ "files": [], "references": [${app}, { "path": "./tsconfig.spec.json" }] }`,
+      ],
+      [
+        'of Nx',
+        `{ "extends": "./tsconfig.json", "files": [], "include": [], "references": [${app}] }`,
+      ],
+    ])('checks the app of the one %s', async (_, root) => {
+      const message = await messageOf({ 'tsconfig.root.json': root })
+      expect(message).toMatch(/Type checking .*tsconfig\.app\.json: 1 error[^]*TS2339/)
     })
-    const tsconfig = project.path('tsconfig.root.json')
-    const { config } = buildConfig(project, { tsconfig })
-    await expect(build(config)).rejects.toThrow(
-      'tsconfig.root.json has no files. Set the `tsconfig`',
-    )
+
+    it.each([
+      [
+        'has none for an app',
+        '{ "files": [], "references": [{ "path": "./tsconfig.spec.json" }] }',
+      ],
+      ['has a missing one', '{ "files": [], "references": [{ "path": "./a/tsconfig.app.json" }] }'],
+      [
+        'has two apps',
+        `{ "files": [], "references": [${app}, { "path": "./b/tsconfig.app.json" }] }`,
+      ],
+    ])('fails if it %s', async (_, root) => {
+      const message = await messageOf({ 'tsconfig.root.json': root, 'b/tsconfig.app.json': '{}' })
+      expect(message).toContain('tsconfig.root.json has no files. Set the `tsconfig`')
+    })
+
+    it('checks its own files if it includes some', async () => {
+      const base = '{ "extends": "./tsconfig.json", "include": ["src"] }'
+      const root = `{ "extends": "./tsconfig.base.json", "files": [], "references": [${app}] }`
+      const message = await messageOf({ 'tsconfig.root.json': root, 'tsconfig.base.json': base })
+      expect(message).toMatch(/Type checking .*tsconfig\.root\.json: 1 error[^]*TS2339/)
+    })
   })
 
   it('fails if there is no tsconfig', async () => {
@@ -1716,6 +1756,64 @@ describe('dev server', () => {
   })
 
   // The first check may be done before the next one would be, and has the change.
+  describe('while a page loads', () => {
+    const checked = (project: TypeCheckProject) =>
+      vi.waitFor(() => expect(project.checks()).toHaveLength(1), { timeout: 5000 })
+
+    /** A server that has a request, which `answer` ends. */
+    async function load(project: TypeCheckProject) {
+      const answers: (() => void)[] = []
+      const slow: Plugin = {
+        name: 'slow',
+        configureServer: ({ middlewares }) =>
+          void middlewares.use('/slow', (_, response) => {
+            answers.push(() => response.end())
+          }),
+      }
+      const { server, change } = await start(project, {}, { plugins: [plugins(project), slow] })
+      const http = createHttpServer(server.middlewares)
+      onTestFinished(() => void http.close())
+      await new Promise<void>((resolve) => http.listen(0, '127.0.0.1', resolve))
+      const { port } = http.address() as AddressInfo
+      const request = async () => {
+        const count = answers.length
+        const response = fetch(`http://127.0.0.1:${port}/slow`)
+        await vi.waitFor(() => expect(answers.length).toBeGreaterThan(count), WAIT)
+        return response
+      }
+      return { change, request, answer: () => answers.shift()!() }
+    }
+
+    it('starts the first check only after it', async () => {
+      const project = createFakeProject()
+      const { request, answer } = await load(project)
+      const first = request()
+      await sleep(1500)
+      expect(project.checks()).toHaveLength(0)
+      // One request leads to the next.
+      answer()
+      await (await first).text()
+      const second = request()
+      await sleep(600)
+      expect(project.checks()).toHaveLength(0)
+      answer()
+      await second
+      await checked(project)
+    })
+
+    it('starts the first check for an edit', async () => {
+      const project = createFakeProject()
+      const { change, request, answer } = await load(project)
+      const response = request()
+      await sleep(1500)
+      expect(project.checks()).toHaveLength(0)
+      await change('src/app.ts')
+      await checked(project)
+      answer()
+      await response
+    })
+  })
+
   it('tells the first result also after an edit at the start', async () => {
     const project = createFakeProject(ERROR)
     let server: ViteDevServer

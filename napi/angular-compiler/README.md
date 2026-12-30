@@ -1323,8 +1323,9 @@ export default defineConfig({
 
 The plugin then reports what `oxc-ngc` reports for its `tsconfig`, so CI needs only one
 of the two. Only `inlineSources` without `sourceMap` is no error in the plugin, as with the
-Angular CLI. The tsconfig has to name the files of the app. The `tsconfig.json` that
-`ng new` makes names none, and the plugin has an error that says so. As with `ngc`, an
+Angular CLI. The tsconfig has to name the files of the app. If it names none and only has
+`references`, like the `tsconfig.json` that `ng new` makes, the plugin checks the
+`tsconfig.app.json` among them, and has an error if there is none. As with `ngc`, an
 error in the TypeScript hides those of the templates, and paths start at the directory of
 the tsconfig, which the first line of a report names.
 
@@ -1336,7 +1337,8 @@ In dev:
   such as a global stylesheet. The errors are printed again with the next edit of a file of
   the project. The overlay has them all the time.
 - Neither the page nor a hot update waits for the check. The page runs the new code in
-  spite of errors, where `ng serve` keeps the last code without one.
+  spite of errors, where `ng serve` keeps the last code without one. The first check starts
+  when the first page has loaded, or a second after the start without one.
 - The overlay lies behind the one that Vite has for compile errors. If you close it, it
   comes back with a reload and with an edit that changes the errors or their places.
   Vite's `server.hmr.overlay: false` turns off both overlays.
