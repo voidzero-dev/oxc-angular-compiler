@@ -324,6 +324,11 @@ pub struct TransformOptions {
     /// (19.0.0, and before 19.1.2 a component with a shadow root).
     pub hmr: Option<bool>,
 
+    /// With `hmr`, also compile each component's template on its own for the
+    /// values of `templateUpdates`. When false, the values are empty strings
+    /// and each template is compiled once. Defaults to true.
+    pub hmr_template_code: Option<bool>,
+
     /// Enable advanced optimizations.
     pub advanced_optimizations: Option<bool>,
 
@@ -694,6 +699,7 @@ impl From<TransformOptions> for RustTransformOptions {
             sourcemap: options.sourcemap.unwrap_or(false),
             jit: options.jit.unwrap_or(false),
             hmr: options.hmr.unwrap_or(false),
+            hmr_template_code: options.hmr_template_code.unwrap_or(true),
             advanced_optimizations: options.advanced_optimizations.unwrap_or(false),
             i18n_use_external_ids: options.i18n_use_external_ids.unwrap_or(true),
             angular_version: options.angular_version.map(Into::into),
