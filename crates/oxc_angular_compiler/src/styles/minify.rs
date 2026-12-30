@@ -1,3 +1,4 @@
+use super::replace::replace_all;
 use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
 
 use crate::component::AngularVersion;
@@ -89,9 +90,8 @@ pub fn minify_component_style(style: &str, targets: Option<StyleTargets>) -> Opt
     if depth > MAX_MINIFIED_DEPTH {
         return None;
     }
-    let css = style
-        .replace(COMPONENT_PLACEHOLDER, MINIFY_PLACEHOLDER)
-        .replace(super::CSS_VAR_NAMESPACE_PLACEHOLDER, NS_MINIFY_PLACEHOLDER);
+    let css = replace_all(style, COMPONENT_PLACEHOLDER, MINIFY_PLACEHOLDER);
+    let css = replace_all(&css, super::CSS_VAR_NAMESPACE_PLACEHOLDER, NS_MINIFY_PLACEHOLDER);
     let targets = targets.unwrap_or_default();
     let code = minify_css(&css, targets).unwrap_or_else(|| {
         let mut code = String::with_capacity(css.len());
@@ -99,10 +99,8 @@ pub fn minify_component_style(style: &str, targets: Option<StyleTargets>) -> Opt
         code
     });
 
-    Some(
-        code.replace(MINIFY_PLACEHOLDER, COMPONENT_PLACEHOLDER)
-            .replace(NS_MINIFY_PLACEHOLDER, super::CSS_VAR_NAMESPACE_PLACEHOLDER),
-    )
+    let code = replace_all(&code, MINIFY_PLACEHOLDER, COMPONENT_PLACEHOLDER);
+    Some(replace_all(&code, NS_MINIFY_PLACEHOLDER, super::CSS_VAR_NAMESPACE_PLACEHOLDER))
 }
 
 /// `css` minified. `None` when lightningcss refuses it.
