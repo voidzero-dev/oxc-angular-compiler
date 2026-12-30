@@ -2152,6 +2152,24 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
   }
 
   /**
+   * Whether the components list the directives and pipes that their templates use, as with
+   * `ng build`, so that the bundle has no others: in a build of an app that compiles nothing at run
+   * time. Else, the runtime finds them in what the NgModules export. Storybook makes components in
+   * the browser. The compiler reads the templates of the components that an NgModule declares, and
+   * does not know what `templateTransform` makes of them.
+   */
+  function hasStaticDependencies(): boolean {
+    if (watchMode || pluginOptions.jit || pluginOptions.compilationMode === 'partial') return false
+    if (options.templateTransform) return false
+    if (!resolvedConfig) return rolldownBuild !== undefined
+    const { define, plugins } = resolvedConfig
+    return (
+      String(define?.['ngJitMode']) === 'false' &&
+      !plugins?.some(({ name }) => name.startsWith('storybook:'))
+    )
+  }
+
+  /**
    * The options `transform` compiles `id` with. The `@ng/component`
    * endpoint compiles updates with the same ones.
    */
@@ -2187,6 +2205,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       // `templateUrl: TEMPLATE_URL`). Read files land in
       // `result.dependencies`, tracked by `transform`.
       resolveImportedValues: true,
+      staticDependencies: hasStaticDependencies(),
       baseDir: dirname(id),
       // For `paths` aliases, `baseUrl`, `customConditions` and the
       // `Iterator` lib: also without the plugin's `tsconfig` option.
@@ -4853,6 +4872,7 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       thirdPartySourcemaps: pluginOptions.vendorSourceMap,
       partial: pluginOptions.compilationMode === 'partial',
       jit: pluginOptions.jit,
+      staticDependencies: hasStaticDependencies,
       exclude: options.linkerExclude,
     }),
     jitPlugin({

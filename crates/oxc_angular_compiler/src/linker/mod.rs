@@ -158,8 +158,15 @@ pub struct LinkOptions {
 
     /// Write the `declarations`, `imports` and `exports` of an NgModule for JIT compilation, as
     /// Angular's linker does with this option: as arrays, unless one of them holds a forward
-    /// declaration. Without it, Angular's linker leaves them out and Oxc writes functions.
+    /// declaration. Without it, Angular's linker leaves them out and Oxc writes functions, unless
+    /// [`Self::omit_ng_module_scope`] is set.
     pub linker_jit_mode: bool,
+
+    /// Leave out the `declarations`, `imports` and `exports` of an NgModule, as Angular's linker
+    /// does without [`Self::linker_jit_mode`], and those of a library in full mode. A bundler can
+    /// then drop the directives and pipes that no template uses. Only for an application whose
+    /// components list the ones they use (`TransformOptions::static_dependencies`).
+    pub omit_ng_module_scope: bool,
 
     /// What to do about a declaration that needs a newer Angular than `angular_version`.
     /// Without a version there is nothing to compare, and all are linked.
@@ -714,6 +721,7 @@ impl<'a> Visit<'a> for DeclarationCollector<'_, 'a> {
     fn visit_logical_expression(&mut self, expr: &LogicalExpression<'a>) {
         if expr.operator == LogicalOperator::And
             && !self.options.linker_jit_mode
+            && !self.options.omit_ng_module_scope
             && let Expression::CallExpression(call) = expr.right.without_parentheses()
             && callee_name(call) == Some(SET_NG_MODULE_SCOPE)
             && expr.left.span().source_text(self.source).contains("ngJitMode")
@@ -1058,7 +1066,7 @@ fn link_declaration<'a>(
         DECLARE_INJECTABLE => link_injectable(meta, source, ns, ts_ignore),
         DECLARE_SERVICE => link_service(meta, source, ns),
         DECLARE_INJECTOR => link_injector(meta, source, ns),
-        DECLARE_NG_MODULE => link_ng_module(meta, source, ns, options.linker_jit_mode),
+        DECLARE_NG_MODULE => link_ng_module(meta, source, ns, options),
         DECLARE_PIPE => link_pipe(meta, source, ns, &version, options.angular_version),
         DECLARE_CLASS_METADATA => link_class_metadata(meta, source, ns),
         DECLARE_CLASS_METADATA_ASYNC => link_class_metadata_async(meta, source, ns),
@@ -1272,18 +1280,20 @@ fn link_injector(meta: AstObject<'_>, source: &str, ns: &str) -> Result<String, 
 /// Link ɵɵngDeclareNgModule → ɵɵdefineNgModule.
 ///
 /// Aligns with Angular TS linker's `PartialNgModuleLinkerVersion1` and `compileNgModule`.
-/// The OXC linker always emits inline scope (equivalent to `selectorScopeMode: Inline`)
-/// since it operates on FESM bundles without full AOT scope resolution context.
 ///
-/// declarations, imports and exports are `() => [...]`, with `jit_mode` only when any of
-/// the four is wrapped in a function (forward declaration), matching the TS compiler's
-/// `containsForwardDecls` behavior. bootstrap is always written like that.
+/// declarations, imports and exports are `() => [...]`, with
+/// [`LinkOptions::linker_jit_mode`] only when any of the four is wrapped in a function
+/// (forward declaration), matching the TS compiler's `containsForwardDecls` behavior.
+/// bootstrap is always written like that. [`LinkOptions::omit_ng_module_scope`] leaves the
+/// three out (`selectorScopeMode: Omit`).
 fn link_ng_module(
     meta: AstObject<'_>,
     source: &str,
     ns: &str,
-    jit_mode: bool,
+    options: &LinkOptions,
 ) -> Result<String, LinkError> {
+    let jit_mode = options.linker_jit_mode;
+    let omits_scope = options.omit_ng_module_scope && !jit_mode;
     let type_source = meta.value("type")?.source(source);
     let mut parts = vec![format!("type: {type_source}")];
 
@@ -1300,12 +1310,11 @@ fn link_ng_module(
         Ok((!value.array()?.is_empty()).then(|| value.source(source)))
     };
     let bootstrap = list("bootstrap")?;
-    // declarations, imports, and exports must be included so Angular's runtime DepsTracker
-    // can resolve which pipes/directives an NgModule provides to standalone components.
-    // Without these, getNgModuleDef(type).exports is empty → NG0302/NG0303 errors.
-    // Angular's linker (without JIT) leaves them out, as ngtsc lists what a component
-    // uses itself. They are read lazily: in an import cycle with a file that declares
-    // one of the classes, this file can run before that class exists.
+    // Angular's runtime DepsTracker reads them to resolve which pipes/directives an NgModule
+    // provides to a component that doesn't list the ones it uses. Without these,
+    // getNgModuleDef(type).exports is empty → NG0302/NG0303 errors. They are read lazily: in
+    // an import cycle with a file that declares one of the classes, this file can run before
+    // that class exists.
     let scope = [
         ("declarations", list("declarations")?),
         ("imports", list("imports")?),
@@ -1318,7 +1327,7 @@ fn link_ng_module(
         parts.push(format!("bootstrap: {}{bootstrap}", arrow(contains_forward_decls)));
     }
     for (field, list) in scope {
-        if let Some(list) = list {
+        if let Some(list) = list.filter(|_| !omits_scope) {
             parts.push(format!("{field}: {}{list}", arrow(contains_forward_decls || !jit_mode)));
         }
     }

@@ -316,7 +316,7 @@ fn dev_only_guarded_expression<'a>(
 }
 
 /// Creates: (typeof guard === "undefined" || guard) && expr
-fn guarded_expression<'a>(
+pub(crate) fn guarded_expression<'a>(
     allocator: &'a Allocator,
     guard: &'static str,
     expr: OutputExpression<'a>,

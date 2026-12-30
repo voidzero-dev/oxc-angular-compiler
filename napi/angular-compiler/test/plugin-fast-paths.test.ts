@@ -638,7 +638,7 @@ describe('files the compiler read from other modules', () => {
       const { plugin, compile, edit } = await setup('build-start', 'build')
       expect(await compile()).toContain('v = 1 /* E.A */')
       edit(22)
-      await callPluginHook(plugin.buildStart)
+      await (plugin.buildStart as any).call({})
       expect(await compile()).toContain('v = 22 /* E.A */')
     })
   })

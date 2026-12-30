@@ -579,6 +579,19 @@ pub struct TransformOptions {
     /// Uses `baseDir`/`tsconfigPath` for module resolution.
     pub resolve_imported_values: Option<bool>,
 
+    /// List the directives and pipes that a template uses in the definition of its component, as
+    /// `ngc` and `ng build` do, so that a bundler can drop the others. The file of an NgModule sets
+    /// those of the components that it declares in other files, and reads their templates from the
+    /// disk: don't use this if you change templates before you compile them.
+    ///
+    /// Without it, the runtime finds them: all that `imports` names and the NgModules in it export
+    /// stays in the bundle. A component still does with it when its `imports` can't be read, with
+    /// a warning if it will miss something of a library.
+    ///
+    /// Only for full compilation without `hmr` and `jit`. Needs `resolveImportedValues`. The linker
+    /// can have `omitNgModuleScope` then. Defaults to `false`.
+    pub static_dependencies: Option<bool>,
+
     /// Base directory for module resolution.
     ///
     /// Used when `cross_file_elision` is enabled to resolve relative imports.
@@ -712,6 +725,8 @@ impl From<TransformOptions> for RustTransformOptions {
             cross_file_elision: options.cross_file_elision.unwrap_or(false),
             #[cfg(feature = "cross_file_elision")]
             resolve_imported_values: options.resolve_imported_values.unwrap_or(false),
+            #[cfg(feature = "cross_file_elision")]
+            static_dependencies: options.static_dependencies.unwrap_or(false),
             #[cfg(feature = "cross_file_elision")]
             base_dir: options.base_dir.map(std::path::PathBuf::from),
             #[cfg(feature = "cross_file_elision")]
@@ -4328,8 +4343,9 @@ pub struct LinkResult {
 /// which requires `@angular/compiler` at runtime.
 ///
 /// In a library that is compiled in full mode, it keeps what the NgModules
-/// export. ngtsc sets that only if `ngJitMode` isn't `false`, and components
-/// compiled by Oxc read it at runtime.
+/// export, unless `omitNgModuleScope` is set. ngtsc sets that only if
+/// `ngJitMode` isn't `false`, and components compiled by Oxc without
+/// `staticDependencies` read it at runtime.
 ///
 /// # Arguments
 ///
@@ -4356,6 +4372,7 @@ pub fn link_angular_package_sync(
         angular_version: options.angular_version.map(Into::into),
         sourcemap: options.sourcemap.unwrap_or(false),
         linker_jit_mode: options.linker_jit_mode.unwrap_or(false),
+        omit_ng_module_scope: options.omit_ng_module_scope.unwrap_or(false),
         unknown_declaration_version_handling: options
             .unknown_declaration_version_handling
             .map_or(UnknownDeclarationVersionHandling::Error, |OneOf(handling)| handling),
@@ -4400,6 +4417,12 @@ pub struct LinkOptions {
     /// declaration.
     /// Default: false, which writes them as functions
     pub linker_jit_mode: Option<bool>,
+
+    /// Leave out these lists, as Angular's linker does without `linkerJitMode`, so that a bundler
+    /// can drop the directives and pipes that no template uses. Only for an application that is
+    /// compiled with `staticDependencies`.
+    /// Default: false
+    pub omit_ng_module_scope: Option<bool>,
 
     /// What to do about a declaration that needs a newer Angular than
     /// `angularVersion` (its `minVersion`): report an error and leave it

@@ -15,6 +15,7 @@ const LATEST: LinkOptions = LinkOptions {
     angular_version: Some(AngularVersion::new(22, 3, 4)),
     sourcemap: false,
     linker_jit_mode: false,
+    omit_ng_module_scope: false,
     unknown_declaration_version_handling: UnknownDeclarationVersionHandling::Error,
 };
 

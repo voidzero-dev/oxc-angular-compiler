@@ -1,6 +1,6 @@
-//! Static NgModule scopes for partial compilation (#655).
+//! Static NgModule scopes (#655).
 //!
-//! A partial declaration of a component an NgModule declares carries no
+//! A partial declaration, or a static definition, of a component an NgModule declares carries no
 //! `dependencies`: ngtsc lists the module's compilation scope there, which it
 //! reads from the whole program. Oxc compiles one file at a time, and a
 //! component's file doesn't name the module that declares it. The module's
@@ -32,11 +32,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::const_enums::alias_path;
 use super::modules::{FileFacts, FileId, FileSet, Loading, Searched};
-use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN, is_declaration_file};
+use super::{CrossFileAnalyzer, Inner, MAX_EXPORT_CHAIN, is_declaration_file, path_text};
 use crate::component::metadata::{
-    ComponentScope, DirectiveBindings, DirectiveSelector, ImportedName, ModuleComponentScope,
-    ScopeClass, ScopeClassUse, ScopeEntry, ScopeKind, ScopedComponent, WrittenName,
+    ComponentScope, DeclaredScopes, DirectiveBindings, DirectiveSelector, ImportedName,
+    ModuleComponentScope, ModuleExports, ScopeClass, ScopeClassUse, ScopeEntry, ScopeKind,
+    ScopedComponent, WrittenName,
 };
+use crate::component::transform::strip_bom;
 use crate::directive::{
     AliasTarget, Evaluator, ForeignRef, RefKind, StringConsts, Value, angular_decorator_config,
     config_property, declared_bindings, evaluate_string_value, find_angular_class_decorator,
@@ -51,6 +53,7 @@ use crate::ng_module::{
     EntryPlan, Forward, InjectorEntry, InjectorPlans, ResolvedRef, exports_plan, imports_plan,
 };
 use crate::util::chars::js_trim;
+use crate::util::read_text::read_text;
 
 mod imported_classes;
 pub(crate) use imported_classes::{ImportedClass, ImportedKind};
@@ -416,36 +419,139 @@ pub(super) struct ScopeState {
 }
 
 impl CrossFileAnalyzer {
-    /// The compilation scope of each component of another file that the `@NgModule` class
-    /// `class_name` of `file` declares (see [`Inner::compilation_scope`]); those of `file` have it
-    /// in their own declaration. `source` is the text of `file` being compiled. `None` when part
-    /// of it can't be read statically.
+    /// The scopes of the components that the `@NgModule` class `class_name` of `file` declares (see
+    /// [`Inner::compilation_scope`]). `source` is the text of `file` being compiled. `None` when
+    /// part of it can't be read statically.
     pub(crate) fn ng_module_component_scopes(
         &self,
         file: &Path,
         source: &str,
         class_name: &str,
-    ) -> Option<Vec<ModuleComponentScope>> {
+    ) -> Option<DeclaredScopes> {
         let file = self.inner.set_compiled_source(file, source);
         let inner = &self.inner;
         let module = Decl { file: file.clone(), name: class_name.into() };
         let scope = inner.compilation_scope(&module)?;
-        let components = scope.components.iter().filter(|class| class.decl.file != file);
-        let mut entries = None;
-        let mut scopes = Vec::new();
-        for class in components {
-            let entries = match &entries {
-                Some(entries) => entries,
-                None => entries.insert(inner.named_entries(&scope.items, &file)?),
-            };
-            let component = inner.imported_name(class, &file)?;
-            // The call reads the component class when this file runs.
-            if inner.loads_back(&file, &component, &class.decl) {
+        let mut entries: Option<Rc<[ScopeEntry]>> = None;
+        let mut scopes = DeclaredScopes { is_whole: true, ..DeclaredScopes::default() };
+        for class in &scope.components {
+            if class.decl.file == file {
+                scopes.own.push(class.decl.name.clone());
                 continue;
             }
-            scopes.push(ModuleComponentScope { component, entries: entries.clone() });
+            let entries = match &entries {
+                Some(entries) => entries,
+                None => entries.insert(inner.named_entries(&scope.items, &file)?.into()),
+            };
+            let component = inner.imported_name(class, &file)?;
+            scopes.others.push(ModuleComponentScope {
+                loads_back: inner.loads_back(&file, &component, &class.decl),
+                component,
+                declaration: (class.decl.file.clone(), class.decl.name.clone()),
+                entries: Rc::clone(entries),
+            });
         }
+        // See [`Inner::output_name`].
+        scopes.is_whole &= entries.iter().flat_map(|entries| &**entries).all(|entry| {
+            !matches!(&entry.name, ImportedName::Module { specifier, .. }
+                if is_relative(specifier) && in_node_modules(specifier))
+        });
         Some(scopes)
+    }
+
+    /// The template of the component `name` that `file` declares. `None` when it can't be read, or
+    /// when it is no plain HTML with `{{ }}`: a bundler may translate the file from something else.
+    pub(crate) fn component_template(&self, (file, name): &(String, String)) -> Option<String> {
+        let inner = &self.inner;
+        inner.resolved_files.borrow_mut().insert(inner.modules.id(file));
+        let (text, is_inline) = inner.parsed_file(file)?.with(|_, program, consts| {
+            let (config, _) = angular_decorator_config(find_class(program, name)?, consts)?;
+            let field = |key: &str| config_property(config?, key);
+            if ["interpolation", "jit"].iter().any(|key| field(key).is_some()) {
+                return None;
+            }
+            let (value, is_inline) = match (field("template"), field("templateUrl")) {
+                (Some(template), None) => (template, true),
+                (None, Some(url)) => (url, false),
+                _ => return None,
+            };
+            Some((Evaluator::new(consts).evaluate(value).as_str()?.to_string(), is_inline))
+        })?;
+        if is_inline {
+            return Some(text);
+        }
+        let (_, extension) = text.rsplit_once('.')?;
+        if !["html", "htm", "svg"].iter().any(|it| extension.eq_ignore_ascii_case(it)) {
+            return None;
+        }
+        // Relative to the component also with a leading `/`, as for the Angular CLI.
+        let path = Path::new(file).parent()?.join(text.trim_start_matches('/'));
+        let path = inner.modules.real_path(&path_text(&path));
+        let template = read_text(&path).ok()?;
+        inner.resolved_files.borrow_mut().insert(inner.modules.id(&path));
+        Some(strip_bom(&template).to_string())
+    }
+
+    /// Whether the compiler can tell what the `@NgModule` class `class_name` of `file` exports.
+    /// `source` is the text of `file` being compiled.
+    pub(crate) fn knows_exports(&self, file: &Path, source: &str, class_name: &str) -> bool {
+        let file = self.inner.set_compiled_source(file, source);
+        let module = Decl { file, name: class_name.into() };
+        self.inner.declared(&module).is_some_and(|declared| {
+            let Declared::NgModule { exports, .. } = &*declared else { return false };
+            let module = ClassRef { decl: module, owner: None };
+            self.inner.exported_scope(&module, exports).is_some()
+        })
+    }
+
+    /// What the NgModules export that the component or `@NgModule` class `class_name` of `file`
+    /// imports, or that this module exports, too. `source` is the text of `file` being compiled.
+    /// With the entries that can't be read, or not all of what they export.
+    pub(crate) fn imported_exports(
+        &self,
+        file: &Path,
+        source: &str,
+        class_name: &str,
+    ) -> (Vec<ModuleExports>, Vec<String>) {
+        let file = self.inner.set_compiled_source(file, source);
+        let inner = &self.inner;
+        let mut modules: Vec<ModuleExports> = Vec::new();
+        let mut unread = Vec::new();
+        let declared = inner.declared(&Decl { file: file.clone(), name: class_name.into() });
+        let refs: Vec<&RawRef> = match declared.as_deref() {
+            Some(Declared::NgModule { imports, exports, .. }) => {
+                imports.iter().chain(exports).collect()
+            }
+            Some(Declared::Directive { imports: CmpImports::Read(refs), .. }) => {
+                refs.iter().collect()
+            }
+            _ => Vec::new(),
+        };
+        for raw in refs {
+            let Some(flat) = inner.flatten(std::slice::from_ref(raw), None, 0, &Through::default())
+            else {
+                unread.push(raw.text());
+                continue;
+            };
+            for flat in flat {
+                let Declared::NgModule { exports, .. } = &*flat.declared else { continue };
+                let name = |class: &ClassRef| inner.output_name(class, &file);
+                let scope = inner.exported_scope(&flat.class, exports);
+                let known: Option<Vec<_>> =
+                    scope.map(|items| items.iter().filter_map(|item| name(&item.class)).collect());
+                // In a file that loads this one, the module does not exist yet when this one runs.
+                let module =
+                    name(&flat.class).filter(|it| !inner.loads_back(&file, it, &flat.class.decl));
+                let (Some(module), Some(exports)) = (module, known) else {
+                    unread.push(flat.class.decl.name.clone());
+                    continue;
+                };
+                if !exports.is_empty() && !modules.iter().any(|known| known.module == module) {
+                    modules.push(ModuleExports { module, exports });
+                }
+            }
+        }
+        (modules, unread)
     }
 
     /// The scope ngtsc reads for a component of `compiled`: for a standalone one what its `imports`

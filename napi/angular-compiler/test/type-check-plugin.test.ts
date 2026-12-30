@@ -1757,7 +1757,7 @@ describe('dev server', () => {
 
   // The first check may be done before the next one would be, and has the change.
   describe('while a page loads', () => {
-    const checked = (project: TypeCheckProject) =>
+    const checked = (project: FakeProject) =>
       vi.waitFor(() => expect(project.checks()).toHaveLength(1), { timeout: 5000 })
 
     /** A server that has a request, which `answer` ends. */

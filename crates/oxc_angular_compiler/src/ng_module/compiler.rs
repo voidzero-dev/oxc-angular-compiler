@@ -61,10 +61,7 @@ pub fn compile_ng_module_from_metadata<'a>(
 
     // Add scope side effect if needed
     if metadata.should_set_scope_side_effect() {
-        if let Some(scope_stmt) = create_set_scope_side_effect(allocator, core_namespace, metadata)
-        {
-            statements.push(scope_stmt);
-        }
+        statements.extend(create_set_scope_side_effect(allocator, core_namespace, metadata, false));
     }
 
     // Add module ID registration if needed
@@ -241,18 +238,18 @@ fn create_define_ng_module_call<'a>(
 /// ```
 ///
 /// ngtsc guards the call with `(typeof ngJitMode === "undefined" || ngJitMode)`
-/// so production builds can drop it. That is safe for ngtsc only because it
-/// lists every component's dependencies statically. Oxc compiles one file at
-/// a time and resolves dependencies at runtime with `ɵɵgetComponentDepsFactory`,
-/// which reads the scope this call puts on ɵmod (and only this call registers
-/// the module with the deps tracker). The Vite plugin defines `ngJitMode` as
-/// `false` in production, so a guarded call would leave every component that
-/// is declared in, or imports, an Oxc-compiled NgModule without its directives
-/// and pipes. The call is therefore always made.
-fn create_set_scope_side_effect<'a>(
+/// so production builds can drop it. That is safe only when every component's
+/// dependencies are listed statically, as with `is_jit_only`. Otherwise Oxc
+/// resolves them at runtime with `ɵɵgetComponentDepsFactory`, which reads the
+/// scope this call puts on ɵmod (and only this call registers the module with
+/// the deps tracker). The Vite plugin defines `ngJitMode` as `false` in
+/// production, so a guarded call would leave every component that is declared
+/// in, or imports, an Oxc-compiled NgModule without its directives and pipes.
+pub(super) fn create_set_scope_side_effect<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
     metadata: &R3NgModuleMetadata<'a>,
+    is_jit_only: bool,
 ) -> Option<OutputStatement<'a>> {
     // Build the scope map. A list given as a raw expression (one Oxc could
     // not resolve statically) is emitted as written; the runtime flattens it.
@@ -315,8 +312,13 @@ fn create_set_scope_side_effect<'a>(
         &allocator,
     ));
 
+    let set_scope_call = if is_jit_only {
+        crate::class_metadata::guarded_expression(allocator, "ngJitMode", set_scope_call)
+    } else {
+        set_scope_call
+    };
+
     // Wrap in IIFE: (function() { setNgModuleScope(...); })()
-    // No ngJitMode guard; see the doc comment above.
     let params = Vec::new_in(&allocator);
     let mut body = Vec::new_in(&allocator);
     body.push(OutputStatement::Expression(Box::new_in(

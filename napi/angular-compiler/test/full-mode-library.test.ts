@@ -2,8 +2,9 @@
  * A library that ngtsc compiled in full mode (`ng build ui --configuration development`), at runtime.
  *
  * ngtsc sets the scope of an NgModule only if `ngJitMode` isn't `false`, as its components list what
- * they use. A component compiled by Oxc reads at runtime what the NgModules that it imports export,
- * so the linker keeps that in a build, and in what the dev server prebundles.
+ * they use, like those of an application that Oxc compiles in a build. In dev, these read at runtime
+ * what the NgModules that they import export, so the linker keeps that in what the dev server
+ * prebundles.
  */
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
@@ -116,8 +117,8 @@ describe('a library in full mode', () => {
     // `ngJitMode` is `false`, so nothing sets the scopes of the library.
     expect(output[0].code).not.toContain('ngJitMode')
     const { App, Old } = await load(join(root, 'dist/app.mjs'))
-    expect(directives(App)).toEqual(['App', 'Badge', 'Mark', 'Late'])
-    expect(directives(Old)).toEqual(['Badge', 'Mark', 'Old'])
+    expect(directives(App)).toEqual(['Badge', 'Mark', 'Late'])
+    expect(directives(Old)).toEqual(['Badge', 'Mark'])
     // An NgModule that nothing uses is still dropped, with its components.
     expect(output[0].code).not.toContain('nothing uses this')
   })
