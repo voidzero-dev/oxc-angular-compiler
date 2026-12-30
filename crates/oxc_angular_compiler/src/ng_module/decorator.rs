@@ -91,6 +91,9 @@ pub struct NgModuleMetadata<'a> {
     /// `module_with_providers`).
     pub contains_forward_decls: bool,
 
+    /// See [`R3NgModuleMetadata::reads_scope_later`](super::metadata::R3NgModuleMetadata::reads_scope_later).
+    pub reads_scope_later: bool,
+
     /// Constructor dependencies for factory generation.
     /// `None` means no constructor (use inherited factory).
     /// `Some(vec)` means constructor exists with these dependencies.
@@ -121,6 +124,7 @@ impl<'a> NgModuleMetadata<'a> {
             schemas: Vec::new_in(&allocator),
             id: None,
             contains_forward_decls: false,
+            reads_scope_later: false,
             deps: None,
         }
     }
@@ -143,7 +147,8 @@ impl<'a> NgModuleMetadata<'a> {
         let mut builder = R3NgModuleMetadataBuilder::new(allocator)
             .r#type(R3Reference::value_only(type_expr))
             .selector_scope_mode(R3SelectorScopeMode::SideEffect)
-            .contains_forward_decls(self.contains_forward_decls);
+            .contains_forward_decls(self.contains_forward_decls)
+            .reads_scope_later(self.reads_scope_later);
 
         if let Some(expr) = &self.declarations_scope_expr {
             builder = builder.declarations_expression(expr.clone_in(allocator));

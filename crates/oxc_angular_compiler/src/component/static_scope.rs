@@ -1,18 +1,27 @@
-//! The scope of a component whose partial declaration (`ɵɵngDeclareComponent`) lists its
-//! `dependencies`: what its template uses of the classes that `imports`, or the NgModule that
+//! The scope of a component whose definition or partial declaration (`ɵɵngDeclareComponent`) lists
+//! its `dependencies`: what its template uses of the classes that `imports`, or the NgModule that
 //! declares it, give it (`StandaloneComponentScopeReader`, `LocalModuleScopeRegistry` and the
 //! `resolve` of ngtsc's component `handler.ts`).
 //!
 //! Cross-file analysis reads it ([`ComponentScopes`]). Without, only the classes of the file are
 //! known, and any other entry of `imports` is listed as it is written.
+//!
+//! A definition only does with [`TransformOptions::static_dependencies`], and if all of the scope
+//! is known. Else the component finds its directives and pipes at run time.
+//!
+//! [`TransformOptions::static_dependencies`]: super::transform::TransformOptions
 
 use oxc_allocator::{Allocator, Vec as OxcVec};
-use oxc_diagnostics::OxcDiagnostic;
+use oxc_diagnostics::{OxcDiagnostic, Severity};
 use oxc_span::Span;
 use oxc_str::Ident;
 
+#[cfg(feature = "cross_file_elision")]
+use super::defer_resolver::Candidate;
 use super::defer_resolver::{CandidateUse, ClassUse, template_uses};
 use super::host_directive_errors::FileInfo;
+#[cfg(feature = "cross_file_elision")]
+use super::metadata::ScopeEntry;
 use super::metadata::{
     AngularVersion, ComponentMetadata, ComponentScope, ComponentScopes, DeclarationListEmitMode,
     DirectiveSelector, ImportRef, ImportedName, ScopeClass, ScopeKind, ScopedComponent,
@@ -25,7 +34,7 @@ use crate::diagnostics::{ErrorCode, FatalError, ng_error};
 use crate::pipeline::selector::CssSelector;
 
 /// See the [module docs](self).
-pub(super) struct PartialScope<'a> {
+pub(super) struct StaticScope<'a> {
     classes: std::vec::Vec<Listed<'a>>,
     /// Whether an entry of `imports` is a `forwardRef`: the list is a function then.
     has_forward_ref: bool,
@@ -56,21 +65,71 @@ impl Listed<'_> {
     /// What of a template uses it. `None` when it is listed whatever the template is: an NgModule,
     /// or when that is not known.
     fn class_use(&self) -> Option<CandidateUse> {
-        match self.class.kind.as_ref()? {
-            ScopeKind::Directive { selector: DirectiveSelector::Is(selector), .. } => {
-                Some(CandidateUse::Selectors(CssSelector::parse(selector)))
-            }
-            // No template uses it.
-            ScopeKind::Directive { selector: DirectiveSelector::Missing, .. } => {
-                Some(CandidateUse::Selectors(std::vec::Vec::new()))
-            }
-            ScopeKind::Pipe { name: Some(name) } => Some(CandidateUse::Pipe(name.clone())),
-            _ => None,
-        }
+        class_use(self.class.kind.as_ref()?)
     }
 }
 
-impl<'a> PartialScope<'a> {
+/// What of a template uses a class of this `kind`. `None` when any template may.
+fn class_use(kind: &ScopeKind) -> Option<CandidateUse> {
+    match kind {
+        ScopeKind::Directive { selector: DirectiveSelector::Is(selector), .. } => {
+            Some(CandidateUse::Selectors(CssSelector::parse(selector)))
+        }
+        // No template uses it.
+        ScopeKind::Directive { selector: DirectiveSelector::Missing, .. } => {
+            Some(CandidateUse::Selectors(std::vec::Vec::new()))
+        }
+        ScopeKind::Pipe { name: Some(name) } => Some(CandidateUse::Pipe(name.clone())),
+        _ => None,
+    }
+}
+
+/// The scope that an NgModule gives the components it declares, to find what the template of each
+/// uses.
+#[cfg(feature = "cross_file_elision")]
+pub(super) struct ModuleScope<'s> {
+    entries: &'s [ScopeEntry],
+    /// Of the entries that not any template may use, with their places.
+    places: std::vec::Vec<usize>,
+    candidates: std::vec::Vec<Candidate<'s>>,
+}
+
+#[cfg(feature = "cross_file_elision")]
+impl<'s> ModuleScope<'s> {
+    pub(super) fn new(entries: &'s [ScopeEntry]) -> Self {
+        let uses = entries.iter().enumerate().filter_map(|(place, entry)| {
+            // The name is not read.
+            Some((place, (Ident::from(""), class_use(&entry.kind)?)))
+        });
+        let (places, candidates) = uses.unzip();
+        Self { entries, places, candidates }
+    }
+
+    /// The entries that the template `nodes` use, or may use.
+    pub(super) fn used(&self, nodes: &[R3Node<'_>]) -> std::vec::Vec<&'s ScopeEntry> {
+        let mut is_used = vec![true; self.entries.len()];
+        for (place, uses) in self.places.iter().zip(template_uses(nodes, &self.candidates)) {
+            is_used[*place] = uses.eager || uses.deferred || uses.selectorless;
+        }
+        let mut used: std::vec::Vec<_> =
+            self.entries.iter().zip(is_used).filter_map(|(it, used)| used.then_some(it)).collect();
+        // A template gets the last pipe of a name.
+        let mut names = std::vec::Vec::new();
+        used.reverse();
+        used.retain(|entry| match &entry.kind {
+            ScopeKind::Pipe { name: Some(name) } => {
+                let is_last = !names.contains(&name);
+                names.push(name);
+                is_last
+            }
+            _ => true,
+        });
+        used.reverse();
+        used
+    }
+}
+
+impl<'a> StaticScope<'a> {
     /// The scope of the component `metadata`, without the component itself.
     pub(super) fn read(
         allocator: &'a Allocator,
@@ -83,12 +142,7 @@ impl<'a> PartialScope<'a> {
         if metadata.standalone && metadata.raw_imports.is_none() {
             return Self::of(allocator, ComponentScope::default());
         }
-        let component = ScopedComponent {
-            name: metadata.class_name.as_str(),
-            end: metadata.class_span.end,
-            standalone: metadata.standalone,
-            imports: &metadata.import_refs,
-        };
+        let component = ScopedComponent::of(metadata);
         let scope = match scopes {
             Some(scopes) => scopes.scope(component).unwrap_or_default(),
             None if metadata.standalone => written_scope(component, import_map),
@@ -107,6 +161,66 @@ impl<'a> PartialScope<'a> {
         }
         scope.keep_last_pipes(version);
         scope
+    }
+
+    /// [`Self::read`] for the definition of a component. An error when a part of the scope is not
+    /// known, or a class that the template `nodes` use has no name in the file: the warnings about
+    /// what the component will not find at run time.
+    pub(super) fn read_whole(
+        allocator: &'a Allocator,
+        metadata: &ComponentMetadata<'a>,
+        nodes: &[R3Node<'a>],
+        import_map: &ImportMap<'a>,
+        file: Option<FileInfo<'_, 'a>>,
+        namer: &mut Namer<'_, 'a>,
+    ) -> Result<Self, std::vec::Vec<OxcDiagnostic>> {
+        let is_declared = |scopes: &dyn ComponentScopes| {
+            metadata.standalone || scopes.scope(ScopedComponent::of(metadata)).is_some()
+        };
+        let Some(scopes) = namer.scopes.filter(|scopes| is_declared(*scopes)) else {
+            return Err(std::vec::Vec::new());
+        };
+        let scope = Self::read(allocator, metadata, Some(scopes), import_map, file, namer.version);
+        let is_known = |listed: &Listed<'_>| {
+            !matches!(&listed.class.kind, None | Some(ScopeKind::Pipe { name: None }))
+        };
+        let is_whole = scope.unread.is_empty()
+            && scope.unread_exports.is_empty()
+            && scope.classes.iter().all(is_known);
+        if !is_whole {
+            return Err(scope.warnings(metadata, false).collect());
+        }
+        let used = scope.used(nodes);
+        for listed in scope.classes.iter().zip(used).filter_map(|(it, used)| used.then_some(it)) {
+            namer.name(allocator, listed);
+        }
+        // An error of ngtsc's is one here too.
+        let is_named = namer.unnamed.iter().all(|it| it.severity == Severity::Error);
+        if is_named { Ok(scope) } else { Err(std::mem::take(&mut namer.unnamed)) }
+    }
+
+    /// Of each class, whether the template `nodes` use it, or that is not known.
+    fn used(&self, nodes: &[R3Node<'a>]) -> std::vec::Vec<bool> {
+        let uses = self.classes.iter().map(Listed::class_use);
+        let candidates: std::vec::Vec<_> = self
+            .classes
+            .iter()
+            .zip(uses.clone())
+            .filter_map(|(listed, class_use)| Some((listed.key, class_use?)))
+            .collect();
+        let mut found = template_uses(nodes, &candidates).into_iter();
+        uses.map(|class_use| {
+            class_use.is_none()
+                || found.next().is_some_and(|it| it.eager || it.deferred || it.selectorless)
+        })
+        .collect()
+    }
+
+    /// Whether the template `nodes` use a directive of the scope (`hasDirectiveDependencies`).
+    pub(super) fn uses_directives(&self, nodes: &[R3Node<'a>]) -> bool {
+        let is_directive =
+            |listed: &Listed<'_>| matches!(listed.class.kind, Some(ScopeKind::Directive { .. }));
+        self.classes.iter().zip(self.used(nodes)).any(|(it, used)| used && is_directive(it))
     }
 
     fn of(allocator: &'a Allocator, scope: ComponentScope) -> Self {
@@ -208,6 +322,7 @@ impl<'a> PartialScope<'a> {
             let Some(Named { dependency, is_later }) = namer.name(allocator, listed) else {
                 continue;
             };
+            is_forward |= namer.reads_later && dependency.is_forward_reference;
             if cycle.is_none()
                 && !metadata.standalone
                 && dependency.type_namespace.is_some()
@@ -225,11 +340,17 @@ impl<'a> PartialScope<'a> {
             dependencies.sort_by_key(|entry| matches!(entry.kind, TemplateDependencyKind::Pipe));
         }
         if let Some(listed) = cycle {
-            namer.unnamed.push(cycle_error(listed, metadata.class_span));
+            if namer.reads_later {
+                is_forward = true;
+            } else {
+                namer.unnamed.push(cycle_error(listed, metadata.class_span));
+            }
         }
-        if is_forward {
-            metadata.declaration_list_emit_mode = DeclarationListEmitMode::Closure;
-        }
+        metadata.declaration_list_emit_mode = if is_forward {
+            DeclarationListEmitMode::Closure
+        } else {
+            DeclarationListEmitMode::Direct
+        };
         dependencies
     }
 
@@ -259,11 +380,13 @@ impl<'a> PartialScope<'a> {
     }
 
     /// A warning for each entry of `imports` that could not be read, or whose exports could not
-    /// be: the linker takes the `dependencies` for classes, and the runtime skips an array or what
-    /// an NgModule exports.
+    /// be. In a partial declaration, the linker takes the `dependencies` for classes, and the
+    /// runtime skips an array or what an NgModule exports. In a definition, the runtime reads an
+    /// array, but the linker has left out what the NgModules of libraries export.
     pub(super) fn warnings<'s>(
         &'s self,
         metadata: &'s ComponentMetadata<'a>,
+        is_partial: bool,
     ) -> impl Iterator<Item = OxcDiagnostic> + 's {
         let warning = |name: &str, what: &str, help: &'static str| {
             OxcDiagnostic::warn(format!(
@@ -274,8 +397,13 @@ impl<'a> PartialScope<'a> {
             .with_label(metadata.class_span)
         };
         let entries = self.unread.iter().map(move |name| {
-            let help = "The partial declaration lists it as one directive. If it is an array or \
-                        an NgModule, the component will not find the directives and pipes in it.";
+            let help = if is_partial {
+                "The partial declaration lists it as one directive. If it is an array or an \
+                 NgModule, the component will not find the directives and pipes in it."
+            } else {
+                "If it has an NgModule of a library, the component will not find the directives \
+                 and pipes that this exports."
+            };
             warning(name, "is", help)
         });
         let modules = self.unread_exports.iter().map(move |name| {
@@ -314,6 +442,10 @@ pub(super) struct Namer<'n, 'a> {
     pub(super) version: Option<AngularVersion>,
     /// Where the class of the component ends.
     pub(super) class_end: u32,
+    /// Whether a function is enough for a class whose file loads this one: a definition reads it
+    /// when the component is first created. ngtsc has the file of the NgModule set the scope then
+    /// (`setComponentRemoteScope`).
+    pub(super) reads_later: bool,
 }
 
 struct Named<'a> {

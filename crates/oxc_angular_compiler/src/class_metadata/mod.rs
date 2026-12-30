@@ -24,6 +24,7 @@ pub use builders::{
     build_ctor_params_metadata, build_ctor_params_metadata_in, build_decorator_metadata_array,
     build_prop_decorators_metadata, build_prop_decorators_metadata_in,
 };
+pub(crate) use compiler::guarded_expression;
 pub use compiler::{
     compile_class_metadata, compile_component_class_metadata,
     compile_component_metadata_async_resolver, compile_deferred_dependency_import,

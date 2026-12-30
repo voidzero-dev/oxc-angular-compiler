@@ -385,6 +385,7 @@ fn clone_expression<'a>(
                     value: clone_expression(allocator, &entry.value, diagnostics),
                     quoted: entry.quoted,
                     is_spread: entry.is_spread,
+                    is_getter: entry.is_getter,
                     key_as_written: entry.key_as_written,
                     shorthand: entry.shorthand,
                     comments: entry.comments,

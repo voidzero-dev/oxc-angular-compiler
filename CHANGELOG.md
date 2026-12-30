@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Made production builds smaller: a component lists the directives and pipes that its template uses, as `ngc` writes them, so that the bundle does not have the others of an NgModule or of a list in `imports`. If your app compiles templates at run time that use NgModules, set `define: { ngJitMode: 'true' }`.
+- Dropped `async` functions that nothing uses from the bundles of apps with zone.js.
+- Started the first type check of the dev server after the page has loaded, so that `typeCheck` does not slow the page down.
+- Used `tsconfig.app.json` for `typeCheck` when `tsconfig.json` has only references. Before, this was an error.
+- Fixed builds with Sass that never ended when the project has another copy of Vite than the plugin.
+- Fixed `Cannot access 'X' before initialization` in the dev server for two files that import each other, such as a component and its NgModule, or a child that injects its parent and a parent with `@ViewChild(Child)`.
+
 ## 0.1.0 - 2026-12-30
 
 `^0.0.48` does not include this version. Set the range to `^0.1.0`. [Upgrading from 0.0.x](https://github.com/voidzero-dev/oxc-angular-compiler/blob/main/napi/angular-compiler/README.md#upgrading-from-00x) has the steps.

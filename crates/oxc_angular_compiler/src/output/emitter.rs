@@ -996,6 +996,9 @@ impl JsEmitter {
             } else if entry.is_shorthand() {
                 self.visit_expression(&entry.value, ctx);
             } else {
+                if entry.is_getter {
+                    ctx.print("get ");
+                }
                 ctx.mark_start(entry.key_span);
                 if entry.key_as_written {
                     ctx.print(&entry.key);
@@ -1009,8 +1012,11 @@ impl JsEmitter {
                     ctx.print(&key);
                 }
                 ctx.mark_end(entry.key_span);
-                ctx.print(":");
+                ctx.print(if entry.is_getter { "() { return " } else { ":" });
                 self.visit_expression(&entry.value, ctx);
+                if entry.is_getter {
+                    ctx.print("; }");
+                }
             }
             if let Some((_, after)) = &entry.comments {
                 ctx.print(after);

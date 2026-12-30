@@ -222,11 +222,13 @@ async function linkCode(
   angularVersion: AngularVersion | undefined,
   sourcemap: boolean,
   linkerJitMode: boolean,
+  omitNgModuleScope: boolean,
 ): Promise<{ code: string; map: string | null; linked: boolean; errors: LinkResult['errors'] }> {
   const result = await linkAngularPackage(code, id, {
     angularVersion,
     sourcemap,
     linkerJitMode,
+    omitNgModuleScope,
   })
   return {
     code: result.linked ? result.code : code,
@@ -273,6 +275,12 @@ export interface AngularLinkerPluginOptions {
    */
   jit?: boolean
   /**
+   * Whether the components of the application list the directives and pipes that they use. What the
+   * NgModules of libraries export is left out then, so that only what is used stays in the bundle.
+   * Asked for each file of a build. Default: false
+   */
+  staticDependencies?: () => boolean
+  /**
    * Packages to leave unlinked, in dev and in builds: see `linkerExclude` in
    * the `angular()` options. Default: none
    */
@@ -316,6 +324,7 @@ export function angularLinkerPlugin({
   thirdPartySourcemaps = false,
   partial = false,
   jit = false,
+  staticDependencies = () => false,
   exclude = [],
 }: AngularLinkerPluginOptions = {}): Plugin {
   // The `exclude` option, by path or package.json name, in dev and builds.
@@ -486,7 +495,14 @@ export function angularLinkerPlugin({
                       return
                     }
 
-                    const result = await linkCode(code, id, angularVersion, wantsMap(id), jit)
+                    const result = await linkCode(
+                      code,
+                      id,
+                      angularVersion,
+                      wantsMap(id),
+                      jit,
+                      staticDependencies(),
+                    )
 
                     const error = linkErrorMessage(result.errors)
                     if (error) this.error(error)
@@ -584,6 +600,7 @@ export function angularLinkerPlugin({
           angularVersion,
           wantsMap(id) && readsSourcemap(this),
           jit,
+          staticDependencies(),
         )
 
         const error = linkErrorMessage(result.errors)

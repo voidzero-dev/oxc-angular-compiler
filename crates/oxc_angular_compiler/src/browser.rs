@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 
 use oxc_allocator::{Allocator, CloneIn, GetAllocator, TakeIn, Vec as ArenaVec};
 use oxc_ast::ast::{
-    AssignmentTarget, ClassBody, ClassElement, Expression, IdentifierName, PropertyKey, Statement,
+    Argument, AssignmentTarget, CallExpression, ClassBody, ClassElement, Expression,
+    IdentifierName, ImportDeclarationSpecifier, Program, PropertyKey, Statement,
 };
 use oxc_ast::builder::AstBuilder;
 use oxc_ast_visit::{VisitMut, walk_mut};
@@ -16,6 +17,7 @@ use oxc_diagnostics::{OxcDiagnostic, Severity};
 use oxc_parser::Parser;
 use oxc_semantic::SemanticBuilder;
 use oxc_span::{SPAN, SourceType};
+use oxc_str::Ident;
 use oxc_syntax::operator::AssignmentOperator;
 use oxc_transformer::{
     CompilerAssumptions, DecoratorOptions, ES2017Options, ES2018Options, ES2026Options, EnvOptions,
@@ -126,6 +128,10 @@ pub fn transform_for_browser(
         };
     }
 
+    if options.downlevel_async {
+        PureAsyncFunctions::new(&program).visit_program(&mut program);
+    }
+
     let map_path = options.sourcemap.then(|| PathBuf::from(path));
     let codegen = print_program(allocator, &mut program, code, map_path, true);
     BrowserTransformResult {
@@ -210,6 +216,81 @@ impl<'a> VisitMut<'a> for SplitDecoratedStaticFields<'a> {
     }
 }
 
+/// Marks what makes a downleveled function as `/* @__PURE__ */`, so that a bundler can still drop the
+/// function when nothing uses it: the call of the helper, and the function around it that keeps the
+/// name and the parameters. The transform leaves out these marks, which Babel's has.
+struct PureAsyncFunctions<'a> {
+    /// The names that the helpers are imported under.
+    helpers: Vec<Ident<'a>>,
+}
+
+impl<'a> PureAsyncFunctions<'a> {
+    fn new(program: &Program<'a>) -> Self {
+        let mut helpers = Vec::new();
+        for statement in &program.body {
+            let Statement::ImportDeclaration(import) = statement else { continue };
+            if !import.source.value.as_str().is_some_and(|name| WRAPPERS.contains(&name)) {
+                continue;
+            }
+            for specifier in import.specifiers.iter().flatten() {
+                if let ImportDeclarationSpecifier::ImportDefaultSpecifier(name) = specifier {
+                    helpers.push(name.local.name);
+                }
+            }
+        }
+        Self { helpers }
+    }
+
+    /// `_asyncToGenerator(function* () { … })`.
+    fn is_wrapped(&self, expression: &Expression<'a>) -> bool {
+        matches!(expression, Expression::CallExpression(call) if self.calls_helper(call))
+    }
+
+    fn calls_helper(&self, call: &CallExpression<'a>) -> bool {
+        matches!(&call.callee, Expression::Identifier(id) if self.helpers.contains(&id.name))
+            && matches!(
+                call.arguments.as_slice(),
+                [Argument::FunctionExpression(function)] if function.generator
+            )
+    }
+
+    /// `function () { var _ref = <wrapped>; return function name(_x) { … }; }()`.
+    fn calls_named(&self, call: &CallExpression<'a>) -> bool {
+        let Expression::FunctionExpression(function) = call.callee.without_parentheses() else {
+            return false;
+        };
+        let Some(body) = &function.body else { return false };
+        let [Statement::VariableDeclaration(variable), Statement::ReturnStatement(result)] =
+            body.statements.as_slice()
+        else {
+            return false;
+        };
+        let [declarator] = variable.declarations.as_slice() else { return false };
+        call.arguments.is_empty()
+            && declarator.init.as_ref().is_some_and(|init| self.is_wrapped(init))
+            && matches!(&result.argument, Some(Expression::FunctionExpression(_)))
+    }
+}
+
+impl<'a> VisitMut<'a> for PureAsyncFunctions<'a> {
+    fn visit_program(&mut self, program: &mut Program<'a>) {
+        if !self.helpers.is_empty() {
+            walk_mut::walk_program(self, program);
+        }
+    }
+
+    fn visit_call_expression(&mut self, call: &mut CallExpression<'a>) {
+        call.pure |= self.calls_helper(call) || self.calls_named(call);
+        walk_mut::walk_call_expression(self, call);
+    }
+}
+
+/// The helpers that turn a generator function into another function.
+const WRAPPERS: [&str; 2] = [
+    "@oxc-project/runtime/helpers/asyncToGenerator",
+    "@oxc-project/runtime/helpers/wrapAsyncGenerator",
+];
+
 fn only_errors(diagnostics: Vec<OxcDiagnostic>) -> Vec<OxcDiagnostic> {
     diagnostics.into_iter().filter(|d| d.severity == Severity::Error).collect()
 }
@@ -239,6 +320,22 @@ mod tests {
         assert!(!out.contains("async function"), "{out}");
         assert!(!out.contains("for await"), "{out}");
         assert!(out.contains("@oxc-project/runtime/helpers/asyncToGenerator"), "{out}");
+    }
+
+    #[test]
+    fn unused_async_functions_can_be_dropped() {
+        let out = run(
+            "const a = async () => {};
+const b = async (x) => x;
+const c = { run: async function* named(x) { yield x; } };
+export const d = other(async () => {}, function () { var x = run(); return function () {}; }());",
+            "a.mjs",
+        );
+        // `a` and `b` get the function that keeps the name, and `c` too.
+        assert_eq!(out.matches("/* @__PURE__ */ function() {").count(), 3, "{out}");
+        assert_eq!(out.matches("/* @__PURE__ */ _asyncToGenerator(").count(), 3, "{out}");
+        assert_eq!(out.matches("/* @__PURE__ */ _wrapAsyncGenerator(").count(), 1, "{out}");
+        assert_eq!(out.matches("@__PURE__").count(), 7, "{out}");
     }
 
     #[test]

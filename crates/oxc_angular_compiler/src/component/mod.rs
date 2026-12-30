@@ -32,10 +32,10 @@ mod metadata;
 #[cfg(feature = "cross_file_elision")]
 pub mod metadata_reader;
 mod namespace_registry;
-mod partial_scope;
 mod scope_errors;
 pub(crate) mod signal_debug_name;
 mod source_locations;
+mod static_scope;
 pub use source_locations::cook_literal;
 mod transform;
 #[cfg(feature = "cross_file_elision")]

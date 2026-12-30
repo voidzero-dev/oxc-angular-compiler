@@ -3,10 +3,19 @@
  * until Vite ends it. It is installed here as a peer dependency of Vite.
  */
 import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { pathToFileURL } from 'node:url'
 
-import { build, createBuilder, createServer, type InlineConfig, type Plugin } from 'vite'
+import {
+  build,
+  createBuilder,
+  createServer,
+  type InlineConfig,
+  type Plugin,
+  type Rolldown,
+} from 'vite'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { angular } from '../vite-plugin/index.js'
@@ -17,13 +26,14 @@ let root: string
 // Whether a compiler ran while a module was compiled.
 let ranProcess: boolean
 
-const watchProcess: Plugin = {
+// Made for each build: each copy of Vite changes the hooks of a plugin once.
+const watchProcess = (): Plugin => ({
   name: 'watch-process',
   sharedDuringBuild: true,
   // The dev server has nothing to resolve packages from.
   resolveId: (id) => (/^@angular\/|^tslib$/.test(id) ? { id, external: true } : null),
   transform: { order: 'post', handler: () => void (ranProcess ||= hasProcess()) },
-}
+})
 
 beforeEach(() => {
   ranProcess = false
@@ -54,13 +64,24 @@ function config(): InlineConfig {
     logLevel: 'silent',
     plugins: [
       angular({ tsconfig: join(root, 'tsconfig.json'), workspaceRoot: root, zoneless: true }),
-      watchProcess,
+      watchProcess(),
     ],
     build: {
       write: false,
       rolldownOptions: { input: join(root, 'main.ts') },
     },
   }
+}
+
+/** The functions of another copy of Vite, by their name: a workspace can have two. */
+async function otherVite() {
+  const vite = dirname(createRequire(import.meta.url).resolve('vite/package.json'))
+  const file = join(vite, 'dist/node/chunks/node.js')
+  const other = Object.values<any>(await import(`${pathToFileURL(file).href}?other`))
+  const find = (name: string) => other.find((it) => typeof it === 'function' && it.name === name)
+  const found = { build: find('build'), createServer: find('createServer') }
+  expect(found.build).not.toBe(build)
+  return found as { build: typeof build; createServer: typeof createServer }
 }
 
 async function expectNoProcess() {
@@ -88,8 +109,17 @@ describe('the Sass compiler ends', () => {
     },
   )
 
-  it('with a dev server', async () => {
-    const server = await createServer({
+  it('with a build of another copy of Vite', async () => {
+    const other = await otherVite()
+    const { output } = (await other.build(config())) as Rolldown.RolldownOutput
+    expect(output[0].code).toContain('color:red')
+    expect(output[0].code).toContain('url("data:image/png;')
+    await expectNoProcess()
+  })
+
+  it.each(['this', 'another'])('with a dev server of %s copy of Vite', async (copy) => {
+    const vite = copy === 'this' ? { createServer } : await otherVite()
+    const server = await vite.createServer({
       ...config(),
       server: { middlewareMode: true, ws: false },
       optimizeDeps: { noDiscovery: true, include: [] },

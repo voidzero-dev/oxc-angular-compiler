@@ -1036,8 +1036,9 @@ export declare function linkAngularPackage(
  * which requires `@angular/compiler` at runtime.
  *
  * In a library that is compiled in full mode, it keeps what the NgModules
- * export. ngtsc sets that only if `ngJitMode` isn't `false`, and components
- * compiled by Oxc read it at runtime.
+ * export, unless `omitNgModuleScope` is set. ngtsc sets that only if
+ * `ngJitMode` isn't `false`, and components compiled by Oxc without
+ * `staticDependencies` read it at runtime.
  *
  * # Arguments
  *
@@ -1080,6 +1081,13 @@ export interface LinkOptions {
    * Default: false, which writes them as functions
    */
   linkerJitMode?: boolean
+  /**
+   * Leave out these lists, as Angular's linker does without `linkerJitMode`, so that a bundler
+   * can drop the directives and pipes that no template uses. Only for an application that is
+   * compiled with `staticDependencies`.
+   * Default: false
+   */
+  omitNgModuleScope?: boolean
   /**
    * What to do about a declaration that needs a newer Angular than
    * `angularVersion` (its `minVersion`): report an error and leave it
@@ -1650,6 +1658,20 @@ export interface TransformOptions {
    */
   resolveImportedValues?: boolean
   /**
+   * List the directives and pipes that a template uses in the definition of its component, as
+   * `ngc` and `ng build` do, so that a bundler can drop the others. The file of an NgModule sets
+   * those of the components that it declares in other files, and reads their templates from the
+   * disk: don't use this if you change templates before you compile them.
+   *
+   * Without it, the runtime finds them: all that `imports` names and the NgModules in it export
+   * stays in the bundle. A component still does with it when its `imports` can't be read, with
+   * a warning if it will miss something of a library.
+   *
+   * Only for full compilation without `hmr` and `jit`. Needs `resolveImportedValues`. The linker
+   * can have `omitNgModuleScope` then. Defaults to `false`.
+   */
+  staticDependencies?: boolean
+  /**
    * Base directory for module resolution.
    *
    * Used when `cross_file_elision` is enabled to resolve relative imports.
@@ -1690,6 +1712,20 @@ export interface TransformOptions {
    * Default: true — matches `ngc`, which always emits class metadata.
    */
   emitClassMetadata?: boolean
+  /**
+   * Have the runtime read the classes that `ɵsetClassMetadata()` and `ɵɵsetNgModuleScope()` name
+   * when it needs them. The arguments of the decorators are getters then
+   * (`get args() { return [...]; }`), and the lists of the scope functions.
+   *
+   * Set it when each file runs as a module of its own, as with a dev server, and when the
+   * runtime finds the directives and pipes of components (without `staticDependencies`). Else,
+   * two files that import each other can fail with `Cannot access 'X' before initialization`:
+   * a component and its NgModule, or a parent with `@ViewChild(Child)` and a child that injects
+   * it. `ngc` does not write it like this.
+   *
+   * No effect on partial compilation. Default: false
+   */
+  lazyClassReferences?: boolean
   /**
    * Minify final component styles before emitting them into `styles: [...]`.
    *

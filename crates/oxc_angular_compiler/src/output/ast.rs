@@ -519,6 +519,9 @@ pub struct LiteralMapEntry<'a> {
     pub quoted: bool,
     /// Whether it is a spread (`...value`).
     pub is_spread: bool,
+    /// Whether it is an accessor (`get key() { return value; }`), so that the value is made when
+    /// something reads it.
+    pub is_getter: bool,
     /// The key is source text, quotes included, printed as is. ngtsc copies an
     /// object from the source as written, so a quoted key with text outside ASCII
     /// (`'é-x'`) keeps its source form instead of being escaped.
@@ -542,6 +545,7 @@ impl<'a> LiteralMapEntry<'a> {
             value,
             quoted,
             is_spread: false,
+            is_getter: false,
             key_as_written: false,
             shorthand: false,
             comments: None,
@@ -1388,6 +1392,7 @@ impl<'a> OutputExpression<'a> {
                         value: entry.value.clone_in(allocator),
                         quoted: entry.quoted,
                         is_spread: entry.is_spread,
+                        is_getter: entry.is_getter,
                         key_as_written: entry.key_as_written,
                         shorthand: entry.shorthand,
                         comments: entry.comments,

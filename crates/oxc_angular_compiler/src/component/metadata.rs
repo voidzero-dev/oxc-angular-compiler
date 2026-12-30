@@ -2114,7 +2114,30 @@ pub struct ScopeEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModuleComponentScope {
     pub component: ImportedName,
-    pub entries: std::vec::Vec<ScopeEntry>,
+    /// The file that declares it, and its name there.
+    pub declaration: (String, String),
+    /// Whether its file loads that of the NgModule: the class may not exist yet when this one runs.
+    pub loads_back: bool,
+    /// The scope that all components of the NgModule have.
+    pub entries: std::rc::Rc<[ScopeEntry]>,
+}
+
+/// The scopes of the components that an NgModule declares.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeclaredScopes {
+    /// The components of its file, which have the scope in their own definition.
+    pub own: std::vec::Vec<String>,
+    /// Those of other files.
+    pub others: std::vec::Vec<ModuleComponentScope>,
+    /// Whether a bundler finds the classes of `others`.
+    pub is_whole: bool,
+}
+
+/// The directives and pipes that an NgModule exports, named for the compiled file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModuleExports {
+    pub module: ImportedName,
+    pub exports: std::vec::Vec<ImportedName>,
 }
 
 /// A class of the scope of a component: what ngtsc matches its template with.
@@ -2157,7 +2180,7 @@ pub struct ComponentScope {
     pub unread_exports: std::vec::Vec<String>,
 }
 
-/// What a partial declaration says of a class that a template uses.
+/// What a component says of a class that its template uses.
 #[derive(Debug, Default)]
 pub struct ScopeClassUse {
     /// `None` when the file can't import it.
@@ -2191,7 +2214,18 @@ pub struct ScopedComponent<'m, 'a> {
     pub imports: &'m [ImportRef<'a>],
 }
 
-/// Reads the scopes of the components of a file for their partial declarations.
+impl<'m, 'a> ScopedComponent<'m, 'a> {
+    pub fn of(metadata: &'m ComponentMetadata<'a>) -> Self {
+        Self {
+            name: metadata.class_name.as_str(),
+            end: metadata.class_span.end,
+            standalone: metadata.standalone,
+            imports: &metadata.import_refs,
+        }
+    }
+}
+
+/// Reads the scopes of the components of a file.
 pub trait ComponentScopes {
     /// The scope of `component`. `None` when it is not standalone and no NgModule of its file
     /// declares it, or the scope of that one can't be read.

@@ -10,6 +10,7 @@ const NO_JIT: LinkOptions = LinkOptions {
     angular_version: None,
     sourcemap: false,
     linker_jit_mode: false,
+    omit_ng_module_scope: false,
     unknown_declaration_version_handling:
         oxc_angular_compiler::linker::UnknownDeclarationVersionHandling::Error,
 };

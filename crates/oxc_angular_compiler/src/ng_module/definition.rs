@@ -37,7 +37,7 @@
 
 use oxc_allocator::{Allocator, Vec as OxcVec};
 
-use super::compiler::compile_ng_module;
+use super::compiler::{compile_ng_module, create_set_scope_side_effect};
 use super::decorator::NgModuleMetadata;
 use super::metadata::R3NgModuleMetadata;
 use crate::CompilationMode;
@@ -80,6 +80,10 @@ pub struct FullNgModuleDefinition<'a> {
 
     /// Additional side-effect statements (scope registration, module ID registration).
     pub statements: oxc_allocator::Vec<'a, OutputStatement<'a>>,
+
+    /// The scope registration that ngtsc writes, for JIT only. It takes the place of the one in
+    /// `statements` when the components list their dependencies.
+    pub jit_scope: Option<OutputStatement<'a>>,
 }
 
 /// Generate ɵmod definition for an NgModule.
@@ -238,6 +242,12 @@ pub fn generate_full_ng_module_definition<'a>(
                 fac_definition,
                 inj_definition,
                 statements: mod_result.statements,
+                jit_scope: create_set_scope_side_effect(
+                    allocator,
+                    core_namespace,
+                    &r3_metadata,
+                    true,
+                ),
             })
         }
         CompilationMode::Partial => {
@@ -273,6 +283,7 @@ pub fn generate_full_ng_module_definition<'a>(
                 fac_definition,
                 inj_definition,
                 statements: OxcVec::new_in(&allocator),
+                jit_scope: None,
             })
         }
     }

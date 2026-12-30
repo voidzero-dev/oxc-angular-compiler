@@ -109,21 +109,21 @@ section too.
 
 Mistakes in classes come up mostly in spec and story files. No option turns the errors off, except for NG2003.
 
-| Message                                                                                     | What to do                                                                                                                                                                                                                                 |
-| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| NG2001: `@Component is missing a template`                                                  | Add `template: ''`                                                                                                                                                                                                                         |
-| NG5002 for syntax that worked, such as `n++`                                                | Your Angular does not have it yet: `++` needs 22.3, `x => y` 21.2, `...` 21.1, `+=` 20.1, `**` 20.0, and a template literal 19.2. Update Angular, or write it in another way                                                               |
-| NG6007: `declared by more than one NgModule`                                                | Declare and export the class in one NgModule, and import that in the others. In a spec, see below                                                                                                                                          |
-| NG2010: `'imports' is only valid on a component that is standalone`                         | Remove `imports`: the NgModule of the component has them. Or remove `standalone: false`                                                                                                                                                    |
-| NG6008: `is standalone, and cannot be declared in an NgModule`                              | Move the class from `declarations` to `imports`                                                                                                                                                                                            |
-| NG2005, NG2006, NG2007: a class has no Angular decorator                                    | Add `@Injectable()` to a service, and `@Directive()` to a base class of components                                                                                                                                                         |
-| NG1010: a wrong value in a decorator (TS2345 in `oxc-ngc`)                                  | For example, write `@HostListener('click', ['$event'])`, not `'$event'`                                                                                                                                                                    |
-| `Failed to preprocess style`                                                                | Fix the Sass or Less. 0.0.x printed this too, but went on and shipped the source as CSS                                                                                                                                                    |
-| NG4002 to NG4005                                                                            | Fix `angularCompilerOptions` in the tsconfig. The message names the options                                                                                                                                                                |
-| NG2003: `No suitable injection token for parameter`                                         | The tsconfig has `strictInjectionParameters: true`, as `ng new` writes it, which 0.0.x ignored. Give the parameter a class as its type, or `@Inject(TOKEN)`. For services, `strictInjectionParameters: false` in `angular()` puts that off |
-| Warning: `tsconfig.json sets …, but the plugin's … option is …`                             | The option in the Vite config counts. Remove it there to use the value of the tsconfig, as `ng build` does                                                                                                                                 |
-| `requires Angular version … or newer`                                                       | See step 2. If you did that, update Angular, or use an older version of the library                                                                                                                                                        |
-| In the browser: `JIT compiler unavailable` or `needs to be compiled using the JIT compiler` | The app compiles templates at run time, and `platformBrowserDynamic()` no longer loads the compiler. Make `import '@angular/compiler'` the first line of `src/main.ts`                                                                     |
+| Message                                                                                     | What to do                                                                                                                                                                                                                                       |
+| ------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| NG2001: `@Component is missing a template`                                                  | Add `template: ''`                                                                                                                                                                                                                               |
+| NG5002 for syntax that worked, such as `n++`                                                | Your Angular does not have it yet: `++` needs 22.3, `x => y` 21.2, `...` 21.1, `+=` 20.1, `**` 20.0, and a template literal 19.2. Update Angular, or write it in another way                                                                     |
+| NG6007: `declared by more than one NgModule`                                                | Declare and export the class in one NgModule, and import that in the others. In a spec, see below                                                                                                                                                |
+| NG2010: `'imports' is only valid on a component that is standalone`                         | Remove `imports`: the NgModule of the component has them. Or remove `standalone: false`                                                                                                                                                          |
+| NG6008: `is standalone, and cannot be declared in an NgModule`                              | Move the class from `declarations` to `imports`                                                                                                                                                                                                  |
+| NG2005, NG2006, NG2007: a class has no Angular decorator                                    | Add `@Injectable()` to a service, and `@Directive()` to a base class of components                                                                                                                                                               |
+| NG1010: a wrong value in a decorator (TS2345 in `oxc-ngc`)                                  | For example, write `@HostListener('click', ['$event'])`, not `'$event'`                                                                                                                                                                          |
+| `Failed to preprocess style`                                                                | Fix the Sass or Less. 0.0.x printed this too, but went on and shipped the source as CSS                                                                                                                                                          |
+| NG4002 to NG4005                                                                            | Fix `angularCompilerOptions` in the tsconfig. The message names the options                                                                                                                                                                      |
+| NG2003: `No suitable injection token for parameter`                                         | The tsconfig has `strictInjectionParameters: true`, as `ng new` writes it, which 0.0.x ignored. Give the parameter a class as its type, or `@Inject(TOKEN)`. For services, `strictInjectionParameters: false` in `angular()` puts that off       |
+| Warning: `tsconfig.json sets …, but the plugin's … option is …`                             | The option in the Vite config counts. Remove it there to use the value of the tsconfig, as `ng build` does                                                                                                                                       |
+| `requires Angular version … or newer`                                                       | See step 2. If you did that, update Angular, or use an older version of the library                                                                                                                                                              |
+| In the browser: `JIT compiler unavailable` or `needs to be compiled using the JIT compiler` | The app compiles templates at run time, and `platformBrowserDynamic()` no longer loads the compiler. Make `import '@angular/compiler'` the first line of `src/main.ts`, and set `define: { ngJitMode: 'true' }` if these templates use NgModules |
 
 0.1.0 also uses the other `angularCompilerOptions` of the tsconfig, which 0.0.x ignored. Some change the output, such
 as `preserveWhitespaces`, `legacyOptionalChaining` and `enableI18nLegacyMessageIdFormat`: it is then the one of `ng build`.
@@ -292,7 +292,8 @@ If a build stops with `[lightningcss minify]`, the CSS has a mistake that the CL
 you can: `css: { lightningcss: { errorRecovery: true } }` makes it a warning, but the rule can lose more than the
 mistake then.
 
-An app with NgModules can get a third bigger, since all that an NgModule imports stays in it.
+If an app that compiles nothing at run time gets much bigger, look for warnings that begin with
+`Could not read what`: a component keeps all that its `imports` or its NgModule give it then.
 
 ### The options of `angular.json`
 
@@ -572,6 +573,10 @@ interface TransformOptions {
   compilationMode?: 'full' | 'partial'
   // ɵsetClassMetadata() for TestBed, guarded by `ngDevMode` (default: true)
   emitClassMetadata?: boolean
+  // Have the runtime read the classes in ɵsetClassMetadata() and ɵɵsetNgModuleScope() when it needs
+  // them, for files that import each other and run as modules of their own, as in a dev server
+  // (default: false, as ngc writes them)
+  lazyClassReferences?: boolean
 
   // i18n (note the capital N, as the N-API bindings generate it)
   i18NUseExternalIds?: boolean
@@ -655,6 +660,10 @@ interface TransformOptions {
   // Evaluate decorator metadata imported from other files (as ngtsc does), also
   // the constants and enums of a package's .d.ts files
   resolveImportedValues?: boolean
+  // List the directives and pipes that a template uses in its component, as ngc does, so that a
+  // bundler can drop the others. For full compilation without `hmr`, with `resolveImportedValues`
+  // (default: false, where the runtime finds them)
+  staticDependencies?: boolean
   baseDir?: string
   // Used where other files are read: `paths`, `baseUrl`, `customConditions`,
   // `lib`, and `emitDecoratorMetadata` for the classes of JIT mode and the
@@ -1323,8 +1332,9 @@ export default defineConfig({
 
 The plugin then reports what `oxc-ngc` reports for its `tsconfig`, so CI needs only one
 of the two. Only `inlineSources` without `sourceMap` is no error in the plugin, as with the
-Angular CLI. The tsconfig has to name the files of the app. The `tsconfig.json` that
-`ng new` makes names none, and the plugin has an error that says so. As with `ngc`, an
+Angular CLI. The tsconfig has to name the files of the app. If it names none and only has
+`references`, like the `tsconfig.json` that `ng new` makes, the plugin checks the
+`tsconfig.app.json` among them, and has an error if there is none. As with `ngc`, an
 error in the TypeScript hides those of the templates, and paths start at the directory of
 the tsconfig, which the first line of a report names.
 
@@ -1336,7 +1346,8 @@ In dev:
   such as a global stylesheet. The errors are printed again with the next edit of a file of
   the project. The overlay has them all the time.
 - Neither the page nor a hot update waits for the check. The page runs the new code in
-  spite of errors, where `ng serve` keeps the last code without one.
+  spite of errors, where `ng serve` keeps the last code without one. The first check starts
+  when the first page has loaded, or a second after the start without one.
 - The overlay lies behind the one that Vite has for compile errors. If you close it, it
   comes back with a reload and with an edit that changes the errors or their places.
   Vite's `server.hmr.overlay: false` turns off both overlays.
@@ -1519,7 +1530,7 @@ The Vite plugin consists of these sub-plugins (all named `@oxc-angular/...`):
 - **`vite-glob`** - Reloads the page in dev for a new or deleted file that the `import.meta.glob` of a component finds
 - **`vite-dts`** - Augments library `.d.ts` with Ivy type declarations (partial mode)
 - **`vite-file-replacements`** - Applies `fileReplacements`
-- **`vite-linker`** - Links partially compiled libraries, and keeps what the NgModules of fully compiled ones export
+- **`vite-linker`** - Links partially compiled libraries, and keeps what NgModules export where the runtime reads it
 - **`vite-jit`** - Serves the templates and styles of classes for JIT, `jit: true` ones too
 - **`vite-jit-compiler`** - Serves the runtime compiler in JIT mode
 - **`vite-server`** - Sets up server environments (SSR)
@@ -1564,7 +1575,18 @@ component, not with the `@defer` block that uses it.
 - View encapsulation modes
 - Change detection strategies
 
-In full mode the runtime reads `imports`, and it does not see the classes of a list
+In a build, a component lists the directives and pipes that its template uses, as `ngc` writes
+them. So the bundle has no others of an NgModule or a list. The file of an NgModule does this for
+the components that it declares, and reads their templates for it. If it can't, or if the template
+is not HTML, the component lists all that the NgModule gives it.
+
+If the compiler can't read an entry of `imports`, or what an NgModule in it exports, there is a
+warning, and the component finds its directives and pipes when it runs, as in dev. That is also so
+with the option `templateTransform`, in Storybook, which makes components in the browser, and if you
+set `ngJitMode` to `true` in `define`. Do that when the app compiles templates at run time: a build
+leaves out what NgModules export otherwise, as `ng build` does.
+
+In dev and in tests the runtime reads `imports`, and it does not see the classes of a list
 that has a `forwardRef` around it (`[forwardRef(() => [A, B])]`). The compiler writes
 code that resolves such a list first, also when another file exports it. It does not
 read the files of all names for this: it misses the list when it has a name like that of
@@ -1574,9 +1596,9 @@ name, but none for a default export, a list of a package, or one that gets the n
 another file. Write the `forwardRef` around each class
 (`[forwardRef(() => A), forwardRef(() => B)]`), or give the list another name: `shared`,
 `SHARED`, or one that ends in `Imports`, `Components`, `Directives`, `Pipes`, `Modules`
-or `Declarations`. Partial mode reads all names.
+or `Declarations`. Builds and partial mode read all names.
 
-The runtime also reads what the NgModules in `imports` export. The linker keeps that in
+The runtime then also reads what the NgModules in `imports` export. The linker keeps that in
 the files of a library that is compiled in full mode. It cannot if the library is
 compiled with `supportJitMode: false`, as its files don't have it, or if `linkerExclude`
 lists the library. The template then has none of the library's directives and pipes.

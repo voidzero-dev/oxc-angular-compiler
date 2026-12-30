@@ -182,6 +182,33 @@ export function readTsconfigState(tsconfigPath: string): TsconfigState {
   }
 }
 
+/**
+ * The tsconfig that lists the files of an app: the referenced `tsconfig.app.json` if `tsconfigPath`
+ * has no files itself, as the `tsconfig.json` of `ng new` and of Nx, else `tsconfigPath`.
+ */
+export function appProject(tsconfigPath: string): string {
+  const file = configFile(tsconfigPath)
+  const config = readJsonc(file)
+  if (!isObject(config) || !isEmpty(config.files) || !Array.isArray(config.references)) {
+    return tsconfigPath
+  }
+  const hasInclude =
+    config.include === undefined
+      ? [...tscExtendsCache(file, config).keys()].some((base) => {
+          const inherited = readJsonc(base)
+          return isObject(inherited) && inherited.include && !isEmpty(inherited.include)
+        })
+      : !isEmpty(config.include)
+  if (hasInclude) return tsconfigPath
+  const projects = config.references
+    .filter((it) => isObject(it) && typeof it.path === 'string')
+    .map((it) => configFile(resolve(dirname(file), it.path)))
+    .filter((it) => basename(it) === 'tsconfig.app.json' && isFile(it))
+  return projects.length === 1 ? projects[0]! : tsconfigPath
+}
+
+const isEmpty = (list: unknown) => Array.isArray(list) && list.length === 0
+
 /** The config that a project path stands for (`resolveConfigFileProjectName`). */
 function configFile(path: string): string {
   return path.endsWith('.json') ? path : join(path, 'tsconfig.json')

@@ -1513,9 +1513,12 @@ fn create_dependencies_array<'a>(
         OxcVec::with_capacity_in(metadata.declarations.len(), &allocator);
 
     for dep in &metadata.declarations {
-        let dep_expr = if let Some(ref source_module) = dep.source_module {
+        let namespace = match dep.source_module {
+            Some(source_module) => Some(namespace_registry.get_or_assign(&source_module)),
+            None => dep.type_namespace,
+        };
+        let dep_expr = if let Some(namespace) = namespace {
             // Imported dependency - use namespace.TypeName (e.g., i1.MyDirective)
-            let namespace = namespace_registry.get_or_assign(source_module);
             OutputExpression::ReadProp(Box::new_in(
                 ReadPropExpr {
                     receiver: Box::new_in(
