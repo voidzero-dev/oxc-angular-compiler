@@ -91,7 +91,7 @@
     "@types/node": "catalog:",
     "oxfmt": "catalog:",
     "rolldown": "^1.3.1",
-    "rolldown-plugin-dts": "^0.30.1",
+    "rolldown-plugin-dts": "^0.31.0",
     "rxjs": "catalog:",
     "sass": "^2.0.0",
     "typescript": "catalog:",
