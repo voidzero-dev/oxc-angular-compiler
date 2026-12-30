@@ -93,9 +93,10 @@ fails already, tell the user.
 npm i -D @oxc-angular/vite vite@^8
 ```
 
-With SCSS or Sass files add `sass@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants Sass 1,
-and `npm i -D sass` alone gives 2. With a theme of Angular Material take `sass-embedded@^1`: an edit of the global
-styles takes less than a second with it, and three with `sass`. If one of the two is there already, keep it.
+With SCSS or Sass files add `sass-embedded@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants
+Sass 1, and `npm i -D sass-embedded` alone gives 2. If the project already has `sass`, add it nevertheless: Vite takes
+`sass-embedded` when both are there, and the CSS is the same. Vite runs `sass` on its main thread, so with many SCSS
+files a build can take twice as long, and in dev an edit of a theme of Angular Material takes three seconds, not one.
 
 If npm stops with `ERESOLVE`, the packages of the CLI do not allow Vite 8 or, later, Vitest 5. Put
 `legacy-peer-deps=true` into `.npmrc` until they are gone (step 11).
@@ -258,7 +259,7 @@ There are more in the references: for stylesheets and the options of `angular.js
 | --- | --- |
 | `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | `angular()` in that config has no `tsconfig`, with which it reads `paths` and `baseUrl`. Or an entry of `paths` ends in `.d.ts`, with which it does not read them: write it without the extension, TypeScript still finds the file |
 | `Tsconfig not found` | `tsconfig` is relative to the working directory: `join(import.meta.dirname, 'tsconfig.app.json')` |
-| `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
+| `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass-embedded@^1` |
 | `[MISSING_EXPORT] "X" is not exported by …`, and `X` is an interface or a type | The tsconfig has `emitDecoratorMetadata`, and `X` is the type of a member that has a decorator of the project. Vite compiles each file alone, so it does not know that `X` is only a type. Set `emitDecoratorMetadata` to `false`: Angular does not need it. If other code reads `design:type` or `design:paramtypes`, write `import type { X }` instead |
 | `[lightningcss minify] …` fails the build | The CSS has a mistake that the CLI lets through. Show the user the place, and correct it if they agree: `Unexpected token BadUrl` wants quotes, `url("#{$icon}")`, which the CLI adds in imported files. `css: { lightningcss: { errorRecovery: true } }` makes it a warning, but the rule can lose more than the mistake, also what is right and stands before it. Compare it in the output |
 | `TS2571`, `TS2345`, `TS2322` or `TS2339` with `unknown` or `{}`, but `npx ngc -p tsconfig.app.json --noEmit` has no error | TypeScript 7 infers `unknown` for a generic class in `inject()`, `viewChild()`, `contentChildren()` and the like. Name the type: `inject<Config<any>>(Config)` |

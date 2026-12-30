@@ -205,10 +205,11 @@ next to Vite, and you can compare. [A coding agent](#with-a-coding-agent) can do
 
 ### A normal project
 
-1. Install the plugin and Vite. With SCSS files add `sass@^1`, which came with the CLI:
+1. Install the plugin and Vite. With SCSS files add `sass-embedded@^1`. `sass@^1` gives the same CSS, but Vite runs it
+   on its main thread: ThingsBoard, with more than 500 SCSS files, builds in 25 s with it and in 14 s with `sass-embedded`.
 
    ```bash
-   npm install -D @oxc-angular/vite vite@^8 sass@^1
+   npm install -D @oxc-angular/vite vite@^8 sass-embedded@^1
    ```
 
    If npm stops with `ERESOLVE`, put `legacy-peer-deps=true` into `.npmrc` until you remove the CLI's builder.
