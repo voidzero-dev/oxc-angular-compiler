@@ -176,6 +176,7 @@ async function transformComponent(plugin: Plugin, source: string, path: string) 
     { error() {}, warn() {}, addWatchFile() {} } as any,
     source,
     path,
+    {} as any,
   )
 }
 
@@ -806,6 +807,7 @@ describe('a Sass partial edited with liveReload off', () => {
           { error() {}, warn() {}, addWatchFile() {} } as any,
           source,
           component,
+          {} as any,
         )) as { code: string }
       ).code
     }

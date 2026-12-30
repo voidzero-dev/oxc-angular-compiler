@@ -10,8 +10,7 @@ publish = false
 autotests = false
 repository.workspace = true
 description = "Template type checking for the Oxc Angular compiler, on top of tsrs"
-# tsrs 7.1.0 declares 1.100; the rest of the workspace declares 1.90.
-rust-version = "1.100"
+rust-version.workspace = true
 
 [lints]
 workspace = true

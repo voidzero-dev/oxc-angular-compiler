@@ -29,7 +29,12 @@ async function messageId(options: PluginOptions): Promise<string | undefined> {
     },
     warn() {},
   }
-  const result = await plugin.transform.handler.call(context as any, SOURCE, 'app.component.ts')
+  const result = await plugin.transform.handler.call(
+    context as any,
+    SOURCE,
+    'app.component.ts',
+    {} as any,
+  )
   if (!result || typeof result !== 'object' || !('code' in result)) {
     throw new Error('Expected transform result with code')
   }

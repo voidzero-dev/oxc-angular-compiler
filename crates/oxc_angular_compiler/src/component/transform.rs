@@ -36,7 +36,7 @@ use super::class_errors::{
     run_time_error, standalone_import_errors,
 };
 #[cfg(feature = "cross_file_elision")]
-use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer};
+use super::cross_file_elision::{CompiledFile, CrossFileAnalyzer, ImportedKind};
 use super::decorator::{
     MissingResource, collect_angular_decorator_spans, component_errors, extract_component_metadata,
     find_component_decorator, resource_not_found_errors,
@@ -54,6 +54,8 @@ use super::deferred_imports::{
     DeferredFile, DeferredScope, DeferredUses, UseCheck, deferred_scope, eager_uses,
 };
 use super::definition::{const_value_to_expression, generate_component_definitions};
+#[cfg(feature = "cross_file_elision")]
+use super::forwarded_lists::unread_list_warnings;
 use super::hoist::{collect_hoist_edits, program_has_angular_decorated_class};
 use super::host_directive_errors::{FileInfo, host_directive_errors};
 use super::import_elision::{ImportElisionAnalyzer, import_elision_edits};
@@ -4071,10 +4073,8 @@ fn strip_typescript<'a>(
     let KeepConstEnumObjects { has_type_keys, has_tags, .. } = enums;
 
     if !use_define {
-        super::inherited_constructor::add_inherited_constructors(
-            &mut program,
-            oxc_ast::builder::AstBuilder::new(allocator),
-        );
+        let ast = oxc_ast::builder::AstBuilder::from_program(allocator, &program);
+        super::inherited_constructor::add_inherited_constructors(&mut program, ast);
     }
 
     // The transformer's enum lowering reads the member values that
@@ -4094,7 +4094,7 @@ fn strip_typescript<'a>(
     // member values again.
     let mut reads = ConstEnumReads {
         scoping: &scoping,
-        ast: oxc_ast::builder::AstBuilder::new(allocator),
+        ast: oxc_ast::builder::AstBuilder::from_program(allocator, &program),
         ambient: 0,
         changed: false,
     };
@@ -4108,7 +4108,7 @@ fn strip_typescript<'a>(
     let mut ambient_reads = super::ambient_enum_reads::InlineAmbientEnumReads::new(
         &program,
         &scoping,
-        oxc_ast::builder::AstBuilder::new(allocator),
+        oxc_ast::builder::AstBuilder::from_program(allocator, &program),
         imported_enum_reads,
     );
     let has_dropped_exports =
@@ -4120,23 +4120,19 @@ fn strip_typescript<'a>(
         scoping = build_scoping(&program);
     }
 
-    let ast = oxc_ast::builder::AstBuilder::new(allocator);
+    let ast = oxc_ast::builder::AstBuilder::from_program(allocator, &program);
     if super::merged_namespaces::read_through_namespaces(&mut program, &scoping, ast) {
         scoping = build_scoping(&program);
     }
 
-    // The transformer drops an import that only the computed key of a type names. TypeScript, for
-    // which that is a use as a value, keeps it.
+    // The transformer drops an import that only the computed key of a type names, or only a
+    // dropped decorator. TypeScript, for which that is a use as a value, keeps it. The transformer
+    // takes back the uses inside what it removes, so the import gets one of its own.
     let type_keys =
         has_type_keys.then(|| super::type_keys::imports_in_type_keys(&program, &scoping));
-    for (local, key) in type_keys.into_iter().flatten() {
-        if key.is_value && !is_valueless(local.as_str()) {
-            *scoping.get_reference_mut(key.reference).flags_mut() =
-                oxc_syntax::reference::ReferenceFlags::Read;
-        }
-    }
-    for name in imports_in_dropped_decorators {
-        if let Some(symbol) = scoping.get_root_binding(*name)
+    let keys = type_keys.into_iter().flatten().filter(|(_, key)| key.is_value);
+    for name in keys.map(|(name, _)| name).chain(imports_in_dropped_decorators.iter().copied()) {
+        if let Some(symbol) = scoping.get_root_binding(name)
             && !is_valueless(name.as_str())
         {
             let reference =
@@ -6402,6 +6398,24 @@ fn transform_angular_file_aot(
             &string_consts,
             &semantic,
             options.angular_version,
+        ));
+    }
+
+    // Partial mode reads the lists of any name.
+    #[cfg(feature = "cross_file_elision")]
+    if update.is_none()
+        && options.compilation_mode == crate::CompilationMode::Full
+        && let Some(analyzer) = &cross_file_analyzer
+    {
+        let has_class = |list: &crate::directive::Value<'_>| {
+            let standalone = options.implicit_standalone();
+            let classes = analyzer.imported_classes(Path::new(path), source, list, standalone);
+            classes.iter().any(|class| !matches!(class.kind, ImportedKind::Undecorated))
+        };
+        result.diagnostics.extend(unread_list_warnings(
+            &parser_ret.program,
+            &string_consts,
+            has_class,
         ));
     }
 

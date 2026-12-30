@@ -204,6 +204,23 @@ describe('url()', () => {
     expect(await update('app/c/a.ts@A')).toContain(urls[0])
   })
 
+  it('leads to a file of publicDir below the base', async () => {
+    const files = {
+      'app/a.ts': component("styleUrl: './a.css'"),
+      'app/a.css': '.a { background: url(/a.svg#id), url(/nope.svg), url("//cdn.test/a.svg") }',
+      'app/public/a.svg': '<svg/>',
+    }
+    const { code, load, edit, update } = await start(files, {}, { base: '/base/' })
+    const styles = await code('/a.ts')
+    for (const url of ['url(\\"/base/a.svg#id\\")', 'url(/nope.svg)', '//cdn.test/a.svg']) {
+      expect(styles).toContain(url)
+    }
+    expect(await load('/base/a.svg')).toBe('<svg/>')
+    await edit('app/a.css', '.a { top: 0; background: url(/a.svg) }')
+    expect(await update('app/a.ts@A')).toContain('url(\\"/base/a.svg\\")')
+    expect(await (await start(files)).code('/a.ts')).toContain('url(/a.svg#id)')
+  })
+
   // The dev server does not serve such a file.
   it('has the file when there is a `#` in its path', async () => {
     const { code } = await start({

@@ -77,6 +77,12 @@ fn a_key_of_a_type_keeps_its_import() {
         "export abstract class A { abstract [K](): void; }",
         "export abstract class A { abstract get [K](): string; }",
         "export abstract class A { abstract a: { [K]: string }; }",
+        "export abstract class A { abstract accessor [K]: string; }",
+        "export default abstract class { abstract [K]: string }",
+        "export namespace N { export abstract class A { abstract [K]: string } }",
+        "export class A { a = () => { abstract class B { abstract [K]: string } return B; } }",
+        "export class A { [K]?(): string; }",
+        "export class A { static [K]?(): string; }",
         "export function f(x: { [K]: string }) {}",
         "enum E { A = (null as any as { [K]: 1 }, 1) }",
         "export enum E { A = (null as any as { a: { [K](): 1 } }, 1) }",
@@ -115,6 +121,7 @@ fn a_declared_one_does_not() {
         "declare namespace N { enum E { A = (null as any as { [K]: 1 }, 1) } }",
         "export class A { declare [K]?: string }",
         "export class A { declare a: { [K]: string } }",
+        "export declare class A { [K]?(): string }",
     ];
     check("import { K } from './k';", &bodies, false);
 }

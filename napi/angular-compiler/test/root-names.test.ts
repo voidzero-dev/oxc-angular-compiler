@@ -21,6 +21,7 @@ import {
   createServer,
   normalizePath,
   resolveConfig,
+  type HmrContext,
   type HotPayload,
   type InlineConfig,
   type Rolldown,
@@ -468,12 +469,18 @@ import { WORD as LIB_WORD } from '../lib/word';`,
       // A change of branch can edit thousands.
       it('has the watcher list its files once for all edits that come together', async () => {
         const { server } = await startIn(project(files))
+        const { handleHotUpdate } = server.config.plugins.find(
+          ({ name }) => name === '@oxc-angular/vite',
+        ) as { handleHotUpdate: (context: Partial<HmrContext>) => Promise<unknown> }
         const getWatched = vi.spyOn(server.watcher, 'getWatched')
-        for (const directory of ['app', 'lib']) {
-          server.watcher.emit('change', join(server.config.root, '..', directory, 'child.ts'))
-        }
-        await vi.waitFor(() => expect(getWatched).toHaveBeenCalled())
-        await sleep(200)
+        // Not with events of the watcher: Vite has work to do for each one before it calls the hook,
+        // so two of them can also be apart.
+        const updates = ['app', 'lib'].map((directory) => {
+          const file = normalizePath(join(server.config.root, '..', directory, 'child.ts'))
+          return handleHotUpdate({ file, modules: [], server })
+        })
+        // Nothing to update, as the file is watched by its other name.
+        expect(await Promise.all(updates)).toEqual([[], []])
         expect(getWatched).toHaveBeenCalledTimes(1)
       })
 

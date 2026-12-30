@@ -183,6 +183,7 @@ async function transform(plugin: Plugin, source: string, path: string, context: 
     source,
     // Vite hands the plugin forward-slash module ids, also on Windows.
     normalizePath(path),
+    {} as any,
   )) as { code: string } | undefined
   return { code: result?.code ?? '', errors, warnings, watched }
 }

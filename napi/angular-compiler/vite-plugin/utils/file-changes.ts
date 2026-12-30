@@ -11,6 +11,12 @@ const WATCHER_THROTTLE_MS = 50
 /** How long to wait for what the watcher may still report. */
 const WATCHER_WAIT_MS = WATCHER_THROTTLE_MS + 10
 
+/** How often in a row a file is reported at once. */
+const MAX_REPORTS = 3
+
+/** The longest wait before it is reported after that: the page then shows the last text. */
+const MAX_REPORT_WAIT_MS = 1000
+
 /** An edit, the creation or the deletion of a file that Vite handed to the plugin. */
 interface FileChange {
   /** When the file was as it is in `state`, as `performance.now()`. Until then, `Infinity`. */
@@ -72,6 +78,8 @@ export class FileChanges {
   readonly #running = new Set<Compilation>()
   /** The last change of each file, until nothing can have missed it any more. */
   readonly #changes = new Map<string, FileChange>()
+  /** How often each file was reported in a row, and what reports it next. */
+  readonly #reports = new Map<string, { count: number; timer?: NodeJS.Timeout }>()
   /** The same for the creations: any file may be the missing one, so only the last one counts. */
   #creation: { at: number; missedBy: Set<string> } | undefined
   /** The files (normalized) that were not there for a component. None that was reported since. */
@@ -129,6 +137,8 @@ export class FileChanges {
       missedBy: new Set(),
     }
     this.#changes.set(file, change)
+    // This has what would be reported.
+    clearTimeout(this.#reports.get(file)?.timer)
     const stamp = stampOf(file)
     change.state = await stateOf(file, isText)
     change.at = performance.now()
@@ -296,8 +306,26 @@ export class FileChanges {
     change.isCompared = true
     // The watcher reported another one meanwhile.
     if (this.#changes.get(file) !== change) return
-    if (state === change.state || state === undefined) return
-    if (change.state !== undefined || change.missedBy.size > 0) server.watcher.emit('change', file)
+    if (state === change.state || state === undefined) {
+      this.#reports.delete(file)
+    } else if (change.state !== undefined || change.missedBy.size > 0) {
+      this.#report(file, server)
+    }
+  }
+
+  /**
+   * Another plugin may write the file for each report of it, with another text each time. The page
+   * would be reloaded without a pause, so each report in a row comes later than the one before. None
+   * is left out: a tool can also save a file that often.
+   */
+  #report(file: string, { watcher }: ViteDevServer): void {
+    const count = (this.#reports.get(file)?.count ?? 0) + 1
+    const report = () => void watcher.emit('change', file)
+    const wait = Math.min(WATCHER_WAIT_MS * 2 ** (count - MAX_REPORTS), MAX_REPORT_WAIT_MS)
+    const timer = count > MAX_REPORTS ? setTimeout(report, wait) : undefined
+    timer?.unref?.()
+    this.#reports.set(file, { count, timer })
+    if (!timer) report()
   }
 }
 

@@ -35,7 +35,6 @@ export function app(
     root: project,
     cacheDir: join(workspaceRoot, 'node_modules/.vite', name),
     resolve: {
-      tsconfigPaths: true,
       // Vitest reads no `module` field, which is all that the secondary entry points of ng-packagr have
       mainFields: process.env['VITEST'] ? ['module'] : undefined,
     },
@@ -43,7 +42,6 @@ export function app(
       angular({
         workspaceRoot,
         tsconfig: join(project, 'tsconfig.app.json'),
-        strictInjectionParameters: true,
         typeCheck: true,
         ...options,
       }),
@@ -123,12 +121,11 @@ const workspaceRoot = join(project, '../..')
 export default defineConfig({
   root: project,
   // `mainFields` as above, for a library that uses another one
-  resolve: { tsconfigPaths: true, mainFields: ['module'] },
+  resolve: { mainFields: ['module'] },
   plugins: [
     angular({
       workspaceRoot,
       tsconfig: join(project, 'tsconfig.spec.json'),
-      strictInjectionParameters: true,
     }),
   ],
   test: {
@@ -145,8 +142,8 @@ The script `test` checks the types of each project, and then runs all tests:
 
 ## Libraries used by an app
 
-- **From `dist/`**, as `paths` in the root `tsconfig.json` say after `ng generate library`: leave them, with
-  `resolve.tsconfigPaths: true`. Build the library first, as for `ng serve`. With
+- **From `dist/`**, as `paths` in the root `tsconfig.json` say after `ng generate library`: leave them. Build the library
+  first, as for `ng serve`. With
   `ng build kit --watch --configuration development` next to Vite, the page reloads after each build.
 - **From the sources**, for hot updates of a library: put `paths` to them into `tsconfig.app.json` and
   `tsconfig.spec.json` of the app, and not into the root `tsconfig.json`, which would break the build of libraries that
@@ -199,8 +196,8 @@ export default defineConfig({
   tsconfig: 'tsconfig.lib.json',
   platform: 'neutral',
   outDir: '../../dist/kit',
-  // An entry point imports the others by name, as with ng-packagr
-  deps: { neverBundle: [/^@acme\/kit(\/|$)/] },
+  // As with ng-packagr, neither the other entry points nor Angular and RxJS are bundled
+  deps: { neverBundle: [/^@acme\/kit(\/|$)/, /^@angular\//, /^rxjs(\/|$)/] },
   dts: true,
   sourcemap: true,
   copy: ['package.json', 'README.md', 'CHANGELOG.md', 'theme'],
@@ -208,7 +205,6 @@ export default defineConfig({
     angular({
       compilationMode: 'partial',
       inlineStylesExtension: 'scss',
-      strictInjectionParameters: true,
       typeCheck: true,
     }),
   ],
@@ -233,7 +229,12 @@ ng-packagr writes `exports` and finds the entry points by itself. Here you do th
    With `"type": "module"`, tsdown writes `index.js` and `index.d.ts`, and `paths` to `./dist/kit` still find them.
    Without it they are `index.mjs` and `index.d.mts`, and the app says `TS2307 Cannot find module`.
 
-2. In `tsconfig.lib.json`, `paths` for all entry points of the library:
+2. In the same file, name each package that the library imports in `peerDependencies` or `dependencies`.
+   `ng generate library` only names `@angular/core` and `@angular/common`, and tsdown bundles what is missing, which it
+   tells with `Detected dependencies in bundle`. With a second `@angular/router` or `@angular/forms`, an app fails
+   with NG0201.
+
+3. In `tsconfig.lib.json`, `paths` for all entry points of the library:
 
    ```json
    "paths": {
@@ -280,7 +281,7 @@ Nx itself was not tried, only its layout with Vite. **Tell the user that before 
 <!-- prettier-ignore -->
 | Symptom | Cause and fix |
 | --- | --- |
-| `Failed to resolve import "@acme/kit"`, or Sass: `Can't find stylesheet to import` | `paths` are not read: `resolve: { tsconfigPaths: true }` |
+| `Failed to resolve import "@acme/kit"`, or Sass: `Can't find stylesheet to import` | `paths` are not read: `angular()` in that config has no `tsconfig`, or an entry of `paths` ends in `.d.ts`. Write it without the extension |
 | `Failed to resolve import "@acme/kit/charts"`, only in Vitest | `mainFields`, see the function above |
 | `Tsconfig not found` | `tsconfig` has to be an absolute path |
 | tsdown: `TS2307 Cannot find module '@acme/kit'`, or `Could not read what '…' in '@Component.imports'` | `paths` in `tsconfig.lib.json` are missing, see above |

@@ -114,7 +114,8 @@ fn writes_no_empty_list() {
         ("{selector:'a',template:'',styleUrls:[],}", r#"{selector:"a",template:""}"#),
         ("{styles:[],template:'',styleUrls:[],styleUrl:S.a}", r#"{template:"",styleUrl:S.a}"#),
         ("{...S,styles:[''],styleUrls:['',``]}", "{...S}"),
-        ("{...S, // , a\n styles:[] /* , b */, // c\n styleUrls:[], /* d */}", "{...S}"),
+        // The comment at the end belongs to the object, not to a removed property.
+        ("{...S, // , a\n styles:[] /* , b */, // c\n styleUrls:[], /* d */}", "{...S/*d*/}"),
         ("{styleUrls:[]}", "{}"),
         ("{ /* a */ styles:[], styleUrls:[], }", "{}"),
         ("{templateUrl:''}", r#"{templateUrl:""}"#),

@@ -11,7 +11,15 @@
  * HMR updates for global stylesheets and prevented PostCSS/Tailwind from
  * processing changes.
  */
-import { mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  renameSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -219,6 +227,7 @@ async function transformComponent(plugin: Plugin, id = componentPath) {
     } as any,
     COMPONENT_SOURCE,
     id,
+    {} as any,
   )
   return watched
 }
@@ -357,6 +366,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       originalSource,
       multiComponentPath,
+      {} as any,
     )
 
     // Edit only FirstComponent's template: the rest of the file is as it was,
@@ -401,6 +411,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiComponentPath,
+      {} as any,
     )
 
     // Trigger a hot update so both components are queued in pendingHmrUpdates.
@@ -444,6 +455,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       scopedPath,
+      {} as any,
     )
 
     writeFileSync(scopedPath, source.replace('<p>S</p>', '<p>S!</p>'))
@@ -478,6 +490,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       percentPath,
+      {} as any,
     )
 
     writeFileSync(percentPath, source.replace('<p>P</p>', '<p>P!</p>'))
@@ -514,6 +527,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiStylesPath,
+      {} as any,
     )
 
     // Edit only YComponent's styles.
@@ -559,6 +573,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiUrlPath,
+      {} as any,
     )
 
     // Edit just first.component.html, which only FirstComponent has.
@@ -597,6 +612,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       originalSource,
       stalePath,
+      {} as any,
     )
 
     // Trigger an HMR-eligible edit so a pending entry is queued for both
@@ -618,6 +634,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       reducedSource,
       stalePath,
+      {} as any,
     )
 
     const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
@@ -654,6 +671,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       originalSource,
       stalePath,
+      {} as any,
     )
 
     writeFileSync(stalePath, originalSource.replace('<keep/>', '<keep-edited/>'))
@@ -670,6 +688,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       reducedSource,
       stalePath,
+      {} as any,
     )
 
     const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
@@ -701,6 +720,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       multiReloadPath,
+      {} as any,
     )
 
     // Change a class member, NOT the template/styles. The stripped form will
@@ -778,6 +798,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       mixedPath,
+      {} as any,
     )
 
     writeFileSync(mixedPath, source.replace('<div>Widget</div>', '<div>Widget Edited</div>'))
@@ -822,6 +843,7 @@ describe('pendingHmrUpdates race condition', () => {
         { error() {}, warn() {}, addWatchFile() {} } as any,
         source,
         path,
+        {} as any,
       )
 
       writeFileSync(
@@ -866,6 +888,7 @@ describe('pendingHmrUpdates race condition', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
 
     writeFileSync(path, source.replace(edited, '<div>Edited</div>'))
@@ -890,7 +913,7 @@ describe('pendingHmrUpdates race condition', () => {
     const mockServer = await setupPluginWithServer(plugin)
     await transformComponent(plugin)
 
-    writeFileSync(templatePath, '<h1>Hello!</h1>')
+    writeFileSync(templatePath, '<h1>Hello!</h2>')
     const componentHtmlFile = normalizePath(templatePath)
     const ctx = createMockHmrContext(componentHtmlFile, [{ id: componentHtmlFile }], mockServer)
     await callHandleHotUpdate(plugin, ctx)
@@ -904,19 +927,45 @@ describe('pendingHmrUpdates race condition', () => {
     const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
     expect(middleware, 'expected middleware to be registered').toBeDefined()
 
-    // Rename the component .ts file so readFile(resolvedId) throws ENOENT,
-    // guaranteeing the catch path fires without corrupting templatePath.
+    try {
+      const errorBody = await invokeAngularMiddleware(middleware, componentId)
+      expect(expectFailedUpdate(mockServer, errorBody).message).toContain('NG5002')
+
+      // The pending entry must have been consumed: without another event, the next request
+      // compiles nothing, although that would give an update now.
+      writeFileSync(templatePath, '<h1>Hello!</h1>')
+      expect(await invokeAngularMiddleware(middleware, componentId)).toBe('')
+    } finally {
+      writeFileSync(templatePath, '<h1>Hello</h1>')
+    }
+  })
+
+  it('keeps the pending entry and shows no error while the component is gone', async () => {
+    const plugin = getAngularPlugin()
+    const mockServer = await setupPluginWithServer(plugin)
+    await transformComponent(plugin)
+
+    writeFileSync(templatePath, '<h1>Hello!</h1>')
+    const componentHtmlFile = normalizePath(templatePath)
+    await callHandleHotUpdate(
+      plugin,
+      createMockHmrContext(componentHtmlFile, [{ id: componentHtmlFile }], mockServer),
+    )
+    const updateMsg = mockServer._wsMessages.find(
+      (m: any) => m.event === 'angular:component-update',
+    )
+    const componentId = decodeURIComponent(updateMsg.data.id)
+    const middleware = (mockServer.middlewares.use as ReturnType<typeof vi.fn>).mock.calls[0]?.[0]
+
     const hiddenPath = componentPath + '.hidden'
     renameSync(componentPath, hiddenPath)
     try {
-      const errorBody = await invokeAngularMiddleware(middleware, componentId)
-      expect(expectFailedUpdate(mockServer, errorBody).message).toContain('ENOENT')
-
-      // Pending entry must have been consumed — subsequent request returns ''
-      const afterErrorBody = await invokeAngularMiddleware(middleware, componentId)
-      expect(afterErrorBody, 'expected pending entry to be consumed after error').toBe('')
-    } finally {
+      expect(await invokeAngularMiddleware(middleware, componentId)).toBe('')
+      expect(mockServer._wsMessages).not.toContainEqual(expect.objectContaining({ type: 'error' }))
       renameSync(hiddenPath, componentPath)
+      expect(await invokeAngularMiddleware(middleware, componentId)).toContain('Hello!')
+    } finally {
+      if (existsSync(hiddenPath)) renameSync(hiddenPath, componentPath)
       writeFileSync(templatePath, '<h1>Hello</h1>')
     }
   })
@@ -1167,6 +1216,7 @@ describe('handleHotUpdate for a templateUrl shared across component files - Issu
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
   }
 
@@ -1400,6 +1450,7 @@ describe('handleHotUpdate for a resource used in two decorator roles - Issue #45
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
   }
 
@@ -1582,6 +1633,7 @@ describe('@ng/component endpoint resolves the template per class', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )
   }
 
@@ -1867,6 +1919,7 @@ describe('@ng/component endpoint resolves the styles per class', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       path,
+      {} as any,
     )) as { code: string } | undefined
   }
 
@@ -3928,6 +3981,7 @@ describe('a template edited while its component fails to compile', () => {
         { error() {}, warn() {}, addWatchFile() {} } as any,
         code,
         component,
+        {} as any,
       )) as { code: string } | undefined
     }
 
@@ -3977,6 +4031,7 @@ describe('a component without HMR code', () => {
       { error() {}, warn() {}, addWatchFile() {} } as any,
       source,
       component,
+      {} as any,
     )) as { code: string }
     expect(code).toContain('Beside_HmrLoad')
     expect(code).not.toContain('InNamespace_HmrLoad')

@@ -726,6 +726,20 @@ describe('a file that is created or deleted', () => {
     }
   })
 
+  // As when another branch is checked out.
+  it('is no error in an update of a component that is gone, which comes later if it is back', async () => {
+    const files = { 'a.ts': component("templateUrl: './a.html'"), 'a.html': 'text-1' }
+    const { code, edit, names, path, update } = await start(files)
+    await code('/a.ts')
+    unlinkSync(path('a.ts'))
+    expect(await edit('a.html', 'text-2')).toContain(UPDATE)
+    expect(await update('a.ts@A')).toBe('')
+    expect(names()).not.toContain('error')
+    // The watcher reports it as edited if it is created again within 100 ms.
+    expect(await edit('a.ts', files['a.ts'])).toContain(UPDATE)
+    expect(await update('a.ts@A')).toContain('text-2')
+  })
+
   it.each([
     ['a template', "templateUrl: './b.html'", 'b.html', 'text-1'],
     ['a stylesheet', "template: '', styleUrl: './b.scss'", 'b.scss', '.text-1 { top: 0 }'],

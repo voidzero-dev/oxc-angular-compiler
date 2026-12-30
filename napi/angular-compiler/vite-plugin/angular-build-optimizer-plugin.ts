@@ -5,6 +5,7 @@ import { optimizeAngularPackage } from '#binding'
 import { createFilter, type Plugin } from 'vite'
 
 import { isServerEnvironment } from './angular-server-plugin.js'
+import { definedByUser } from './utils/angular-defines.js'
 import { readPackageJson } from './utils/package-json.js'
 import { readsSourcemap } from './utils/sourcemap.js'
 
@@ -98,7 +99,8 @@ const OPTIMIZER_FILTER: object = [
  * Build optimizer plugin for Angular production builds.
  *
  * This plugin:
- * 1. Sets up Angular-specific build defines (ngDevMode, ngJitMode, etc.)
+ * 1. Sets up Angular-specific build defines (ngDevMode, ngJitMode, etc.), unless the config of the
+ *    user has them
  * 2. Applies the Angular build optimizer to every script that has something for it: the
  *    application's compiled code, its libraries and the `@angular/*` packages. Not with `jit`,
  *    which needs the metadata the optimizer removes (the CLI's `advancedOptimizations` need
@@ -121,6 +123,10 @@ export function buildOptimizerPlugin({
   thirdPartySourcemaps: boolean
 }): Plugin {
   let isProd = false
+  // What the hook `config` added to the defines.
+  let ownDefines: string[] = []
+  // The environments whose `ngServerMode` is not from the user.
+  const ownServerMode = new Set<string>()
   const hasSideEffects = createSideEffectsResolver()
 
   return {
@@ -130,19 +136,17 @@ export function buildOptimizerPlugin({
       isProd = userConfig.mode === 'production' || process.env['NODE_ENV'] === 'production'
 
       if (isProd) {
+        const defines = {
+          ngJitMode: jit ? 'true' : 'false',
+          ngI18nClosureMode: 'false',
+          ngDevMode: 'false',
+        }
+        const byUser = definedByUser(userConfig)
+        ownDefines = Object.keys(defines).filter((name) => !(name in byUser))
+        const { oxc } = userConfig
         return {
-          define: {
-            ngJitMode: jit ? 'true' : 'false',
-            ngI18nClosureMode: 'false',
-            ngDevMode: 'false',
-          },
-          oxc: {
-            define: {
-              ngDevMode: 'false',
-              ngJitMode: jit ? 'true' : 'false',
-              ngI18nClosureMode: 'false',
-            },
-          },
+          define: { ...defines, ...byUser },
+          oxc: { define: { ...defines, ...definedByUser(userConfig, (oxc || {}).define) } },
         }
       }
 
@@ -155,9 +159,24 @@ export function buildOptimizerPlugin({
     // browser bundle `false`.
     configEnvironment(name, config) {
       if (isProd && !isServerEnvironment(name, config)) {
+        if (config.define?.ngServerMode === undefined) ownServerMode.add(name)
         return { define: { ngServerMode: 'false' } }
       }
       return undefined
+    },
+    // Until here, `NODE_ENV` is `production` in each build that sets none. Then Vite reads the
+    // `NODE_ENV=development` of an `.env` file, for a build with a mode such as `development`.
+    configResolved(config) {
+      if (!isProd || config.mode === 'production' || config.isProduction !== false) return
+      isProd = false
+      const environments = Object.entries(config.environments)
+      const places = [config, config.oxc || {}, ...environments.map(([, it]) => it)]
+      for (const { define } of places) {
+        for (const name of ownDefines) delete define?.[name]
+      }
+      for (const [name, { define }] of environments) {
+        if (ownServerMode.has(name)) delete define?.ngServerMode
+      }
     },
     transform: {
       filter: OPTIMIZER_FILTER,

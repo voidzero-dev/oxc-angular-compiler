@@ -47,6 +47,60 @@ function isBefore(
 }
 
 /**
+ * The options that `angular()` has too and that change what a class is compiled to, with what the
+ * plugin takes for one that is not set.
+ */
+const OUTPUT_OPTIONS = {
+  preserveWhitespaces: false,
+  // ngtsc has `true`, but the tsconfig of `ng new` says `false`.
+  enableI18nLegacyMessageIdFormat: false,
+  i18nPreserveWhitespaceForLegacyExtraction: true,
+  i18nNormalizeLineEndingsInICUs: false,
+  onlyExplicitDeferDependencyImports: false,
+  forbidOrphanComponents: false,
+  strictInjectionParameters: false,
+  strictStandalone: false,
+  compileNonExportedClasses: true,
+  enableTemplateSourceLocations: false,
+  // The compiler decides, by the version of Angular.
+  legacyOptionalChaining: undefined,
+} satisfies Record<string, boolean | undefined>
+type OutputOption = keyof typeof OUTPUT_OPTIONS
+export type OutputOptions = { [option in OutputOption]?: boolean }
+
+const OPTION_NAMES = Object.keys(OUTPUT_OPTIONS) as OutputOption[]
+
+/** The Angular that added an option after 19.0. An older one ignores it in the tsconfig. */
+const OPTION_SINCE: { [option in OutputOption]?: [major: number, minor: number] } = {
+  enableTemplateSourceLocations: [22, 1],
+  legacyOptionalChaining: [22, 0],
+}
+
+/** Those of the output that the `angularCompilerOptions` set for ngtsc of the Angular `version`. */
+export function tsconfigOutputOptions(
+  options: AngularCompilerOptions,
+  version: AngularVersion | undefined,
+): OutputOptions {
+  const found: OutputOptions = {}
+  for (const name of OPTION_NAMES) {
+    const value = options[name]
+    if (typeof value === 'boolean' && !isBefore(version, OPTION_SINCE[name] ?? [0, 0])) {
+      found[name] = value
+    }
+  }
+  return found
+}
+
+/** What to compile with: the options of `angular()`, else those of the tsconfig, else the defaults. */
+export function outputOptions(own: OutputOptions, fromTsconfig: OutputOptions = {}): OutputOptions {
+  const used: OutputOptions = {}
+  for (const name of OPTION_NAMES) {
+    used[name] = own[name] ?? fromTsconfig[name] ?? OUTPUT_OPTIONS[name]
+  }
+  return used
+}
+
+/**
  * The errors ngtsc reports for `options` (`verifyCompatibleTypeCheckOptions` and
  * `makeCompilation` in `compiler-cli/src/ngtsc/core/src/compiler.ts`). `version` is the Angular
  * version of the project, the latest without one.

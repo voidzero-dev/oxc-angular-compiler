@@ -16,7 +16,14 @@ import { dirname, join } from 'node:path'
 import { stripVTControlCharacters } from 'node:util'
 import { runInThisContext } from 'node:vm'
 
-import { build, normalizePath, type InlineConfig, type Plugin, type Rolldown } from 'vite'
+import {
+  build,
+  createLogger,
+  normalizePath,
+  type InlineConfig,
+  type Plugin,
+  type Rolldown,
+} from 'vite'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
@@ -81,7 +88,9 @@ function evaluatedStyles(code: string): string[] {
     {},
     { has: () => true, get: (_, name) => (typeof name === 'string' ? '<asset>' : undefined) },
   )
-  return new Function('imports', `with (imports) { return ${styles} }`)(imports) as string[]
+  const values = new Function('imports', `with (imports) { return ${styles} }`)(imports) as string[]
+  // Since Vite 8.4, the bundler can put the URL of an asset right into the text.
+  return values.map((css) => css.replace(/\/assets\/[\w-]+\.\w+/g, '<asset>'))
 }
 
 /** Starts `vite build --watch` in `root`. */
@@ -165,6 +174,79 @@ ${component("styleUrl: './a.css', encapsulation: ViewEncapsulation.None")}`,
       '@media (max-width:600px){.a[_ngcontent-%COMP%]{color:#00000080;inset:0}}.b[_ngcontent-%COMP%]{height:100vh;height:100dvh}.c[_ngcontent-%COMP%] .d[_ngcontent-%COMP%]{color:red;-webkit-user-select:none;user-select:none}',
     ])
   })
+})
+
+// The Angular CLI never rewrites it. What Lightning CSS writes instead for older browsers does not
+// follow a dark mode that the app switches on, and is no colour without a `color-scheme` next to it.
+describe('component styles: light-dark()', () => {
+  const css = `@media (width <= 600px) { .a { inset: 0; color: light-dark(red, blue) } }
+.b { user-select: none; .c { border: 1px solid light-dark(#aaa, #555) } }
+`
+
+  /** The styles of a component and of the app, which are the same, and the code. */
+  async function buildStyles(
+    options: PluginOptions,
+    { css: cssOptions, build = {} }: Pick<InlineConfig, 'css' | 'build'> = {},
+  ) {
+    const root = createProject({
+      'main.ts': `import './global.css';
+import { ViewEncapsulation } from '@angular/core';
+${component("styleUrl: './a.css', encapsulation: ViewEncapsulation.None")}`,
+      'a.css': css,
+      'global.css': css,
+    })
+    const inline = config(root, options)
+    const output = await buildOutput({
+      ...inline,
+      css: cssOptions,
+      build: { ...inline.build, ...build },
+    })
+    const global = output.find((file) => file.fileName.endsWith('.css')) as Rolldown.OutputAsset
+    const { code } = output.find((file) => file.type === 'chunk')!
+    return { global: String(global.source).trim(), code }
+  }
+
+  it.each<[PluginOptions, InlineConfig['css']]>([
+    [{}, undefined],
+    [{ jit: true }, undefined],
+    [{ compilationMode: 'partial' }, undefined],
+    [{}, { transformer: 'lightningcss' }],
+  ])('stays, and other syntax is lowered, with %j and css: %j', async (options, cssOptions) => {
+    const kept = await buildStyles(options, { css: cssOptions })
+    // The browsers of Vite's default `build.cssTarget`
+    const colors = '{color:light-dark(red,#00f);inset:0}'
+    expect(kept.global).toBe(
+      `@media (width<=600px){.a${colors}}.b{-webkit-user-select:none;user-select:none}.b .c{border:1px solid light-dark(#aaa,#555)}`,
+    )
+    expect(kept.code).toContain(kept.global)
+
+    const old = await buildStyles(options, { css: cssOptions, build: { cssTarget: 'safari14' } })
+    expect(old.global).toContain('@media (max-width:600px){.a{color:light-dark(red,#00f);top:0;')
+    expect(old.code).toContain(old.global)
+  })
+
+  // `Features` of Lightning CSS
+  const [NESTING, MEDIA_RANGE, LIGHT_DARK] = [1, 1 << 7, 1 << 20]
+
+  it.each<[string, { include?: number; exclude?: number }, string[], string[]]>([
+    ['safari14', { exclude: 0 }, ['--lightningcss-dark', '.b .c{'], ['light-dark(']],
+    ['safari14', { exclude: NESTING }, ['--lightningcss-dark', '& .c{'], ['light-dark(']],
+    ['esnext', { include: MEDIA_RANGE }, ['(max-width:600px)', 'light-dark(', 'inset:0'], []],
+    ['esnext', { include: LIGHT_DARK }, ['--lightningcss-dark', '(width<=600px)'], ['light-dark(']],
+  ])(
+    'follows css.lightningcss of the user, cssTarget: %s, options: %j',
+    async (cssTarget, lightningcss, found, missing) => {
+      for (const options of [{}, { jit: true }, { compilationMode: 'partial' }] as const) {
+        const { global, code } = await buildStyles(options, {
+          css: { lightningcss },
+          build: { cssTarget },
+        })
+        for (const text of found) expect(global).toContain(text)
+        for (const text of missing) expect(global).not.toContain(text)
+        expect(code).toContain(global)
+      }
+    },
+  )
 })
 
 describe('component styles: preprocessing', () => {
@@ -587,6 +669,71 @@ RolldownError: NG1010: selector must be a string Value is of type 'number'.
   })
 })
 
+describe('component styles: warnings', () => {
+  /** What a build of `files` warns of. */
+  async function warnings(files: Record<string, string>, css?: InlineConfig['css']) {
+    const root = createProject(files)
+    const messages: string[] = []
+    const customLogger = createLogger('silent')
+    customLogger.warn = customLogger.warnOnce = (message) => void messages.push(message)
+    await build({ ...config(root, { inlineStylesExtension: 'scss' }), css, customLogger })
+    return messages
+  }
+
+  it('say nothing of the deprecations in packages, as in the Angular CLI', async () => {
+    const files = {
+      'main.ts': component("styleUrl: './a.scss'"),
+      'a.scss': "@use 'old'; .a { top: 0 }",
+      'node_modules/old/package.json': JSON.stringify({ name: 'old', sass: './index.scss' }),
+      'node_modules/old/index.scss': "@import './part';",
+      'node_modules/old/_part.scss': '.part { top: 0 }',
+    }
+    /** The files with a deprecation. Sass has a logger of its own. */
+    const deprecations = async (style: string, options: { quietDeps?: boolean } = {}) => {
+      const messages: string[] = []
+      const logger = {
+        warn: (message: string, { span }: { span?: { url?: URL } }) => {
+          messages.push(`${/^Sass @import/.exec(message)} ${span?.url?.pathname.split('/').pop()}`)
+        },
+      }
+      await warnings(
+        { ...files, 'a.scss': style },
+        { preprocessorOptions: { scss: { logger, ...options } } },
+      )
+      return messages
+    }
+    expect(await deprecations(files['a.scss'])).toEqual([])
+    expect(await deprecations("@import 'old';")).toEqual(['Sass @import a.scss'])
+    expect(await deprecations(files['a.scss'], { quietDeps: false })).toEqual([
+      'Sass @import index.scss',
+    ])
+  })
+
+  // `@tailwindcss/vite` does not see them.
+  it('tell of at-rules of Tailwind CSS that nothing has compiled, once per file', async () => {
+    const files = {
+      'main.ts': `import './b'\n${component("styleUrls: ['./a.css'], styles: '.i { @apply flex; }'")}`,
+      'b.ts': component("styleUrls: ['./a.css', './c.css']"),
+      'a.css': "@reference 'tailwindcss'; .a { @apply underline; } .b { @apply flex; }",
+      'c.css': '/* @apply is not used */ .c::before { content: "me@theme.com" }',
+    }
+    const messages = await warnings(files)
+    const about = (file: string) => messages.filter((message) => message.includes(file))
+    expect(messages).toHaveLength(2)
+    expect(about('a.css still has @reference')).toHaveLength(1)
+    expect(about('main.ts still has @apply')).toHaveLength(1)
+    expect(messages[0]).toContain('@tailwindcss/postcss')
+
+    const tailwind = {
+      postcssPlugin: 'tailwind',
+      AtRule: (rule: { name: string; remove(): void }) => {
+        if (/^(?:apply|reference)$/.test(rule.name)) rule.remove()
+      },
+    }
+    expect(await warnings(files, { postcss: { plugins: [tailwind as never] } })).toEqual([])
+  })
+})
+
 describe('component styles: url()', () => {
   const LARGE = 'x'.repeat(5000)
   const SVG = `<svg xmlns="http://www.w3.org/2000/svg"><!--${LARGE}--></svg>`
@@ -608,7 +755,7 @@ describe('component styles: url()', () => {
     })
     const chunk = output.find((file) => file.type === 'chunk')!
     const assets = output.filter((file) => file.type === 'asset').map((file) => file.fileName)
-    return { code: chunk.code, assets }
+    return { code: chunk.code, map: chunk.map, assets }
   }
 
   it('emits the files next to the stylesheet that has the url()', async () => {
@@ -669,8 +816,9 @@ export const _ngStyleAsset = __ngStyleAsset0;
       { build: { minify: false } },
     )
     expect(assets).toHaveLength(2)
-    expect(code).toMatch(/url\(\\"" \+ \w+ \+ "#icon\\"\)/)
-    expect(code).toMatch(/url\(\\"" \+ \w+ \+ "\?#iefix\\"\)/)
+    const [css] = evaluatedStyles(code)
+    expect(css).toContain('url("<asset>#icon")')
+    expect(css).toContain('url("<asset>?#iefix")')
   })
 
   it.each([true, false])('writes a fragment as it is (minify: %j)', async (minify) => {
@@ -902,6 +1050,66 @@ export class A {
       { minifyComponentStyles: false },
     )
     for (const url of ['url(./string.png)', ...urls]) expect(code).toContain(url)
+  })
+
+  // The page has the files of `publicDir` below `base`, as in the CSS that Vite bundles.
+  it('leads to a file of publicDir below the base', async () => {
+    const other = ['url(/app/logo.png)', 'url(/not-there.png)', 'url(//cdn.test/logo.png)']
+    const files = {
+      'main.ts': component("styleUrl: './css/a.scss'"),
+      'css/a.scss': `.a { background: url(/logo.png), url("/i/a b.svg?v=1#c"), ${other.join()} }`,
+      'public/logo.png': 'png',
+      'public/i/a b.svg': '<svg/>',
+    }
+    const inPage = (base: string) => [`url(${base}logo.png)`, `url(${base}i/a b.svg?v=1#c)`]
+    /** The code with the URLs in the styles, without quotes and encoding. */
+    const urls = async (options: PluginOptions, overrides: InlineConfig) => {
+      const { code, assets } = await buildUrls(files, options, overrides)
+      expect(assets).toEqual([])
+      expect(code).not.toContain('__OXC')
+      const values = new Map([...code.matchAll(/([\w$]+)=`([^`]*)`/g)].map(([, a, b]) => [a, b]))
+      return code
+        .replace(/`\+([\w$]+)\+`/g, (all, name: string) => values.get(name) ?? all)
+        .replaceAll('%20', ' ')
+        .replace(/\\?"(?=\))|(?<=url\()\\?"/g, '')
+    }
+    for (const options of [{}, { jit: true }, { emitClassMetadata: true }]) {
+      const withBase = await urls(options, { base: '/app/' })
+      for (const url of [...inPage('/app/'), ...other]) expect(withBase).toContain(url)
+      const onCdn = await urls(options, { base: 'https://cdn.test/' })
+      for (const url of [...inPage('https://cdn.test/'), ...other]) expect(onCdn).toContain(url)
+
+      expect(await urls(options, { base: './' })).toContain('import.meta.url')
+      const renderBuiltUrl = (file: string) => `https://files.test/${file}`
+      const rendered = await urls(options, { experimental: { renderBuiltUrl } })
+      expect(rendered).toContain('https://files.test/logo.png')
+    }
+    const library = await urls({ compilationMode: 'partial' }, { base: '/app/' })
+    for (const url of inPage('/')) expect(library).toContain(url)
+    for (const url of inPage('/')) expect(await urls({}, {})).toContain(url)
+    const noPublicDir = await urls({}, { base: '/app/', publicDir: false })
+    for (const url of inPage('/')) expect(noPublicDir).toContain(url)
+  })
+
+  // The code of these modules has an id in it that goes by the order in which files are loaded.
+  it('has no imported file in the source map', async () => {
+    const files = {
+      'main.ts': component(
+        "styles: '.a { background: url(./a.svg), url(./a.svg#b), url(/logo.png) }'",
+      ),
+      'a.svg': SVG,
+      'public/logo.png': 'png',
+    }
+    for (const options of [{}, { emitClassMetadata: true }, { jit: true }]) {
+      const { map, assets } = await buildUrls(files, options, {
+        base: '/app/',
+        build: { sourcemap: true },
+      })
+      expect(assets.filter((file) => file.endsWith('.svg'))).toHaveLength(1)
+      expect(map!.sources.filter((source) => !source!.endsWith('main.ts'))).toEqual([])
+      expect(map!.sourcesContent).toHaveLength(1)
+      expect(map!.sourcesContent![0]).toBe(files['main.ts'])
+    }
   })
 
   it('warns about a file that does not exist', async () => {

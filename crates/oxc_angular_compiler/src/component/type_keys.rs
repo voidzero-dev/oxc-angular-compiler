@@ -3,7 +3,8 @@
 //! TypeScript checks such a key as an expression, so its import has a use as a
 //! value and stays in the output, though the type goes. This holds for every
 //! member of a type literal and of an interface, and for the abstract members
-//! of a class, unless they are in something `declare`d.
+//! and the methods without a body (`[K]?(): string`) of a class, unless they
+//! are in something `declare`d.
 //!
 //! See: `checkComputedPropertyName` and `markIdentifierAliasReferenced` in
 //! TypeScript's `compiler/checker.ts`
@@ -16,7 +17,7 @@ use oxc_ast::ast::{
     VariableDeclaration,
 };
 use oxc_ast_visit::{Visit, walk};
-use oxc_semantic::{ReferenceId, Scoping};
+use oxc_semantic::Scoping;
 use oxc_str::Ident;
 use oxc_syntax::scope::ScopeFlags;
 use rustc_hash::FxHashMap;
@@ -24,8 +25,6 @@ use rustc_hash::FxHashMap;
 /// The computed keys of types that name an import.
 #[derive(Debug, Clone, Copy)]
 pub(super) struct KeyUse {
-    /// The first of them.
-    pub(super) reference: ReferenceId,
     /// Whether one is a use as a value: not in something `declare`d.
     pub(super) is_value: bool,
     /// Whether one is not inside a type: the key of an interface or of an
@@ -90,7 +89,7 @@ impl<'a> Visit<'a> for TypeKeys<'_, 'a> {
             && let Some(symbol) = self.scoping.get_reference(reference).symbol_id()
             && self.scoping.symbol_flags(symbol).is_import()
         {
-            let key = KeyUse { reference, is_value: false, outside_types: false };
+            let key = KeyUse { is_value: false, outside_types: false };
             let key = self.uses.entry(id.name).or_insert(key);
             key.is_value |= !self.is_declared;
             key.outside_types |= !self.in_type;
@@ -124,7 +123,7 @@ impl<'a> Visit<'a> for TypeKeys<'_, 'a> {
     }
 
     fn visit_method_definition(&mut self, member: &MethodDefinition<'a>) {
-        if member.r#type.is_abstract() || self.is_declared {
+        if member.value.body.is_none() || self.is_declared {
             self.key(&member.key);
         }
         walk::walk_method_definition(self, member);

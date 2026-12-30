@@ -7,6 +7,7 @@ import { dirname, join } from 'node:path'
 
 import {
   build,
+  createLogger,
   createServer,
   resolveConfig,
   type InlineConfig,
@@ -117,6 +118,41 @@ describe('a server environment', () => {
       expect(environments.client!.resolve.noExternal).toEqual([])
       expect(environments.client!.define?.ngServerMode).not.toBe('true')
     }
+  })
+
+  it('warns when Node.js would load a package that needs the linker', async () => {
+    const warningsOf = async (inline: InlineConfig, options?: PluginOptions) => {
+      const warnings: string[] = []
+      const customLogger = createLogger('silent')
+      customLogger.warn = (message) => void warnings.push(message)
+      const root = write(app)
+      await resolveConfig(
+        config(root, options, { build: { ssr: 'main.ts' }, customLogger, ...inline }),
+        'build',
+      )
+      return warnings.filter((message) => message.includes('`external`'))
+    }
+    expect(await warningsOf({ ssr: { external: ['other', 'lib', 'lib/sub'] } })).toEqual([
+      expect.stringMatching(/environment `ssr` contain lib, lib\/sub\. .* the JIT compiler/),
+    ])
+    expect(
+      await warningsOf({ environments: { ssr: { resolve: { external: ['lib'] } } } }),
+    ).toHaveLength(1)
+    expect(await warningsOf({ ssr: { external: ['other', 'library'] } })).toEqual([])
+    // `vite build --app` resolves the config again for each environment.
+    const warnings: string[] = []
+    const customLogger = createLogger('silent')
+    customLogger.warn = (message) => void warnings.push(message)
+    const inline = config(write(app), {}, { customLogger, ssr: { external: ['lib'] } })
+    for (let round = 0; round < 3; round++) await resolveConfig(inline, 'build')
+    expect(warnings.filter((message) => message.includes('`external`'))).toHaveLength(1)
+    // Not of the client, and not of a library, which leaves them to the app.
+    expect(
+      await warningsOf({ environments: { client: { resolve: { external: ['lib'] } } } }),
+    ).toEqual([])
+    expect(
+      await warningsOf({ ssr: { external: ['lib'] } }, { compilationMode: 'partial' }),
+    ).toEqual([])
   })
 })
 

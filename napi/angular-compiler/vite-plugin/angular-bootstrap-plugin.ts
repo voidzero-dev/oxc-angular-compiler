@@ -1,4 +1,4 @@
-import type { Environment, Plugin, ResolvedConfig } from 'vite'
+import type { Plugin } from 'vite'
 
 import { hasVitestPlugin } from './angular-server-plugin.js'
 import { identitySourceMap } from './utils/jit-compiler-import.js'
@@ -20,23 +20,11 @@ interface Node {
  * (@angular/build src/tools/angular/transformers/jit-bootstrap-transformer.ts), it replaces each
  * call of an identifier with that name, whatever that is, and nothing but calls.
  *
- * The CLI links every library. The dev server leaves those in `optimizeDeps.exclude` partial, and
- * they need the compiler, so the calls stay with an entry there that is not of the plugin itself
- * (`ownExclude`). In Vitest, Node.js loads all libraries as they are. A test may have its platform
+ * In Vitest, Node.js loads the libraries as they are, not linked. A test may have its platform
  * already, so the calls are replaced there, but the package is still loaded for its compiler.
  */
-export function bootstrapPlugin(
-  id: { include: RegExp; exclude: RegExp[] },
-  ownExclude: readonly string[],
-): Plugin {
-  let resolvedConfig: ResolvedConfig | undefined
+export function bootstrapPlugin(id: { include: RegExp; exclude: RegExp[] }): Plugin {
   let isTest = false
-  const mayServePartialLibraries = (environment: Environment | undefined): boolean => {
-    if (environment?.mode === 'build') return false
-    // Only the scan has no environment. It gets this plugin from the options of the client.
-    const config = environment?.config ?? resolvedConfig?.environments.client
-    return !!config?.optimizeDeps.exclude?.some((name) => !ownExclude.includes(name))
-  }
 
   const plugin = {
     name: '@oxc-angular/vite-bootstrap',
@@ -44,7 +32,6 @@ export function bootstrapPlugin(
       order: 'pre',
       filter: { id, code: /\bplatformBrowserDynamic\b/ },
       handler(code, file) {
-        if (mayServePartialLibraries(this.environment)) return
         let result = code
         const replace = ({ start, end }: Node, text: string) => {
           result = result.slice(0, start) + text + result.slice(end)
@@ -99,7 +86,6 @@ export function bootstrapPlugin(
     // Vite looks for the packages to prebundle before this plugin has seen the files.
     config: () => ({ optimizeDeps: { rolldownOptions: { plugins: [plugin] } } }),
     configResolved(config) {
-      resolvedConfig = config
       isTest = hasVitestPlugin(config.plugins)
     },
   }

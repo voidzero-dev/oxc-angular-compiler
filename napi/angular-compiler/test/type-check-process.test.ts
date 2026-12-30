@@ -8,6 +8,7 @@ import type { TypeCheckChanges } from '#binding'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
 
 import { swapCase } from '../vite-plugin/utils/case-sensitive.js'
+import { TransformedTypeCheck } from '../vite-plugin/utils/transformed-type-check.js'
 import { TypeCheckCrash, TypeCheckProcess } from '../vite-plugin/utils/type-check-process.js'
 import { createProject } from './type-check-project.js'
 
@@ -396,5 +397,34 @@ describe('TypeCheckProcess', () => {
       )
       expect({ status, stdout }).toEqual({ status: 0, stdout: 'loaded\n0\n' })
     })
+  })
+})
+
+describe('TransformedTypeCheck', () => {
+  it('transforms templates that change, also if nobody says which', async () => {
+    const project = createProject()
+    const { tsconfig } = project
+    const transform = vi.fn((text: string) => text.replace('NAME', 'user()'))
+    const checker = closed(new TransformedTypeCheck({ tsconfig }, {}, transform))
+    const codes = async (changes: TypeCheckChanges = { isIncomplete: true }) => {
+      checker.update(changes)
+      return (await checker.check()).diagnostics.map(({ code }) => code)
+    }
+    const template = '<app-user [name]="NAME" />'
+    project.write('src/app.html', template)
+    expect(await codes()).toEqual([])
+    project.write('src/app.html', template.replace('NAME', 'NAME + nobody'))
+    expect(await codes()).toEqual(['TS2339'])
+    // It is not checked with its last text.
+    project.remove('src/app.html')
+    expect(await codes()).toEqual(['NG2008'])
+    project.write('src/app.html', template)
+    expect(await codes()).toEqual([])
+    project.write('src/app.html', template.replace('NAME', 'NAME + nobody'))
+    expect(await codes({ changed: [project.path('src/app.html')] })).toEqual(['TS2339'])
+    transform.mockClear()
+    project.edit('src/app.ts', 'count = 1', 'count = 2')
+    expect(await codes()).toEqual(['TS2339'])
+    expect(transform).not.toHaveBeenCalled()
   })
 })

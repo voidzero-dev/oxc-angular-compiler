@@ -10,8 +10,10 @@
  *    includes the `ssr` environment `vite build --ssr` builds)
  * 2. Appends an import of the manifest setup to files that use AngularNodeAppEngine/AngularAppEngine
  * 3. Provides the client's built index.html as a server asset for SSR rendering
- * 4. Gives @angular/ssr the client's CSS for critical CSS inlining (see critical-css.ts)
- * 5. Adds the event dispatch contract to the server's page, for event replay (see contractCode)
+ * 4. Gives @angular/ssr the client's CSS for critical CSS inlining, and inlines it itself into the
+ *    page that the browser renders (see critical-css.ts). Gives it the files of the client's lazy
+ *    routes, too, to preload them (see angular-lazy-routes-plugin.ts)
+ * 5. Adds the event dispatch contract to the server's page, for event replay (see contractInsertions)
  * 6. Prerenders the `RenderMode.Prerender` routes of a build (see angular-ssr-prerender.ts)
  * 7. Renders the pages of the dev server (see angular-ssr-dev.ts)
  *
@@ -19,21 +21,22 @@
  */
 
 import { randomBytes } from 'node:crypto'
-import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
 import { readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { tmpdir } from 'node:os'
-import { basename, dirname, join, relative, resolve } from 'node:path'
+import { basename, dirname, join, posix, relative, resolve } from 'node:path'
 
 import type { Plugin, ResolvedConfig, Rolldown, ViteBuilder, ViteDevServer } from 'vite'
 import { isRunnableDevEnvironment, normalizePath } from 'vite'
 
 import { usesZoneJs } from './angular-async-downlevel-plugin.js'
-import { escapeAttribute } from './angular-csp-nonce-plugin.js'
+import { type LazyEntryPoints, lazyEntryPoints } from './angular-lazy-routes-plugin.js'
 import { hasVitestPlugin } from './angular-server-plugin.js'
 import {
   devAllowedHosts,
   devManifestCode,
+  devPage,
   devPolyfillsCode,
   ssrMiddleware,
 } from './angular-ssr-dev.js'
@@ -41,6 +44,7 @@ import {
   addPrerendered,
   isPrerenderedPage,
   type OutputMode,
+  type Page,
   PRERENDER_HOOK,
   prerender,
   PRERENDERED,
@@ -55,14 +59,20 @@ import {
   cssForLinkMedia,
   decodeAttributeValue,
   detectCriticalCss,
+  escapeAttribute,
   findNonce,
+  inlinedCss,
   linkedCssFiles,
   linkedCssMedia,
+  type PageOptions,
   PLANS_KEEP_MEDIA,
+  projectBeasties,
   rebaseCssUrls,
+  withoutInlinedCss,
 } from './critical-css.js'
 import { bodyStartTag, forEachStartTag } from './html-body-tag.js'
 import { installedAngularVersion } from './utils/angular-version.js'
+import { insertAll, type Insertions } from './utils/insertions.js'
 import { identitySourceMap, prependImport } from './utils/jit-compiler-import.js'
 import { findPackageJson } from './utils/package-json.js'
 import { readsSourcemap } from './utils/sourcemap.js'
@@ -128,29 +138,36 @@ export function generateAppManifestCode(options: {
   indexHtmlContent: string
   /** The manifest's critical CSS fields and CSS assets (see criticalCssCode); default: none. */
   criticalCss?: CriticalCssCode
-  /** The text of `@angular/core/event-dispatch-contract.min.js` (see contractCode); default: none. */
+  /** The critical CSS of index.csr.html (see csrCriticalCss); default: none. */
+  csrCss?: Insertions
+  /** The text of `@angular/core/event-dispatch-contract.min.js` (see contractInsertions); default: none. */
   eventDispatchContract?: string
+  /** The files of the client for its lazy routes (see lazyEntryPoints); default: none. */
+  entryPoints?: LazyEntryPoints
 }): string {
   const { ssrEntryImport, baseHref, indexHtmlContent, criticalCss = NO_CRITICAL_CSS } = options
   return appManifestCode(ssrEntryImport, baseHref, {
     page: `\`${pageLiteralBody(indexHtmlContent)}\``,
     size: String(pageSize(indexHtmlContent)),
-    ngcmAt: String(ngcmOffset(indexHtmlContent)),
-    contract: contractCode(indexHtmlContent, options.eventDispatchContract),
+    csr: insertionsCode(csrInsertions(indexHtmlContent, options.csrCss)),
+    server: insertionsCode(contractInsertions(indexHtmlContent, options.eventDispatchContract)),
     criticalCss,
+    entryPoints: entryPointsCode(options.entryPoints),
   })
 }
 
-/** What the app manifest takes from the page and its CSS, as JavaScript expressions. */
+/** What the app manifest takes from the client, as JavaScript expressions. */
 interface PageCode {
   page: string
   /** The page's size (see pageSize). */
   size: string
-  /** The page's ngcmOffset. */
-  ngcmAt: string
-  /** See contractCode. */
-  contract: string
+  /** What index.csr.html adds to the page (see csrInsertions and insertionsCode). */
+  csr: string
+  /** What index.server.html adds to it (see contractInsertions). */
+  server: string
   criticalCss: CriticalCssCode
+  /** See entryPointsCode. */
+  entryPoints: string
 }
 
 /** The critical CSS parts of the app manifest, as object literals of one line. */
@@ -284,19 +301,47 @@ export function ngcmOffset(page: string): number {
 /** The attribute that index.csr.html adds to its `<body>` (see ngcmOffset). */
 const NGCM = ' ngcm=""'
 
-/** index.csr.html of the page. */
-function csrPage(page: string): string {
-  const html = pageText(page)
-  const at = ngcmOffset(html)
-  return at < 0 ? html : html.slice(0, at) + NGCM + html.slice(at)
+/** What index.csr.html adds to the page: its critical CSS (see csrCriticalCss) and `ngcm`. */
+function csrInsertions(page: string, css: Insertions = []): Insertions {
+  const at = ngcmOffset(page)
+  return at < 0 ? css : [...css, [at, NGCM] as const].sort(([a], [b]) => a - b)
 }
 
-/** The page of a csrPage. */
-function withoutNgcm(html: string): string {
+/** The page of a built index.html or index.csr.html, without what the build added to it. */
+function originalPage(built: string): string {
+  const html = withoutInlinedCss(built)
   const end = bodyStartTag(html)?.attrsEnd ?? 0
   return html.slice(0, end).endsWith(NGCM)
     ? html.slice(0, end - NGCM.length) + html.slice(end)
     : html
+}
+
+/** An array literal of one line with each offset, text and size. */
+function insertionsCode(added: Insertions): string {
+  const items = added.map(
+    ([at, text]) => `[${at}, ${guardedJson(text)}, ${Buffer.byteLength(text)}]`,
+  )
+  return `[${items.join(', ')}]`
+}
+
+/**
+ * The critical CSS of index.csr.html, which the Angular CLI inlines when it builds the page, too,
+ * with the beasties of @angular/ssr.
+ */
+async function csrCriticalCss(
+  support: CriticalCssSupport | undefined,
+  page: string,
+  css: readonly CssFile[],
+  options: PageOptions,
+  warn: (message: string) => void,
+): Promise<Insertions> {
+  if (!support || support.shape === 'none' || !support.beasties) return []
+  try {
+    return await inlinedCss(pageText(page), css, options, support.beasties, warn)
+  } catch (error) {
+    warn(`could not inline the critical CSS of index.csr.html: ${String(error)}`)
+    return []
+  }
 }
 
 /** The path of the page's `<base href>`, as @angular/ssr reads it. */
@@ -315,8 +360,7 @@ function documentBase(page: string): string {
 }
 
 /**
- * What index.server.html adds to the page, as an array literal of one line: the
- * offset in the text of the page (-1 to add nothing), the text and its size.
+ * What index.server.html adds to the page.
  *
  * Like the Angular CLI's addEventDispatchContract (@angular/build
  * src/utils/index-file/add-event-dispatch-contract.ts), a script with `contract`
@@ -327,15 +371,37 @@ function documentBase(page: string): string {
  * addNonce then gives the script the page's nonce. No `<body>` start tag adds
  * nothing.
  */
-function contractCode(page: string, contract: string | undefined): string {
+function contractInsertions(page: string, contract: string | undefined): Insertions {
   const html = pageText(page)
   const tag = contract === undefined ? undefined : bodyStartTag(html)
-  if (!tag) return "[-1, '', 0]"
+  if (!tag) return []
   const nonce = findNonce(html)
   const script =
     '<script type="text/javascript" id="ng-event-dispatch-contract"' +
     `${nonce ? ` nonce="${escapeAttribute(nonce)}"` : ''}>${contract}</script>`
-  return `[${tag.end}, ${guardedJson(script)}, ${Buffer.byteLength(script, 'utf-8')}]`
+  return [[tag.end, script]]
+}
+
+/**
+ * The files to preload for each lazy route, on one line. @angular/ssr 19.1 to 20.0.3 reads the
+ * `path` of each file, and later versions want a string. It is both, and one object for each file,
+ * as they leave out the duplicates. Older versions preload nothing.
+ */
+function entryPointsCode(entryPoints: LazyEntryPoints = {}): string {
+  const files = new Map<string, number>()
+  const modules: string[] = []
+  for (const [name, paths] of Object.entries(entryPoints)) {
+    const list = paths.map((path) => {
+      if (!files.has(path)) files.set(path, files.size)
+      return `files[${files.get(path)}]`
+    })
+    modules.push(`${guardedJson(name)}: [${list.join(', ')}]`)
+  }
+  if (!modules.length) return 'undefined'
+  return (
+    `((files) => ({ ${modules.join(', ')} }))` +
+    `(${guardedJson([...files.keys()])}.map((path) => Object.assign(new String(path), { path })))`
+  )
 }
 
 /** The app manifest for the page. */
@@ -346,15 +412,13 @@ function appManifestCode(ssrEntryImport: string, baseHref: string, page: PageCod
   // `AngularServerApp.serveClientSidePage` (19.2.21+, 20.3.17+, 21.1.5+, 21.2;
   // gone in 22) when a request fails header validation with no `allowedHosts`
   // (as here); later patches also fail any untrusted X-Forwarded-* header.
-  // The page is embedded once; index.csr.html adds the CLI's `ngcm` attribute
-  // to its <body> (see ngcmOffset), and index.server.html the CLI's event
-  // dispatch contract (see contractCode). @angular/ssr only calls `text()` of
-  // these two assets, never reads `size` or `hash`.
+  // The page is embedded once; index.csr.html adds its critical CSS and the
+  // CLI's `ngcm` attribute (see csrInsertions), and index.server.html the CLI's
+  // event dispatch contract (see contractInsertions). @angular/ssr only calls
+  // `text()` of these two assets, never reads `size` or `hash`.
   // Like the CLI, the manifest gives @angular/ssr the client CSS, so rendered
   // pages get critical CSS: CSS server assets and `inlineCriticalCss` before
-  // 22.2, `criticalCssPlans` and `nonce` in 22.2+ (see criticalCssCode). The
-  // CLI also inlines critical CSS into index.csr.html at build time; the
-  // plugin does not, so index.csr.html (served as is) has none.
+  // 22.2, `criticalCssPlans` and `nonce` in 22.2+ (see criticalCssCode).
   return `
 import { ɵsetAngularAppManifest as __oxc_setAppManifest } from '@angular/ssr';
 
@@ -363,15 +427,15 @@ const __oxc_page = {
   hash: '',
   text: () => Promise.resolve(${page.page}),
 };
-const __oxc_pageWith = (at, added, size) => ({
-  size: __oxc_page.size + size,
+const __oxc_pageWith = (added) => ({
+  size: added.reduce((sum, [, , size]) => sum + size, __oxc_page.size),
   hash: '',
-  text: () => __oxc_page.text().then((html) => at < 0 ? html : html.slice(0, at) + added + html.slice(at)),
+  text: () => __oxc_page.text().then((html) =>
+    added.reduceRight((page, [at, text]) => page.slice(0, at) + text + page.slice(at), html)),
 });
 
-const __oxc_ngcmAt = ${page.ngcmAt};
-const __oxc_indexCsrHtml = __oxc_pageWith(__oxc_ngcmAt, '${NGCM}', __oxc_ngcmAt < 0 ? 0 : ${NGCM.length});
-const __oxc_indexHtml = __oxc_pageWith(...${page.contract});
+const __oxc_indexCsrHtml = __oxc_pageWith(${page.csr});
+const __oxc_indexHtml = __oxc_pageWith(${page.server});
 
 const __oxc_prerendered = typeof ${PRERENDERED} === 'function' ? ${PRERENDERED}() : undefined;
 const __oxc_appManifest = {
@@ -380,7 +444,7 @@ const __oxc_appManifest = {
   baseHref: ${quoted(baseHref)},
   locale: undefined,
   routes: __oxc_prerendered?.routes,
-  entryPointToBrowserMapping: undefined,
+  entryPointToBrowserMapping: ${page.entryPoints},
   assets: ${mapAndObject(`{
     'index.csr.html': __oxc_indexCsrHtml,
     'index.server.html': __oxc_indexHtml,
@@ -452,6 +516,8 @@ export interface SsrManifestPluginOptions {
   /**
    * Give @angular/ssr the client CSS, so it inlines the critical CSS of each
    * rendered page (default: true, as the Angular CLI's production builds).
+   * `true` also inlines it into the pages of an app without a server, with the
+   * beasties of the project.
    */
   inlineCriticalCss?: boolean
   /**
@@ -526,6 +592,8 @@ interface ServerBuild {
   manifest?: { entry: string; id: string }
   /** Whether indexHtmlContent is the page of a client build, not a fallback. */
   clientPage: boolean
+  /** The critical CSS of index.csr.html (see csrCriticalCss). */
+  csrCss?: Insertions
   /** Whether a module of the app names `RenderMode.Prerender`. */
   prerenderRoutes: boolean
 }
@@ -572,6 +640,9 @@ export function createStampFile(): string {
   return path
 }
 
+/** The files that {@link createStampFile} makes. */
+export const STAMP_FILE = /[\\/]oxc-angular-ssr-[^\\/]+[\\/]client\.stamp$/
+
 function newClientRound(): ClientRound {
   let resolve!: () => void
   const promise = new Promise<void>((r) => (resolve = r))
@@ -580,6 +651,13 @@ function newClientRound(): ClientRound {
 
 function sourceText(source: string | Uint8Array): string {
   return typeof source === 'string' ? source : Buffer.from(source).toString()
+}
+
+/** The HTML files of a client bundle. */
+function bundlePages(bundle: Rolldown.OutputBundle): Rolldown.OutputAsset[] {
+  return Object.values(bundle).filter(
+    (output) => output.type === 'asset' && output.fileName.endsWith('.html'),
+  ) as Rolldown.OutputAsset[]
 }
 
 /** All CSS files of a client bundle, as the Angular CLI takes all of its CSS output files. */
@@ -632,8 +710,8 @@ function serverChunks(
 }
 
 /** What a server embeds from a client round, to compare rounds. */
-function clientKey(page: string, css: readonly CssFile[]): string {
-  return JSON.stringify([page, css])
+function clientKey(page: string, css: readonly CssFile[], entryPoints?: LazyEntryPoints): string {
+  return JSON.stringify([page, css, entryPoints])
 }
 
 function isBuilder(environment: Environment): boolean {
@@ -674,6 +752,43 @@ function clientOutDir(config: EnvironmentConfig): string | undefined {
   return outDir && resolve(config.root, outDir)
 }
 
+type ClientConfig = Pick<ResolvedConfig, 'root' | 'environments'>
+type Input = Rolldown.InputOption
+
+/** The HTML files that the client is built from, by the path that Vite gives them in its outDir. */
+function htmlInputs({ root, environments }: ClientConfig): string[] {
+  const client = environments?.client
+  // Vite 8.3+ has an `input` of the environment, too.
+  const input = client?.build?.rolldownOptions?.input ?? (client as { input?: Input })?.input
+  return (typeof input === 'string' ? [input] : Object.values(input ?? {}))
+    .filter((file) => file.endsWith('.html'))
+    .map((file) => {
+      // Vite looks for `/index.html` in the root first.
+      const inRoot = join(root, file)
+      const path = file.startsWith('/') && existsSync(inRoot) ? inRoot : resolve(root, file)
+      return normalizePath(relative(root, path))
+    })
+}
+
+/**
+ * The page of the app: the only HTML input of the client, or the only one with the name
+ * `index.html`, else that of the root, which Vite takes.
+ */
+function clientPageFile(config: ClientConfig): string {
+  const inputs = htmlInputs(config)
+  if (inputs.length === 1) return inputs[0]
+  const named = inputs.filter((file) => posix.basename(file) === 'index.html')
+  return named.length === 1 ? named[0] : 'index.html'
+}
+
+/** Says which pages the client has, when none of them is known to be the one of the app. */
+function manyPages(config: ClientConfig, built: string[]): string {
+  const pages = built.length ? built : htmlInputs(config)
+  return pages.length > 1 && !pages.includes('index.html')
+    ? ` The client has the pages ${pages.join(', ')}: name only the one of the app index.html.`
+    : ''
+}
+
 /**
  * Fills in the `%NAME%` of index.html in the dev server, as Vite does for each page (its
  * `htmlEnvHook`): @angular/ssr reads the routes of the app before that, with the
@@ -696,66 +811,69 @@ function fillInEnv(page: string, { env, define }: ResolvedConfig): string {
 }
 
 /**
- * The page to embed when the client built none in this run: the client
- * outDir's index.html from an earlier run, the source index.html, or a
- * minimal page. `warning` says why the page may be wrong. `css` (with `base`,
- * Vite's `base`) also reads the CSS files that the built page links; the
- * other pages link no built CSS.
+ * The page to embed when the client built none in this run: the page in the
+ * client's outDir from an earlier run, the source page, or a minimal page.
+ * `warning` says why the page may be wrong. `css` (with `base`, Vite's `base`)
+ * also reads the CSS files that the built page links; the other pages link no
+ * built CSS. `built`: the pages that the client built, when it is none of them.
  */
 async function fallbackPage(
   config: EnvironmentConfig,
   builder: boolean,
   advice: string,
+  built: string[],
   css?: { base: string },
 ): Promise<{ page: string; warning?: string; css: CssFile[]; built?: boolean }> {
   // A client built by an earlier run. buildStart runs before Vite empties outDir.
   const clientDir = clientOutDir(config)
-  const builtPath = clientDir && join(clientDir, 'index.html')
-  if (builtPath) {
-    // Undefined: not built yet.
-    let page = await readFile(builtPath, 'utf-8').catch(() => undefined)
-    // An earlier server build prerendered `/` into it or removed it, and moved the client's page.
-    if (page === undefined || isPrerenderedPage(page)) {
-      const csrPath = join(clientDir, 'index.csr.html')
-      page = await readFile(csrPath, 'utf-8').then(withoutNgcm, () => undefined)
-      // That is an app shell, so the client's page is gone.
-      if (page !== undefined && isPrerenderedPage(page)) page = undefined
-    }
-    if (page !== undefined) {
+  const file = clientPageFile(config)
+  const builtPath = clientDir && join(clientDir, file)
+  if (clientDir) {
+    // An earlier server build may have prerendered `/` into index.html or removed it. It then moved
+    // the client's page to index.csr.html, unless the app shell is there.
+    for (const name of new Set([file, 'index.html', 'index.csr.html'])) {
+      const path = join(clientDir, name)
+      // Undefined: not built yet.
+      const text = await readFile(path, 'utf-8').catch(() => undefined)
+      if (text === undefined || isPrerenderedPage(text)) continue
+      const page = originalPage(text)
       return {
         page,
         built: true,
         warning: builder
-          ? `${builtPath} comes from an earlier client build and may be stale.` + advice
+          ? `${path} comes from an earlier client build and may be stale.` + advice
           : undefined,
-        css: css ? await linkedCssFiles(pageText(page), dirname(builtPath), css.base) : [],
+        css: css ? await linkedCssFiles(pageText(page), clientDir, css.base) : [],
       }
     }
   }
 
-  const sourcePath = resolve(config.root, 'index.html')
+  const many = manyPages(config, built)
+  const sourcePath = resolve(config.root, file)
   try {
     const page = await readFile(sourcePath, 'utf-8')
     return {
       page,
       css: [],
       warning:
-        `built client index.html not found${builtPath ? ` at ${builtPath}` : ''}; ` +
+        `built client ${file} not found${builtPath ? ` at ${builtPath}` : ''}; ` +
         `embedding the source ${sourcePath}, so server- and client-rendered pages will load the source entry.` +
+        many +
         (builder
           ? advice
           : ' Build the client first (`vite build --app`) or set ' +
             '`environments.client.build.outDir`.'),
     }
   } catch {
-    // No index.html at all: a page with only the root element.
+    // No page at all: one with only the root element.
     return {
       page: MINIMAL_PAGE,
       css: [],
       warning:
-        `no index.html found at ${builtPath ? `${builtPath} or ` : ''}${sourcePath}; ` +
+        `no ${file} found at ${builtPath ? `${builtPath} or ` : ''}${sourcePath}; ` +
         'embedding a minimal page with no app scripts, so server-rendered pages do not hydrate ' +
         'and client-rendered pages stay blank.' +
+        many +
         (builder
           ? advice
           : ' Build the client first (`vite build --app`), add an index.html, or set ' +
@@ -771,12 +889,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   const nonce = randomBytes(8).toString('hex')
   const PAGE_TOKEN = `${PAGE_PREFIX}_${nonce}__`
   const PAGE_SIZE_TOKEN = `${PAGE_PREFIX}_size_${nonce}__`
-  const PAGE_NGCM_TOKEN = `${PAGE_PREFIX}_ngcm_${nonce}__`
+  // The array literals of csrInsertions and contractInsertions.
+  const CSR_TOKEN = `${PAGE_PREFIX}_csr_${nonce}__`
+  const CONTRACT_TOKEN = `${PAGE_PREFIX}_contract_${nonce}__`
   // Object literals of the critical CSS fields and the CSS assets (see criticalCssCode).
   const CSS_FIELDS_TOKEN = `${PAGE_PREFIX}_css_fields_${nonce}__`
   const CSS_ASSETS_TOKEN = `${PAGE_PREFIX}_css_assets_${nonce}__`
-  // The array literal of contractCode.
-  const CONTRACT_TOKEN = `${PAGE_PREFIX}_contract_${nonce}__`
+  // The expression of entryPointsCode.
+  const ENTRY_POINTS_TOKEN = `${PAGE_PREFIX}_entry_points_${nonce}__`
   const inlineCriticalCss = options.inlineCriticalCss !== false
 
   let resolvedConfig: ResolvedConfig
@@ -791,10 +911,16 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
   let indexHtmlContent: string | undefined
   // The client CSS for critical CSS, from the same build as indexHtmlContent.
   let indexCss: CssFile[] = []
-  // The client environment's built index.html, when it was built first in this run.
+  // The client environment's built page, when it was built first in this run.
   let clientIndexHtml: Rolldown.OutputAsset | undefined
+  // The HTML files that it built instead, when none is known to be the page of the app.
+  let clientOtherPages: string[] = []
   // The CSS files of that client bundle.
   let clientIndexCss: CssFile[] = []
+  // The files of the lazy routes of the client that was built last in this run.
+  let clientEntryPoints: LazyEntryPoints | undefined
+  // The files that the client environment wrote in this run.
+  const clientFiles: string[] = []
   // What each server environment that is not watched may prerender.
   const serverBuilds = new Map<string, ServerBuild>()
   // The fallback warning of each server environment, emitted once it injects the manifest.
@@ -842,6 +968,19 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
     }
     return result
   }
+
+  const pageOptions = (page?: string): PageOptions => ({
+    base: resolvedConfig.base,
+    page,
+    cspNonce: resolvedConfig.html?.cspNonce,
+  })
+  /**
+   * Whether the app has a server, in this build or another one. Its pages have their critical CSS
+   * from there.
+   */
+  const hasServer = () =>
+    existsSync(ssrEntryPath) ||
+    Object.values(resolvedConfig.environments).some(({ consumer }) => consumer === 'server')
 
   // The event dispatch contract of the @angular/core of each server entry.
   const eventDispatchContracts = new Map<string, Promise<string | undefined>>()
@@ -954,21 +1093,46 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           return
         }
         if (environment?.config.consumer !== 'client') return
-        const asset = bundle['index.html']
+        if (options.inlineCriticalCss === true && !hasServer()) {
+          const css = bundleCss(bundle)
+          for (const page of bundlePages(bundle)) {
+            const html = pageText(sourceText(page.source))
+            const added = await inlinedCss(
+              html,
+              css,
+              pageOptions(page.fileName),
+              () => projectBeasties(resolvedConfig.root),
+              (message) => this.warn(message),
+            )
+            if (added.length) page.source = insertAll(html, added)
+          }
+          return
+        }
+        const isApp = isAppClient(environment)
+        let asset = bundle['index.html'] ?? bundle[clientPageFile(environment.config)]
+        if (!asset && isApp) {
+          const pages = bundlePages(bundle)
+          if (pages.length === 1) asset = pages[0]
+          clientOtherPages = pages.length > 1 ? pages.map(({ fileName }) => fileName) : []
+        }
         const css = asset?.type === 'asset' && inlineCriticalCss ? bundleCss(bundle) : []
         if (asset?.type === 'asset') {
           clientIndexHtml = asset
           clientIndexCss = css
         }
-        if (!isAppClient(environment)) return
+        if (!isApp) return
 
+        clientEntryPoints = lazyEntryPoints(bundle, resolvedConfig, asset?.fileName ?? 'index.html')
         if (asset?.type === 'asset') {
           clientPage = sourceText(asset.source)
           clientPageCss = css
         }
         // A watched server that embedded another page or CSS, and is not building
         // now (a build in progress takes this page in renderChunk), must rebuild.
-        const key = clientPage === undefined ? undefined : clientKey(clientPage, clientPageCss)
+        const key =
+          clientPage === undefined
+            ? undefined
+            : clientKey(clientPage, clientPageCss, clientEntryPoints)
         const rebuild =
           key !== undefined &&
           [...servers.values()].some(
@@ -1089,6 +1253,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           config,
           builder,
           advice,
+          clientOtherPages,
           inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
         )
         indexHtmlContent = fallback.page
@@ -1198,20 +1363,23 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
 
         const warn = (message: string) => this.warn(message)
         if (devServer) {
-          const file = resolve(resolvedConfig.root, 'index.html')
+          const name = clientPageFile(resolvedConfig)
+          const url = `/${encodeURI(name)}`
+          const file = resolve(resolvedConfig.root, name)
           this.addWatchFile(normalizePath(file))
           let page = MINIMAL_PAGE
           try {
-            page = fillInEnv(await readFile(file, 'utf-8'), resolvedConfig)
+            page = devPage(fillInEnv(await readFile(file, 'utf-8'), resolvedConfig), file, url)
           } catch {
             warn(
-              `no index.html found at ${file}; rendering into a minimal page with no app scripts.`,
+              `no ${name} found at ${file}; rendering into a minimal page with no app scripts.` +
+                manyPages(resolvedConfig, []),
             )
           }
           // Another process or thread runs the server, so the hook of
           // devManifestCode does not reach Vite.
           if (!isRunnableDevEnvironment(devServer.environments[this.environment.name])) {
-            page = await devServer.transformIndexHtml('/index.html', page)
+            page = await devServer.transformIndexHtml(url, page)
           }
           return (
             generateAppManifestCode({
@@ -1224,7 +1392,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
               basePath: baseHref,
               allowedHosts: devAllowedHosts(devServer),
             }) +
-            devManifestCode(DEV_SERVER, devServer)
+            devManifestCode(DEV_SERVER, devServer, url)
           )
         }
 
@@ -1235,26 +1403,26 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
           appManifest = appManifestCode(ssrEntryImport, baseHref, {
             page: PAGE_TOKEN,
             size: PAGE_SIZE_TOKEN,
-            ngcmAt: PAGE_NGCM_TOKEN,
-            contract: CONTRACT_TOKEN,
+            csr: CSR_TOKEN,
+            server: CONTRACT_TOKEN,
             criticalCss: { fields: CSS_FIELDS_TOKEN, assets: CSS_ASSETS_TOKEN },
+            entryPoints: ENTRY_POINTS_TOKEN,
           })
         } else {
           const serverBuild = serverBuilds.get(this.environment.name)
           if (serverBuild) serverBuild.manifest = { entry, id }
           const page = indexHtmlContent || ''
+          const support = await detectSupport(entry, warn)
+          const csrCss = await csrCriticalCss(support, page, indexCss, pageOptions(), warn)
+          if (serverBuild) serverBuild.csrCss = csrCss
           appManifest = generateAppManifestCode({
             ssrEntryImport,
             baseHref,
             indexHtmlContent: page,
-            criticalCss: criticalCssCode(
-              await detectSupport(entry, warn),
-              page,
-              indexCss,
-              resolvedConfig.base,
-              warn,
-            ),
+            criticalCss: criticalCssCode(support, page, indexCss, resolvedConfig.base, warn),
+            csrCss,
             eventDispatchContract: await eventDispatchContract(entry, warn),
+            entryPoints: clientEntryPoints,
           })
         }
 
@@ -1269,8 +1437,14 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
     writeBundle: {
       async handler(output, bundle) {
         const environment = this.environment
-        const serverBuild = environment && serverBuilds.get(environment.name)
-        if (!serverBuild?.manifest || isWatch(environment, this.meta)) return
+        if (!environment) return
+        const serverBuild = serverBuilds.get(environment.name)
+        const isClient = isAppClient(environment)
+        if ((!serverBuild?.manifest && !isClient) || isWatch(environment, this.meta)) return
+        const dir = resolve(environment.config.root, output.dir ?? dirname(output.file ?? ''))
+        const files = Object.keys(bundle).map((fileName) => join(dir, fileName))
+        if (isClient) clientFiles.push(...files)
+        if (!serverBuild?.manifest) return
         const { outputMode } = options
         // The CLI says so for each app with a server, also without such routes.
         const logPages = ({ length }: { length: number }) =>
@@ -1290,61 +1464,82 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
               `no pages for them (set \`prerender: false\` if that is intended): ${reason}`,
           )
         }
-        const clientDir = clientOutDir(environment.config)
-        if (!serverBuild.clientPage || !clientDir) {
-          return giveUp(
-            `it found no page of a client build${clientDir ? ` in ${clientDir}` : ''}. Build the ` +
-              'client first (`vite build --app`, with `client` first in `environments`), or set ' +
-              '`environments.client.build.outDir`.',
-          )
-        }
-        if (output.format !== 'es') {
-          return giveUp(`the server is built as \`${output.format}\`, not as an ES module.`)
-        }
-        const { entry, manifestChunk } = serverChunks(bundle, serverBuild.manifest)
-        if (!manifestChunk) return
-
-        const dir = resolve(environment.config.root, output.dir ?? '')
-        const page = indexHtmlContent!
-        let result: PrerenderResult
+        const written = [...clientFiles, ...files]
         try {
-          result = await prerender({
-            outputMode: outputMode ?? 'server',
-            entry: join(dir, entry ?? manifestChunk),
-            manifestChunk: join(dir, manifestChunk),
-            clientDir,
-            documentBase: documentBase(page),
-            baseHref: resolvedConfig.base || '/',
-            sourcemap: !!output.sourcemap,
-            needsAllPages: () => {
-              const version = installedAngularVersion(environment.config.root)
-              return !version || version.major > 22 || (version.major === 22 && version.minor >= 2)
-            },
-          })
-        } catch (error) {
-          if (!(error instanceof ServerLoadError)) throw error
-          return giveUp(
-            `Node.js cannot load ${join(dir, entry ?? manifestChunk)}. ${error.message}`,
-          )
-        }
-        if (result.errors.length) this.error(result.errors.join('\n\n'))
-        for (const route of result.missing) {
-          this.warn(`there is no page for the route '${route}': the content returned was empty.`)
-        }
+          const clientDir = clientOutDir(environment.config)
+          if (!serverBuild.clientPage || !clientDir) {
+            return giveUp(
+              `it found no page of a client build${clientDir ? ` in ${clientDir}` : ''}. Build the ` +
+                'client first (`vite build --app`, with `client` first in `environments`), or set ' +
+                '`environments.client.build.outDir`.' +
+                manyPages(environment.config, clientOtherPages),
+            )
+          }
+          if (output.format !== 'es') {
+            return giveUp(`the server is built as \`${output.format}\`, not as an ES module.`)
+          }
+          const { entry, manifestChunk } = serverChunks(bundle, serverBuild.manifest)
+          if (!manifestChunk) return
 
-        await addPrerendered(join(dir, manifestChunk), result)
-        const { pages } = result
-        logPages(pages)
-        if (!pages.length && !outputMode) return
-        // Like the CLI, the client's page is index.csr.html, since a prerendered
-        // `/` takes the place of index.html. An app shell has its place.
-        if (!pages.some(({ file }) => file === 'index.csr.html')) {
-          await writePages(clientDir, [{ file: 'index.csr.html', content: csrPage(page) }])
-        }
-        await writePages(clientDir, pages)
-        // A static host in front of the server would serve the page that is not rendered.
-        if (outputMode === 'server' && !pages.some(({ file }) => file === 'index.html')) {
-          await rm(join(clientDir, 'index.html'), { force: true })
+          const page = indexHtmlContent!
+          let result: PrerenderResult
+          try {
+            result = await prerender({
+              outputMode: outputMode ?? 'server',
+              entry: join(dir, entry ?? manifestChunk),
+              manifestChunk: join(dir, manifestChunk),
+              clientDir,
+              documentBase: documentBase(page),
+              baseHref: resolvedConfig.base || '/',
+              sourcemap: !!output.sourcemap,
+              needsAllPages: () => {
+                const version = installedAngularVersion(environment.config.root)
+                return (
+                  !version || version.major > 22 || (version.major === 22 && version.minor >= 2)
+                )
+              },
+            })
+          } catch (error) {
+            if (!(error instanceof ServerLoadError)) throw error
+            return giveUp(
+              `Node.js cannot load ${join(dir, entry ?? manifestChunk)}. ${error.message}`,
+            )
+          }
+          if (result.errors.length) this.error(result.errors.join('\n\n'))
+          for (const route of result.missing) {
+            this.warn(`there is no page for the route '${route}': the content returned was empty.`)
+          }
+
+          await addPrerendered(join(dir, manifestChunk), result)
+          const { pages } = result
+          logPages(pages)
+          if (!pages.length && !outputMode) return
+          // Like the CLI, the client's page is index.csr.html, since a prerendered
+          // `/` takes the place of index.html. An app shell has its place.
+          const clientPages: Pick<Page, 'file' | 'content'>[] = [...pages]
+          if (!pages.some(({ file }) => file === 'index.csr.html')) {
+            clientPages.push({
+              file: 'index.csr.html',
+              content: insertAll(pageText(page), csrInsertions(page, serverBuild.csrCss)),
+            })
+          }
+          written.push(...clientPages.map(({ file }) => join(clientDir, file)))
+          await writePages(clientDir, clientPages)
+          // A static host in front of the server would serve the page that is not rendered.
+          if (outputMode === 'server' && !pages.some(({ file }) => file === 'index.html')) {
+            await rm(join(clientDir, 'index.html'), { force: true })
+          }
+        } catch (error) {
+          // The CLI writes no files then. A server or a client without the prerendered pages must
+          // not look like a build that can be deployed.
+          await Promise.all(
+            written.map((file) =>
+              rm(file, { force: true, maxRetries: 5 }).catch((reason: unknown) =>
+                this.warn(`could not remove ${file} of the failed build: ${String(reason)}`),
+              ),
+            ),
+          )
+          throw error
         }
       },
     },
@@ -1392,6 +1587,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             environment.config,
             true,
             '',
+            clientOtherPages,
             inlineCriticalCss ? { base: resolvedConfig.base } : undefined,
           ))
         } else if (round?.failed) {
@@ -1399,7 +1595,7 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
             'the client build failed, so the embedded index.html (served as index.server.html and ' +
             'index.csr.html) comes from the previous client build and may be stale.'
         }
-        server.page = clientKey(page, css)
+        server.page = clientKey(page, css, clientEntryPoints)
         if (warning && !server.warned) {
           server.warned = true
           this.warn(warning)
@@ -1410,10 +1606,15 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         const support = entry === undefined ? undefined : await detectSupport(entry, warn)
         // One line each (see CriticalCssCode), and the CSS file count may change between rounds.
         const criticalCss = criticalCssCode(support, page, css, resolvedConfig.base, warn)
-        const contract = contractCode(
-          page,
-          entry === undefined ? undefined : await eventDispatchContract(entry, warn),
+        const csrCss = await csrCriticalCss(support, page, css, pageOptions(), warn)
+        const csr = insertionsCode(csrInsertions(page, csrCss))
+        const contract = insertionsCode(
+          contractInsertions(
+            page,
+            entry === undefined ? undefined : await eventDispatchContract(entry, warn),
+          ),
         )
+        const entryPoints = entryPointsCode(clientEntryPoints)
 
         // One line, so the code after it keeps its line in the source map. A
         // template literal reads CRLF and CR as LF, so the text is the same as
@@ -1422,10 +1623,11 @@ export function ssrManifestPlugin(options: SsrManifestPluginOptions): Plugin {
         return {
           code: code
             .replaceAll(PAGE_SIZE_TOKEN, String(pageSize(page)))
-            .replaceAll(PAGE_NGCM_TOKEN, String(ngcmOffset(page)))
+            .replaceAll(CSR_TOKEN, () => csr)
             .replaceAll(CSS_FIELDS_TOKEN, () => criticalCss.fields)
             .replaceAll(CSS_ASSETS_TOKEN, () => criticalCss.assets)
             .replaceAll(CONTRACT_TOKEN, () => contract)
+            .replaceAll(ENTRY_POINTS_TOKEN, () => entryPoints)
             .replaceAll(PAGE_TOKEN, () => literal),
           map: null,
         }

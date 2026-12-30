@@ -17,7 +17,7 @@ import { basename, dirname, join } from 'node:path'
 
 import { normalizePath } from 'vite'
 import { expect, it, onTestFinished, vi } from 'vitest'
-import { startVitest, type TestUserConfig, type Vitest } from 'vitest/node'
+import { startVitest, type Vitest } from 'vitest/node'
 
 import { angular, type PluginOptions } from '../vite-plugin/index.js'
 
@@ -100,12 +100,7 @@ function project(): string {
 }
 
 /** Starts Vitest in `root`. `compiled` has the files that it did not take from the cache. */
-async function start(
-  root: string,
-  options: PluginOptions,
-  watch = false,
-  test: TestUserConfig = {},
-) {
+async function start(root: string, options: PluginOptions, watch = false) {
   const compiled: string[] = []
   const vitest = await startVitest(
     'test',
@@ -119,7 +114,6 @@ async function start(
       reporters: [],
       fsModuleCache: true,
       fsModuleCachePath: join(root, 'cache'),
-      ...test,
     },
     {
       resolve: { tsconfigPaths: true },
@@ -139,12 +133,8 @@ async function start(
   return { vitest, compiled, text }
 }
 
-async function run(
-  root: string,
-  options: PluginOptions = { zoneless: true },
-  test: TestUserConfig = {},
-) {
-  const { vitest, compiled, text } = await start(root, options, false, test)
+async function run(root: string, options: PluginOptions = { zoneless: true }) {
+  const { vitest, compiled, text } = await start(root, options)
   await vitest.close()
   return { compiled: compiled.sort(), text: text() }
 }
@@ -247,11 +237,8 @@ it('takes no `platformBrowser()` from the cache for a library that is now partia
       it('tells', ({ task }) => void (task.meta.text = platform))
     `,
   })
-  const exclude = ['lib']
-  const optimizer = { deps: { optimizer: { ssr: { enabled: true, exclude } } } }
   expect((await run(root)).text).toBe('browser')
-  expect((await run(root, { zoneless: true, linkerExclude: exclude })).text).toBe('dynamic')
-  expect((await run(root, undefined, optimizer)).text).toBe('dynamic')
+  expect((await run(root, { zoneless: true, linkerExclude: ['lib'] })).text).toBe('dynamic')
   expect((await run(root)).text).toBe('browser')
 })
 

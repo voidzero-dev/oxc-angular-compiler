@@ -1,5 +1,6 @@
 import { resolveConfig, type Plugin, type ResolvedConfig } from 'vite'
 
+import { lightningCssOptions } from './css-target.js'
 import { renewStyleImports } from './style-imports.js'
 
 /**
@@ -56,7 +57,17 @@ export class RolldownStyles {
   async #load(root: string): Promise<void> {
     const nodeEnv = process.env['NODE_ENV']
     this.config = await resolveConfig(
-      { root, configFile: false, envDir: false, logLevel: 'warn' },
+      {
+        root,
+        configFile: false,
+        envDir: false,
+        logLevel: 'warn',
+        css: {
+          lightningcss: lightningCssOptions(),
+          // As in the hook `config` of the plugin.
+          preprocessorOptions: { scss: { quietDeps: true }, sass: { quietDeps: true } },
+        },
+      },
       'build',
       'production',
       'production',

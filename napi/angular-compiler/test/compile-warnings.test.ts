@@ -1,3 +1,7 @@
+import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+
 import type { Plugin, PluginOption } from 'vite'
 import { describe, expect, it } from 'vitest'
 
@@ -24,7 +28,7 @@ import { DIRECTIVES } from './missing';
 const UNREADABLE_WARNING = "Could not read what 'DIRECTIVES' in '@Component.imports' of 'A' is."
 
 /** What the plugin reports for a file, and what it compiles it to. */
-async function compile(options: PluginOptions, source: string) {
+async function compile(options: PluginOptions, source: string, file = 'a.ts') {
   const plugin = (angular(options) as PluginOption[]).find(
     (candidate): candidate is Plugin =>
       !!candidate && 'name' in candidate && candidate.name === '@oxc-angular/vite',
@@ -35,9 +39,10 @@ async function compile(options: PluginOptions, source: string) {
   const context = {
     error: ({ message }: { message: string }) => void errors.push(message),
     warn: ({ message }: { message: string }) => void warnings.push(message),
+    addWatchFile() {},
   }
-  const result = await plugin.transform.handler.call(context as any, source, 'a.ts')
-  return { code: (result as { code: string }).code, errors, warnings }
+  const result = await plugin.transform.handler.call(context as any, source, file, {} as any)
+  return { code: (result as { code: string } | undefined)?.code, errors, warnings }
 }
 
 describe('compile warnings', () => {
@@ -82,6 +87,40 @@ function next(): any { return next(); }
         "This is thrown when the value is read: 'next()' needs itself.",
     ])
     expect(code).toContain('next()')
+  })
+
+  // The components of an app don't read a list with such a name, which mostly is that of a class. The
+  // file of the list has no decorator, for which alone it would not be compiled.
+  it('tell of a list that components do not find, in the file that has it', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'compile-warnings-')))
+    try {
+      const directive = `import { Directive } from '@angular/core'
+@Directive({ selector: '[a]' }) export class A {}`
+      writeFileSync(join(root, 'a.ts'), directive)
+      const list = (name: string) => `import { forwardRef } from '@angular/core'
+import { A } from './a'
+export const ${name} = [forwardRef(() => [A])]`
+      const warningsFor = async (name: string, options: PluginOptions = {}) => {
+        const tsconfig = join(root, 'tsconfig.json')
+        writeFileSync(tsconfig, '{}')
+        const file = join(root, 'shared.ts')
+        writeFileSync(file, list(name))
+        const compiled = await compile({ tsconfig, ...options }, list(name), file)
+        expect(compiled.errors).toEqual([])
+        return compiled.warnings
+      }
+      expect(await warningsFor('Shared')).toEqual([
+        expect.stringMatching(
+          /shared\.ts:3:14\n.*'Shared' of another file in its 'imports' gets none of its classes/s,
+        ),
+      ])
+      expect(await warningsFor('SharedImports')).toEqual([])
+      // The compiler reads all lists for a library, and Angular itself reports it in JIT mode.
+      expect(await warningsFor('Shared', { compilationMode: 'partial' })).toEqual([])
+      expect(await warningsFor('Shared', { jit: true })).toEqual([])
+    } finally {
+      rmSync(root, { recursive: true, force: true, maxRetries: 5 })
+    }
   })
 
   it('come next to the errors', async () => {

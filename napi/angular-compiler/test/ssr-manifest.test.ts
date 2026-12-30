@@ -69,7 +69,8 @@ const fakeSsrPackage = (name: string, dir = 'node_modules') => ({
 /**
  * Writes `node_modules/@angular/ssr/package.json` in `root` with `dependencies`.
  * `compiler` is the code of a `beasties/compiler` next to it, or the dir of a
- * real beasties package to link there.
+ * real beasties package to link there. Without beasties in the `dependencies`,
+ * it has a copy, as before 22.2.
  */
 function writeSsrPackage(
   root: string,
@@ -87,6 +88,10 @@ function writeSsrPackage(
       exports: { './package.json': { default: './package.json' }, '.': './index.mjs' },
     }),
   )
+  if (!dependencies.beasties) {
+    mkdirSync(join(ssr, 'third_party/beasties'), { recursive: true })
+    writeFileSync(join(ssr, 'third_party/beasties/index.js'), FAKE_BEASTIES)
+  }
   if (compiler === undefined) return
   const beasties = join(ssr, 'node_modules/beasties')
   mkdirSync(dirname(beasties), { recursive: true })
@@ -97,10 +102,18 @@ function writeSsrPackage(
   mkdirSync(beasties)
   writeFileSync(
     join(beasties, 'package.json'),
-    '{ "name": "beasties", "type": "module", "exports": { "./compiler": "./compiler.mjs" } }',
+    '{ "name": "beasties", "type": "module", "exports": { ".": "./index.mjs", "./compiler": "./compiler.mjs" } }',
   )
+  writeFileSync(join(beasties, 'index.mjs'), FAKE_BEASTIES)
   writeFileSync(join(beasties, 'compiler.mjs'), compiler)
 }
+
+/** A beasties that finds all CSS critical, except `.unused{}`. */
+const FAKE_BEASTIES = `
+  export default class {
+    async process(html) { return html.replaceAll('.unused{}', '') }
+  }
+`
 
 /** A beasties compiler whose plan of a sheet is `['plan', href, css]`. */
 const FAKE_COMPILER = `
@@ -785,7 +798,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
     it('keeps the text of the watch placeholders in the page and in user code', async () => {
       // The placeholders of `vite build --app --watch`, as text in a normal build.
       const tokens =
-        '__oxc_angular_index_html__ __oxc_angular_index_html_size__ __oxc_angular_index_html_ngcm__'
+        '__oxc_angular_index_html__ __oxc_angular_index_html_size__ __oxc_angular_index_html_csr__'
       const page = `<html><body><p>${tokens}</p></body></html>`
       const result = await buildAndRun(
         {
@@ -923,18 +936,22 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         order = ['client', 'ssr'],
         options = {},
         base = '/',
+        input,
       }: {
         builder?: boolean
         watch?: boolean | string[]
         order?: string[]
         options?: SsrManifestPluginOptions
         base?: string
+        /** The input of the client. */
+        input?: string | string[] | Record<string, string>
       } = {},
     ) {
       const plugin = ssrManifestPlugin(options) as any
       plugin.configResolved({ root, base })
+      const client = { build: { outDir: 'dist/client', rolldownOptions: { input } } }
       const environments = Object.fromEntries(
-        order.map((name) => [name, name === 'client' ? { build: { outDir: 'dist/client' } } : {}]),
+        order.map((name) => [name, name === 'client' ? client : {}]),
       )
       const warnings: string[] = []
       const watched: string[] = []
@@ -1140,7 +1157,9 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(code).toMatch(
           /text: \(\) => Promise\.resolve\(__oxc_angular_index_html_[0-9a-f]{16}__\),/,
         )
-        expect(code).toMatch(/const __oxc_ngcmAt = __oxc_angular_index_html_ngcm_[0-9a-f]{16}__;/)
+        expect(code).toMatch(
+          /const __oxc_indexCsrHtml = __oxc_pageWith\(__oxc_angular_index_html_csr_[0-9a-f]{16}__\);/,
+        )
         expect(code).not.toContain('/src/main.ts')
         const first = build.render(code!)
         build.clientEnd()
@@ -1152,7 +1171,9 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(out).not.toContain('__oxc_angular')
         // One copy of the page, for both assets; index.csr.html adds ngcm.
         expect(out!.split(BUILT)).toHaveLength(2)
-        expect(out).toContain(`const __oxc_ngcmAt = ${BUILT.indexOf('<body>') + 5};`)
+        expect(out).toContain(
+          `__oxc_pageWith([[${BUILT.indexOf('<body>') + 5}, " ngcm=\\"\\"", 8]]);`,
+        )
         expect(await readPages(out!)).toEqual({
           names: ['index.csr.html', 'index.server.html'],
           csr: { size: 138, hash: '', text: BUILT.replace('<body>', '<body ngcm="">') },
@@ -1174,6 +1195,37 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         await build.clientBundle(page(NEXT))
         expect(await third).toContain(filled(NEXT))
         expect(build.warnings).toEqual([])
+      })
+
+      it('fills in the files of the lazy routes, and rebuilds the server when they change', async () => {
+        const build = watchApp()
+        await startClientWatcher(build)
+        const lazy = (root: string, name: string) => ({
+          [`assets/${name}.js`]: {
+            type: 'chunk',
+            fileName: `assets/${name}.js`,
+            isEntry: false,
+            isDynamicEntry: true,
+            facadeModuleId: join(root, 'src/lazy.ts'),
+            imports: ['external'],
+          },
+        })
+        const [root] = roots.slice(-1)
+        await build.clientStart()
+        const [code] = await build.server(ENGINE)
+        const rendered = build.render(code!)
+        await build.clientBundle({ ...page(BUILT), ...lazy(root, 'lazy-1') })
+        const { entryPointToBrowserMapping } = readApp((await rendered)!)
+        expect(JSON.parse(JSON.stringify(entryPointToBrowserMapping))).toEqual({
+          'src/lazy.ts': ['/assets/lazy-1.js'],
+        })
+        const [stamp] = build.watched
+        await build.clientStart()
+        await build.clientBundle({ ...page(BUILT), ...lazy(root, 'lazy-1') })
+        expect(readFileSync(stamp, 'utf-8')).toBe('')
+        await build.clientStart()
+        await build.clientBundle({ ...page(BUILT), ...lazy(root, 'lazy-2') })
+        expect(readFileSync(stamp, 'utf-8')).not.toBe('')
       })
 
       it('waits for the first client round once the client watcher exists', async () => {
@@ -1392,7 +1444,7 @@ describe('SSR Manifest Generation (Issue #60)', () => {
 
       it('fills in only its own placeholders, not their text in the page or user code', async () => {
         const tokens =
-          '__oxc_angular_index_html__ __oxc_angular_index_html_size__ __oxc_angular_index_html_ngcm__'
+          '__oxc_angular_index_html__ __oxc_angular_index_html_size__ __oxc_angular_index_html_csr__'
         const PAGE = `<html><body><p>${tokens}</p></body></html>`
         const build = watchApp()
         await build.clientStart()
@@ -1490,6 +1542,108 @@ describe('SSR Manifest Generation (Issue #60)', () => {
       }
     })
 
+    describe('a page that is not index.html in the root', () => {
+      const htmlAsset = (fileName: string, source = BUILT) => ({
+        [fileName]: { type: 'asset', fileName, source },
+      })
+      const chunk = { 'index.js': { type: 'chunk', fileName: 'index.js' } }
+
+      it('is taken from the client bundle when it is the only one', async () => {
+        for (const watch of [false, true]) {
+          const build = app(tempRoot(), { builder: true, watch })
+          await build.clientStart()
+          await build.clientBundle({ ...chunk, ...htmlAsset('src/index.oxc.html') })
+          const [code] = await build.server(ENGINE)
+          expect(watch ? await build.render(code!) : code).toContain('/assets/index-abc.js')
+          expect(build.warnings).toEqual([])
+        }
+      })
+
+      it('is the HTML input of the client among other files', async () => {
+        for (const value of [
+          'src/app.html',
+          ['src/app.html', 'src/main.ts'],
+          { app: 'src/app.html' },
+          '/src/app.html',
+        ]) {
+          const root = tempRoot()
+          mkdirSync(join(root, 'src'))
+          writeFileSync(join(root, 'src/app.html'), SOURCE)
+          const build = app(root, { builder: true, input: value })
+          await build.clientStart()
+          await build.clientBundle({
+            ...chunk,
+            ...htmlAsset('stats.html', 'stats'),
+            ...htmlAsset('src/app.html'),
+          })
+          const [code] = await build.server(ENGINE)
+          expect(code).toContain('/assets/index-abc.js')
+          expect(build.warnings).toEqual([])
+        }
+      })
+
+      it('is the HTML input with the name index.html', async () => {
+        for (const watch of [false, true]) {
+          const build = app(tempRoot(), {
+            builder: true,
+            watch,
+            input: ['src/silent.html', 'src/index.html'],
+          })
+          await build.clientStart()
+          await build.clientBundle({
+            ...chunk,
+            ...htmlAsset('src/silent.html', 'silent'),
+            ...htmlAsset('src/index.html'),
+          })
+          const [code] = await build.server(ENGINE)
+          expect(watch ? await build.render(code!) : code).toContain('/assets/index-abc.js')
+          expect(build.warnings).toEqual([])
+        }
+      })
+
+      it('is found in the client outDir of an earlier run, and in the source', async () => {
+        const root = tempRoot()
+        mkdirSync(join(root, 'dist/client/src'), { recursive: true })
+        // With `base: './'`, relative to the page.
+        const built = BUILT.replace(
+          '<head>',
+          '<head><link rel="stylesheet" href="../assets/index.css">',
+        )
+        writeFileSync(join(root, 'dist/client/src/app.html'), built)
+        mkdirSync(join(root, 'dist/client/assets'))
+        writeFileSync(join(root, 'dist/client/assets/index.css'), '.a{}')
+        const [code] = await app(root, { input: 'src/app.html', base: './' }).server(ENGINE)
+        expect(code).toContain('/assets/index-abc.js')
+        expect(await readApp(code!).assets['index.css'].text()).toBe('.a{}')
+
+        rmSync(join(root, 'dist'), { recursive: true, maxRetries: 5 })
+        mkdirSync(join(root, 'src'))
+        writeFileSync(join(root, 'src/app.html'), SOURCE.replace('main.ts', 'other.ts'))
+        const build = app(root, { input: join(root, 'src/app.html') })
+        const [source] = await build.server(ENGINE)
+        expect(source).toContain('/src/other.ts')
+        expect(build.warnings).toEqual([
+          expect.stringContaining(`embedding the source ${join(root, 'src/app.html')}`),
+        ])
+      })
+
+      it('is named by the warning when there are more', async () => {
+        const root = tempRoot()
+        rmSync(join(root, 'index.html'))
+        const hint =
+          'The client has the pages a.html, b/c.html: name only the one of the app index.html.'
+        const build = app(root, { builder: true })
+        await build.clientStart()
+        await build.clientBundle({ ...htmlAsset('a.html'), ...htmlAsset('b/c.html') })
+        await build.server(ENGINE)
+        expect(build.warnings).toEqual([expect.stringContaining(hint)])
+
+        const apart = app(root, { input: ['a.html', 'b/c.html'] })
+        await apart.server(ENGINE)
+        expect(apart.warnings).toEqual([expect.stringContaining(hint)])
+      })
+    })
+
     it('falls back to a minimal page without any index.html', async () => {
       const root = tempRoot()
       rmSync(join(root, 'index.html'))
@@ -1570,8 +1724,8 @@ describe('SSR Manifest Generation (Issue #60)', () => {
           size: Buffer.byteLength(REBASED),
           hash: '',
         })
-        // The CSS is in the code once, as a JSON string.
-        expect(code.split('content:\\"\\\\f101\\"')).toHaveLength(2)
+        // The CSS is in the code as a JSON string, once here and once for index.csr.html.
+        expect(code.split('content:\\"\\\\f101\\"')).toHaveLength(3)
       })
 
       it('gives @angular/ssr 22.2+ the plans of its own beasties, and the nonce', async () => {
@@ -1659,6 +1813,145 @@ describe('SSR Manifest Generation (Issue #60)', () => {
         expect(await manifest.assets['index-abc.css'].text()).toBe(REBASED)
         expect(build.warnings).toHaveLength(1)
         expect(build.warnings[0]).toMatch(/^could not read @angular\/ssr\/package\.json from /)
+      })
+
+      describe('of index.csr.html', () => {
+        const SCRIPT =
+          "document.querySelectorAll('link[data-beasties-media]').forEach(function(l){" +
+          "l.media=l.getAttribute('data-beasties-media');l.removeAttribute('data-beasties-media')})"
+        const LINK = '<link rel="stylesheet" crossorigin href="./assets/index-abc.css">'
+        /** What a link of the page becomes. */
+        const inlined = (link: string, css: string, media = 'all', nonce = '') =>
+          `<style${nonce}>${css}</style>` +
+          `${link.replace('<link', `<link media="print" data-beasties-media="${media}"`)}` +
+          `<noscript>${link}</noscript>`
+        const csr = ({ assets }: any): Promise<string> => assets['index.csr.html'].text()
+
+        it('is inlined by the build, as in the CLI', async () => {
+          const bundle = {
+            ...page(CSS_PAGE),
+            // Only what beasties finds critical.
+            ...cssAsset('assets/index-abc.css', `${CSS}.unused{}`),
+            ...cssAsset('assets/lazy.css', '.lazy{}'),
+          }
+          const html = CSS_PAGE.replace(LINK, () => inlined(LINK, REBASED))
+            .replace('<body', '<body ngcm=""')
+            .replace('</body>', `<script>${SCRIPT}</script></body>`)
+          for (const root of [tempRoot(), newRoot()]) {
+            const { app, warnings } = await manifest(root, bundle)
+            expect(await csr(app)).toBe(html)
+            expect(app.assets['index.csr.html'].size).toBe(Buffer.byteLength(html))
+            expect(await app.assets['index.server.html'].text()).toBe(served(CSS_PAGE))
+            expect(warnings).toEqual([])
+
+            const off = await manifest(root, bundle, { inlineCriticalCss: false })
+            expect(await csr(off.app)).toBe(CSS_PAGE.replace('<body', '<body ngcm=""'))
+          }
+        })
+
+        it('has the nonce of the page, and the media of the links', async () => {
+          const all = '<link rel="stylesheet" href="/assets/print.css">'
+          const wide = '<link media="(width &gt;= 1px)" href="/assets/print.css" rel="stylesheet">'
+          // These stay as they are.
+          const others =
+            // The page does not wait for these.
+            '<link rel="stylesheet" href="/assets/print.css" media=" PRINT ">' +
+            `<link rel="stylesheet" href="/assets/print.css" media="print" onload="this.media='all'">` +
+            '<link rel="stylesheet" href="/assets/print.css" onload="loaded()">' +
+            '<link rel="stylesheet" href="/assets/print.css" disabled>' +
+            '<link rel="stylesheet" href="https://other.test/assets/print.css">' +
+            '<link rel="stylesheet" href="/assets/missing.css">' +
+            '<link rel="stylesheet" href="/assets/print.css" data-beasties-skip>' +
+            '<!-- <link rel="stylesheet" href="/assets/print.css"> -->'
+          const { app } = await manifest(newRoot(), {
+            ...page(
+              `<head>${all}\r\n${wide}${others}</head><body ngcm><app-root ngCspNonce='a"&amp;b'>`,
+            ),
+            ...cssAsset('assets/print.css', 'a{content:"</style><style>"}'),
+          })
+          const nonce = ' nonce="a&quot;&amp;b"'
+          const css = 'a{content:"<\\/style><\\style>"}'
+          expect(await csr(app)).toBe(
+            `<head>${inlined(all, css, 'all', nonce)}\n` +
+              `${inlined(wide, `@media (width >= 1px){${css}}`, '(width >= 1px)', nonce)}${others}</head>` +
+              `<body ngcm><app-root ngCspNonce='a"&amp;b'><script${nonce}>${SCRIPT}</script>`,
+          )
+        })
+
+        it('is not in the page of a later build of the server', async () => {
+          const css = `${CSS}a{content:"<style></style>"}`
+          const first = await manifest(newRoot(), {
+            ...page(CSS_PAGE),
+            ...cssAsset('assets/index-abc.css', css),
+          })
+          const root = tempRoot(await csr(first.app))
+          mkdirSync(join(root, 'dist/client/assets'))
+          writeFileSync(join(root, 'dist/client/assets/index-abc.css'), css)
+          for (const file of ['index.html', 'index.csr.html']) {
+            const [code] = await app(root).server(ENGINE)
+            const later = readApp(code!)
+            expect(await later.assets['index.server.html'].text()).toBe(served(CSS_PAGE))
+            expect(await csr(later)).toBe(await csr(first.app))
+            if (file === 'index.html') {
+              renameSync(
+                join(root, 'dist/client/index.html'),
+                join(root, 'dist/client/index.csr.html'),
+              )
+            }
+          }
+        })
+
+        it('follows the client in watch mode', async () => {
+          const build = app(newRoot(), { builder: true, watch: true })
+          await build.clientStart()
+          const [code] = await build.server(ENGINE)
+          await build.clientBundle({
+            ...page(CSS_PAGE),
+            ...cssAsset('assets/index-abc.css', '.a{}'),
+          })
+          expect(await csr(readApp((await build.render(code!))!))).toContain(inlined(LINK, '.a{}'))
+          await build.clientStart()
+          await build.server(ENGINE)
+          await build.clientBundle({
+            ...page(CSS_PAGE),
+            ...cssAsset('assets/index-abc.css', '.b{}'),
+          })
+          expect(await csr(readApp((await build.render(code!))!))).toContain(inlined(LINK, '.b{}'))
+        })
+
+        it('is left out with a warning when beasties cannot be loaded', async () => {
+          const root = tempRoot()
+          rmSync(join(root, 'node_modules/@angular/ssr/third_party'), {
+            recursive: true,
+            maxRetries: 5,
+          })
+          const { app, warnings } = await manifest(root, {
+            ...page(CSS_PAGE),
+            ...cssAsset('assets/index-abc.css', CSS),
+          })
+          expect(await csr(app)).toBe(CSS_PAGE.replace('<body', '<body ngcm=""'))
+          expect(await app.assets['index-abc.css'].text()).toBe(REBASED)
+          expect(warnings).toEqual([
+            expect.stringMatching(/^could not inline the critical CSS of index\.csr\.html: Error/),
+          ])
+        })
+
+        it.skipIf(!REAL_BEASTIES)('is what the real beasties finds in the page', async () => {
+          const screen = '<link rel="stylesheet" href="./assets/screen.css" media="screen">'
+          const { app, warnings } = await manifest(newRoot({ link: REAL_BEASTIES! }), {
+            ...page(CSS_PAGE.replace('</head>', `${screen}</head>`)),
+            ...cssAsset(
+              'assets/index-abc.css',
+              ':root{--a:1}.unused{color:red}app-root{background:url(a.png)}app-root .b{top:0}',
+            ),
+            ...cssAsset('assets/screen.css', '.unused{top:0}'),
+          })
+          expect(await csr(app)).toContain(
+            inlined(LINK, ':root{--a:1}app-root{background:url(assets/a.png)}') +
+              inlined(screen, '', 'screen'),
+          )
+          expect(warnings).toEqual([])
+        })
       })
 
       it('turns inlining off with inlineCriticalCss: false', async () => {

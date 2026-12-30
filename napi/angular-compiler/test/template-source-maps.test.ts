@@ -242,7 +242,7 @@ describe('template source maps', () => {
     ])
     expect(textOf(calls, 'ɵɵrepeaterCreate', PAGE)).toEqual(['@for (item of items; track item) {'])
 
-    const template = chunk.map!.sources.findIndex((source) => basename(source).endsWith('.html'))
+    const template = chunk.map!.sources.findIndex((source) => basename(source!).endsWith('.html'))
     expect(chunk.map!.sourcesContent![template]).toBe(TEMPLATE)
 
     const expected = await ngtscCalls()

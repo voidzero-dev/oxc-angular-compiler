@@ -128,6 +128,7 @@ async function transform(options: PluginOptions, root: string): Promise<string> 
       } as any,
       SOURCE,
       normalizePath(join(root, 'src/app.component.ts')),
+      {} as any,
     )
     return (result as { code: string }).code
   } catch (error) {
@@ -182,7 +183,7 @@ describe('angularVersion default', () => {
   })
 })
 
-describe('an Angular that is not supported', () => {
+describe('warnings about the version', () => {
   /** The warnings of `run`, with a config of Vite for a project with `version`. */
   async function warnings(
     version: string | undefined,
@@ -209,7 +210,7 @@ describe('an Angular that is not supported', () => {
       server: { middlewareMode: true, ws: false, watch: null },
       preview: { port: 0 },
     })
-    return messages.filter((message) => message.includes('is not supported'))
+    return messages.filter((message) => /is not supported|angularVersion/.test(message))
   }
   const build = async (config: InlineConfig) => (await createBuilder(config)).buildApp()
   const serve = async (config: InlineConfig) => {
@@ -217,23 +218,39 @@ describe('an Angular that is not supported', () => {
     await server.restart()
     await server.close()
   }
+  const show = async (config: InlineConfig) => (await preview(config)).close()
   const OLD = [
     '[@oxc-angular/vite] Angular 18.2.1 is not supported: the plugin is for Angular 19 and later. ' +
       'With an older version, the app may show nothing.',
   ]
 
-  it('is warned of once in each build and server', async () => {
+  it('tell of one that is not supported, once in each build and server', async () => {
     expect(await warnings('18.2.1', build)).toEqual(OLD)
     expect(await warnings('18.2.1', serve)).toEqual(OLD)
     const angularVersion = { major: 18, minor: 2, patch: 1 }
-    expect(await warnings('19.0.0', serve, { angularVersion })).toEqual(OLD)
+    expect(await warnings(undefined, serve, { angularVersion })).toEqual(OLD)
   })
 
-  it('is not warned of when it is supported or not known, or nothing is compiled', async () => {
+  it('do not when it is supported or not known, or nothing is compiled', async () => {
     expect(await warnings('19.0.0', build)).toEqual([])
     expect(await warnings('0.0.0-PLACEHOLDER', serve)).toEqual([])
     expect(await warnings(undefined, serve)).toEqual([])
-    const show = async (config: InlineConfig) => (await preview(config)).close()
     expect(await warnings('18.2.1', show)).toEqual([])
+  })
+
+  // The linker would say that the app has to be updated.
+  it('tell of an option that says another version than the installed one', async () => {
+    const angularVersion = { major: 21, minor: 0, patch: 0 }
+    const expected = [
+      '[@oxc-angular/vite] the option angularVersion is 21.0.0, but Angular 22.3.4 is installed. ' +
+        'Remove the option from angular() in the Vite config: the plugin then takes the version ' +
+        'that is installed.',
+    ]
+    expect(await warnings('22.3.4', build, { angularVersion })).toEqual(expected)
+    expect(await warnings('22.3.4', serve, { angularVersion })).toEqual(expected)
+    expect(await warnings('21.1.0', build, { angularVersion })).toHaveLength(1)
+    expect(await warnings('21.0.9', build, { angularVersion })).toEqual([])
+    expect(await warnings(undefined, build, { angularVersion })).toEqual([])
+    expect(await warnings('22.3.4', show, { angularVersion })).toEqual([])
   })
 })

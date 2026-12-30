@@ -153,7 +153,7 @@ Karma has no equivalent. There are two ways, and the user decides:
 
    ```bash
    npm uninstall @angular/build karma karma-chrome-launcher karma-coverage karma-jasmine karma-jasmine-html-reporter jasmine-core @types/jasmine
-   npm i -D vitest@^5 vite@^8 jsdom sass@^1
+   npm i -D vitest@^5 vite@^8 jsdom sass-embedded@^1
    ```
 
    If `@angular/build` has to stay, because a library is built with it, take `vitest@^4.1`: with 5, `ng update` to

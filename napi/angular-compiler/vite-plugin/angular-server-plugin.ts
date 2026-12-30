@@ -5,6 +5,10 @@ import type { EnvironmentOptions, Plugin } from 'vite'
 
 import { findPackageJson, readPackageJson } from './utils/package-json.js'
 
+// The configs with a warning of `external`, by what Vite resolves them from: `vite build --app` does
+// that again for each environment.
+const warnedOfExternal = new WeakSet<object>()
+
 /**
  * Sets up the environments whose modules run on a server (SSR), in dev and in builds, like the
  * Angular CLI does:
@@ -13,6 +17,8 @@ import { findPackageJson, readPackageJson } from './utils/package-json.js'
  * - Angular packages are not external. Node.js would load them as they are published, partially
  *   compiled, and the defines do not reach an external package. The CLI bundles all packages. Here
  *   others stay external, as Vite cannot run CommonJS modules itself.
+ *
+ * An `external` entry of the user wins, with a warning if it is one of these packages.
  *
  * A library (`partial`) leaves its packages to the app that uses it, and its build `ngServerMode`,
  * too.
@@ -41,6 +47,27 @@ export function serverEnvironmentPlugin({ partial }: { partial: boolean }): Plug
         ...(!partial &&
           typeof resolveOptions?.noExternal !== 'boolean' &&
           resolveOptions?.external !== true && { resolve: { noExternal: packages() } }),
+      }
+    },
+    configResolved({ environments, logger, inlineConfig }) {
+      if (isTest || partial || warnedOfExternal.has(inlineConfig)) return
+      for (const [name, options] of Object.entries(environments)) {
+        const { external } = options.resolve
+        if (!isServerEnvironment(name, options) || !Array.isArray(external) || !external.length) {
+          continue
+        }
+        // Also one of its files, such as `@angular/common/http`.
+        const unlinked = external.filter((id) =>
+          packages().some((used) => id === used || id.startsWith(`${used}/`)),
+        )
+        if (!unlinked.length) continue
+        warnedOfExternal.add(inlineConfig)
+        logger.warn(
+          `The \`external\` packages of the environment \`${name}\` contain ${unlinked.join(', ')}. ` +
+            'Node.js loads them as they are published, so the server fails with "needs to be ' +
+            'compiled using the JIT compiler", or with a second copy of Angular. Remove them: ' +
+            'Angular and the packages that depend on it belong in the bundle.',
+        )
       }
     },
   }

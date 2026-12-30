@@ -1,5 +1,5 @@
 import type { StyleTargets } from '#binding'
-import type { ResolvedConfig } from 'vite'
+import type { CSSOptions, ResolvedConfig } from 'vite'
 
 /** The browsers each ECMAScript version stands for in a target (Vite's `esMap`). */
 const ES_BROWSERS: Record<string, string[]> = {
@@ -25,6 +25,22 @@ const BROWSERS: Record<string, keyof StyleTargets> = {
   ios: 'ios_saf',
   opera: 'opera',
   safari: 'safari',
+}
+
+/** `Features.LightDark` of Lightning CSS. */
+const LIGHT_DARK = 1 << 20
+
+/**
+ * What to add to the `css.lightningcss` of the user, so that `light-dark()` stays as it is, as in
+ * the Angular CLI. For older browsers, such as those of Vite's default `build.cssTarget`, Lightning
+ * CSS replaces it by variables that only follow a `color-scheme` of the same stylesheet: a dark mode
+ * that the app switches on stays light, and without a `color-scheme` there, both colours are lost.
+ */
+export function lightningCssOptions(
+  options?: CSSOptions['lightningcss'],
+): CSSOptions['lightningcss'] {
+  const isSet = options?.include !== undefined || options?.exclude !== undefined
+  return isSet ? undefined : { exclude: LIGHT_DARK }
 }
 
 /**

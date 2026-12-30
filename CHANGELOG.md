@@ -1,5 +1,102 @@
 # Changelog
 
+## 0.1.0 - 2026-12-30
+
+`^0.0.48` does not include this version. Set the range to `^0.1.0`. [Upgrading from 0.0.x](https://github.com/voidzero-dev/oxc-angular-compiler/blob/main/napi/angular-compiler/README.md#upgrading-from-00x) has the steps.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset=".github/assets/speed-0.1.0-dark.svg">
+  <img src=".github/assets/speed-0.1.0-light.svg" width="860" alt="Bar chart: in seven open source Angular projects, oxc-ngc checks the types 17 to 23 times faster than ngc. In four of them, vite build is 2.6 to 7.7 times faster than ng build. For PeerTube in 41 languages it is 1.8 times faster, and for Bitwarden 16 times faster than webpack.">
+</picture>
+
+### Breaking changes
+
+- Failed the build on mistakes in decorators that compiled silently before, as `ngc` does. Among them are a component without a template (NG2001) or in two NgModules (NG6007), `imports` with `standalone: false` (NG2010), and a class that an NgModule can't declare, import or export (NG6001 to NG6003). Fix the class, most likely in a spec or story file.
+- Failed the build on template syntax that the installed Angular does not have yet (NG5002), as `ngc` does, such as `n++` before Angular 22.3 or `[...list]` before 21.1. Update Angular, or write it in another way.
+- Failed the build on Sass errors in component styles, and on `angularCompilerOptions` that contradict each other or have unknown values (NG4002 to NG4005). Fix the stylesheet or the tsconfig.
+- Replaced `platformBrowserDynamic()` by `platformBrowser()`, as the Angular CLI does, so that the app does not contain the Angular compiler. If yours compiles templates at run time, add `import '@angular/compiler'` as the first line of `src/main.ts`.
+- Used the `angularCompilerOptions` of the tsconfig, as `ngc` and `ng build` do, unless `angular()` has an option of the same name. With `strictInjectionParameters: true`, which `ng new` writes, a constructor parameter without a token now fails the build (NG2003): give it a class as its type, or add `@Inject(TOKEN)`.
+- Kept `light-dark()` in the global styles of a build, as the Angular CLI does, where Vite rewrote it for older browsers. Browsers before Chrome 123, Firefox 120 and Safari 17.5 get no colour from it: if you need them, set `css.lightningcss.exclude` to `0`. Other new syntax in minified component styles is rewritten for the browsers of `build.cssTarget`, as in global styles.
+- Prerendered the routes with `RenderMode.Prerender` in a server build, which runs the app at build time. Set `prerender: false` to render them on request instead.
+- Rendered the pages in dev with the `reqHandler` of `src/server.ts` when that is the input of a server environment. Set the input only for builds to keep client rendering.
+- Bundled Angular and the packages that depend on it into the server build. List the packages that Node.js should load itself in `ssr.external`, but no Angular packages or libraries, which need the linker: the plugin warns about them.
+- Inlined the critical CSS of `index.csr.html`, the page of routes with `RenderMode.Client`, and loaded its stylesheets with an inline script, as in rendered pages. If your Content Security Policy blocks inline scripts, set `ngCspNonce` or `inlineCriticalCss: false`.
+- Ran inline `styles` and the `<style>` elements of templates through Vite: PostCSS, and with `inlineStylesExtension` Sass or Less. If you use one of these, check how those components look.
+- Refused a library that needs a newer Angular than the app has. Update Angular, or use an older version of the library. An old `angularVersion` in the Vite config has the same effect, and a warning names it: remove it.
+- Kept code behind `ngDevMode` in library builds with `compilationMode: 'partial'`, and failed them with NG3003 when a template uses a class whose file imports the component back, and the compiler would have to add the import of that class. Compare your package with its last release before you publish it.
+- Changed `@oxc-angular/vite/api`: what can't be read from another file, such as an imported `selector`, is in `warnings`, no longer in `errors`, so check both. Unknown values of `encapsulation`, `changeDetection` and `compilationMode` throw (write `'Emulated'`, not `'emulated'`), error positions are string indexes, no longer bytes, `extractComponentMetadataSync` leaves out a `changeDetection` that is not set, and JIT output imports inline styles as `angular:jit:style:inline;…`.
+
+### New
+
+- Added `oxc-ngc`, a command that type-checks a project and its templates like `ngc --noEmit`, also with `--watch`, for Angular 19 to 22. TypeScript 7 decides the types, so a few results differ from `ngc`.
+- Added the option `typeCheck`, off by default: type errors in the terminal and over the page in dev, and as a failed `vite build`. `@oxc-angular/vite/type-check` has the same check for other tools.
+- Added a guide for the migration from the Angular CLI, and a skill with which a coding agent does it.
+- Added the options `outputMode` (`'server'` or `'static'`, for prerendering), `strictStandalone`, `compileNonExportedClasses`, `onlyExplicitDeferDependencyImports`, `legacyOptionalChaining`, `i18nNormalizeLineEndingsInICUs` and `i18nPreserveWhitespaceForLegacyExtraction`.
+- Added module preloads for the lazy routes of rendered and prerendered pages (`@angular/ssr` 19.1 and later, client and server built in one run), as in the Angular CLI.
+- Added critical CSS for the pages of an app without a server with `inlineCriticalCss: true`, which needs the package `beasties`.
+- Added warnings for `@apply` and other at-rules of Tailwind CSS that are left in component styles, and for a list like `export const Shared = [forwardRef(() => [A, B])]`, whose classes a component of another file does not get.
+- Supported hot updates with Angular 19.0.1 to 19.2, and for a `template`, `templateUrl` or style field that is added, removed or switched.
+- Compiled component styles with Sass, Less and PostCSS in tsdown and plain Rolldown builds, and read their tsconfig.
+- Declared the license as `MIT AND Apache-2.0`, since the packages contain the type checker tsrs and code ported from TypeScript, and added the license texts to the packages, also those of all Rust crates in the native packages.
+
+### Fixes
+
+- Fixed recursive standalone components that did not render, `@let` in arrow functions, `@Optional()` on properties, and output for Angular 19 to 22.2 that used instructions of a newer version.
+- Fixed relative `url()` in component styles, also in imported stylesheets: the files are emitted or inlined, and copies that you made by hand can go.
+- Fixed `paths` and `baseUrl` of the tsconfig in the dev server and in Vitest: the option `tsconfig` now turns on Vite's `resolve.tsconfigPaths`, unless your config sets it or an entry of `paths` ends in `.d.ts`.
+- Fixed packages in `optimizeDeps.exclude`, which the dev server did not link, so that the page stayed empty. To leave a package partial, use `linkerExclude`.
+- Fixed `define` for `ngJitMode`, `ngDevMode` and `ngI18nClosureMode`, which had no effect in a production build, and `NODE_ENV=development` in an `.env` file, with which Angular was still built for production.
+- Fixed SSR for a client whose page is not `index.html` in the root, such as `src/index.html`, also in dev.
+- Fixed component styles with a rule that Lightning CSS can't read, such as `::ng-deep { … }` at the top level, which left the whole stylesheet unminified.
+- Fixed `url(/logo.png)` in component styles for a file in `public` when Vite has another `base` than `/`.
+- Fixed stale pages in dev after edits of shared Sass files, tokens, re-exported constants and JSON files, and Vitest 5 runs with an old template or stylesheet.
+- Fixed paths that are spelled in another case than on the disk on Windows and macOS, where `fileReplacements` could do nothing, so that a production build contained the development environment.
+- Fixed Sass deprecation warnings about the stylesheets of packages, which the Angular CLI does not show either, and error messages in dev for components that are deleted, as when another branch is checked out.
+- Fixed `liveReload: false`, with which the page still reloaded after edits of scripts.
+- Fixed crashes on deeply nested code and on inline templates of 256 KB or more, and source maps, which lead into the template now, and which differed between two builds of the same sources when component styles import files.
+- Fixed imports that editors offered and that failed at run time (`@oxc-angular/vite/build-optimizer` and `@oxc-angular/vite/vite-plugin`).
+- Updated Oxc to 0.165. Since this Oxc, a decorator on a parameter of an overload signature or of a class expression is an error, as in TypeScript (TS1206).
+
+### Speed and size
+
+- Checked types 17 to 23 times faster than `ngc --noEmit`, and built 2.6 to 7.7 times faster than the Angular CLI, with the type check, in the projects of the chart. PeerTube in all its 41 languages builds 1.8 times faster, with the plugin from the i18n guide. The web app of Bitwarden builds 16 times faster than with its webpack configuration.
+- Made compilation faster: the plugin's part of a build of Bitwarden's 5,567 files takes 2.1 s of CPU time instead of 44.7 s. Small apps gain little, since most of their `vite build` is Vite's own work.
+- Made apps that call `platformBrowserDynamic()` about 500 kB smaller, without the Angular compiler.
+- Made the native packages bigger, mostly by the type checker, which they contain also without `typeCheck`: 33 MB instead of 14 MB on Linux x64.
+
+<details>
+<summary>Numbers and method of the comparison</summary>
+
+| Type check          | `ngc --noEmit` | `oxc-ngc` |            |
+| ------------------- | -------------: | --------: | ---------- |
+| Artemis             |         49.7 s |     2.2 s | 23× faster |
+| ThingsBoard         |         44.0 s |     2.0 s | 22× faster |
+| Bitwarden web vault |         31.7 s |     1.6 s | 20× faster |
+| SAP Spartacus       |         25.2 s |     1.5 s | 17× faster |
+| PeerTube            |         21.0 s |     1.0 s | 22× faster |
+| DSpace              |         20.2 s |     1.2 s | 17× faster |
+| Angular Components  |         14.4 s |     0.6 s | 23× faster |
+
+| Production build       | `ng build` | `vite build` |             |
+| ---------------------- | ---------: | -----------: | ----------- |
+| ThingsBoard            |    112.6 s |       27.7 s | 4.1× faster |
+| Artemis                |     94.9 s |       21.9 s | 4.3× faster |
+| SAP Spartacus          |     63.2 s |        8.2 s | 7.7× faster |
+| PeerTube, 41 languages |     62.0 s |       34.2 s | 1.8× faster |
+| PeerTube               |     35.4 s |       13.7 s | 2.6× faster |
+
+| Production build, webpack project | `webpack` | `vite build` |            |
+| --------------------------------- | --------: | -----------: | ---------- |
+| Bitwarden web vault               |   304.1 s |       18.5 s | 16× faster |
+
+- Median of three runs, one at a time, on 4 cores of an Intel Xeon at 2.1 GHz with 15 GB of memory, on Linux. Each run starts without caches. All ran on the same machine, but only those with 41 languages in turns: `ngc` and `ng build` ran some hours before `oxc-ngc` and `vite build`, and Bitwarden was built on the next day.
+- The type checks use the tsconfig of the app: [Artemis](https://github.com/ls1intum/Artemis) at `950cc21` (Angular 22.3), [Bitwarden](https://github.com/bitwarden/clients) at `04bd9ba` (21.2), [SAP Spartacus](https://github.com/SAP/spartacus) at `2db8cb9` (21.2, from source), [ThingsBoard](https://github.com/thingsboard/thingsboard) 4.3.1.9 (20.3), [PeerTube](https://github.com/Chocobozzz/PeerTube) at `0f75cdc` (22.2), [DSpace](https://github.com/DSpace/dspace-angular) at `6249e1a` (20.3) and the dev app of [Angular Components](https://github.com/angular/components) at `f83e570` (22.4 next). Neither tool finds an error.
+- Artemis and Bitwarden got one type annotation each, for TypeScript 7, and SAP Spartacus got quotes around one `url()`. Both sides use the changed code.
+- `vite build` (Vite 8.3 or 8.4) runs with `typeCheck: true`, and the projects of the Angular CLI were migrated with the guide. The CLI builds Artemis without critical CSS and CSS source maps, which the Vite build does not make. Spartacus is built without its server. Both sides check the types: `ng build` uses esbuild and does that by default, and the webpack plugin of Angular always does.
+- Bitwarden: `npm run build:oss` of its web app with `NODE_ENV=production`, which runs Babel and Terser, too. The Vite configuration was written for this comparison, with `emitDecoratorMetadata` off. Both builds have source maps, 30 MB of JavaScript, and the same login page.
+
+</details>
+
 ## 0.0.48 - 2026-12-15
 
 - Added critical CSS for server-rendered pages (`inlineCriticalCss`, on by default like the Angular CLI) for `@angular/ssr` 19 to 22.3, and shipped the SSR page as `index.csr.html` too, so `RenderMode.Client` routes work.

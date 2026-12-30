@@ -10,8 +10,8 @@ description: >-
   work.
 license: MIT
 compatibility: >-
-  Angular 19 to 22, Vite 8 (Node.js 20.19+ or 22.12+), npm or pnpm. For tests Vitest 4.1 or 5 (5 needs
-  Node.js 22.12+, 24 or 26+). To check the result, a browser that the agent can drive.
+  @oxc-angular/vite 0.1 or later, Angular 19 to 22, Vite 8 (Node.js 20.19+ or 22.12+), npm or pnpm. For tests
+  Vitest 4.1 or 5 (5 needs Node.js 22.12+, 24 or 26+). To check the result, a browser that the agent can drive.
 ---
 
 # Migrate from the Angular CLI to `@oxc-angular/vite`
@@ -93,9 +93,10 @@ fails already, tell the user.
 npm i -D @oxc-angular/vite vite@^8
 ```
 
-With SCSS or Sass files add `sass@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants Sass 1,
-and `npm i -D sass` alone gives 2. With a theme of Angular Material take `sass-embedded@^1`: an edit of the global
-styles takes less than a second with it, and three with `sass`. If one of the two is there already, keep it.
+With SCSS or Sass files add `sass-embedded@^1`, with Less files `less`: they came with `@angular/build`. Vite 8 wants
+Sass 1, and `npm i -D sass-embedded` alone gives 2. If the project already has `sass`, add it nevertheless: Vite takes
+`sass-embedded` when both are there, and the CSS is the same. Vite runs `sass` on its main thread, so with many SCSS
+files a build can take twice as long, and in dev an edit of a theme of Angular Material takes three seconds, not one.
 
 If npm stops with `ERESOLVE`, the packages of the CLI do not allow Vite 8 or, later, Vitest 5. Put
 `legacy-peer-deps=true` into `.npmrc` until they are gone (step 11).
@@ -114,7 +115,8 @@ The paths start with `/`:
 
 For the stylesheet of a package, write the path of the file in `/node_modules/`. An entry such as
 `the-package/editor.css` can be a name in the `exports` of its `package.json`: take the file from there. If a build
-says that a file `doesn't exist at build time`, the path is wrong and the styles are missing.
+says that one of these files `doesn't exist at build time`, the path is wrong and the styles are missing. For a link
+that was there before, to a file of `assets`, the message is harmless: check that the file is in the output.
 
 ## 6. `src/main.ts`
 
@@ -151,11 +153,9 @@ export default defineConfig(({ mode }) => ({
       // Type errors, those of templates too: in the terminal, over the page, and as a failed build
       typeCheck: true,
       inlineStylesExtension: 'scss', // `inlineStyleLanguage`
-      strictInjectionParameters: true, // From the angularCompilerOptions
       fileReplacements: mode === 'production' ? production : [],
     }),
   ],
-  resolve: { tsconfigPaths: true }, // `paths` and `baseUrl` of the tsconfig
   server: { port: 4200 }, // As `ng serve`; Vite has 5173
   // `outputPath`: the folder that the CLI writes, so that a deployment finds the files
   build: { outDir: 'dist/shop/browser' },
@@ -164,12 +164,7 @@ export default defineConfig(({ mode }) => ({
 
 - `vite` has the mode `development`, `vite build` has `production`, Vitest has `test`. If `angular.json` replaces
   files for `development`, use those in every mode but `production`.
-- The checks of the `angularCompilerOptions`, such as `strictTemplates` and `extendedDiagnostics`, come from the
-  tsconfig. Options that change the output, such as `preserveWhitespaces`, do not: if the tsconfig has one, the plugin
-  warns and names its own option for it. Set that.
-- With a theme of Angular Material, or `light-dark()` in the styles, add
-  `cssTarget: ['chrome123', 'edge123', 'firefox120', 'safari17.5']` to `build`. For older browsers Vite rewrites
-  `light-dark()`, and a dark mode that the app switches on stays light, only in the build and without a message.
+- The `angularCompilerOptions`, `paths` and `baseUrl` come from the tsconfig. Nothing has to be repeated here.
 
 Go on when `npx vite build` ends without an error or a warning about options, and `npx vite` shows the page.
 
@@ -256,16 +251,18 @@ Show the result first. Then ask about each of these, and run step 10 again:
 
 ## Symptoms
 
-For the options of `angular.json`, tests and workspaces there are more in the references.
+There are more in the references: for stylesheets and the options of `angular.json` in
+[angular-json.md](references/angular-json.md#symptoms), and for tests and workspaces.
 
 <!-- prettier-ignore -->
 | Symptom | Cause and fix |
 | --- | --- |
-| `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | Vite does not read `paths` and `baseUrl` by itself: `resolve: { tsconfigPaths: true }` |
+| `Failed to resolve import "@app/…"` or `"src/app/…"`, in dev or in tests only | `angular()` in that config has no `tsconfig`, with which it reads `paths` and `baseUrl`. Or an entry of `paths` ends in `.d.ts`, with which it does not read them: write it without the extension, TypeScript still finds the file |
 | `Tsconfig not found` | `tsconfig` is relative to the working directory: `join(import.meta.dirname, 'tsconfig.app.json')` |
-| `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass@^1` |
-| `[lightningcss minify] Invalid …` fails the build | The CSS has a rule that is not valid, which the CLI let through. Show the user the place. `css: { lightningcss: { errorRecovery: true } }` makes it a warning |
-| Sass warns about files in `node_modules` | It is newer than that of the CLI: `css: { preprocessorOptions: { scss: { quietDeps: true } } }` |
+| `Preprocessor dependency "sass-embedded" not found` | `npm i -D sass-embedded@^1` |
+| `[MISSING_EXPORT] "X" is not exported by …`, and `X` is an interface or a type | The tsconfig has `emitDecoratorMetadata`, and `X` is the type of a member that has a decorator of the project. Vite compiles each file alone, so it does not know that `X` is only a type. Set `emitDecoratorMetadata` to `false`: Angular does not need it. If other code reads `design:type` or `design:paramtypes`, write `import type { X }` instead |
+| `[lightningcss minify] …` fails the build | The CSS has a mistake that the CLI lets through. Show the user the place, and correct it if they agree: `Unexpected token BadUrl` wants quotes, `url("#{$icon}")`, which the CLI adds in imported files. `css: { lightningcss: { errorRecovery: true } }` makes it a warning, but the rule can lose more than the mistake, also what is right and stands before it. Compare it in the output |
+| `TS2571`, `TS2345`, `TS2322` or `TS2339` with `unknown` or `{}`, but `npx ngc -p tsconfig.app.json --noEmit` has no error | TypeScript 7 infers `unknown` for a generic class in `inject()`, `viewChild()`, `contentChildren()` and the like. Name the type: `inject<Config<any>>(Config)` |
 | An edit in a lazy component does nothing in dev, without an error | The app calls `enableProdMode()` in dev, too. `ng serve` does the same then |
 | The scripts are a quarter bigger or more | All that an NgModule imports or exports stays, used or not, and so does `CommonModule` in a component. If the user agrees to that edit, name the classes that are used, `NgIf` and `MatList` and not `CommonModule` and `MatListModule`. Since Angular 21, `ng generate @angular/core:common-to-standalone` does it for components |
 

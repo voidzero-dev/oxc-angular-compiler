@@ -147,6 +147,72 @@ describe('src/server.ts in the dev server', () => {
     expect(warnings).toEqual([])
   })
 
+  it('renders into the HTML input of the client', async () => {
+    const root = project({
+      ...FILES,
+      'index.html': '<html><body>another page</body></html>',
+      'src/index.oxc.html': PAGE.replace('src="/main.js"', 'src="./main.js"').replace(
+        '</head>',
+        '<link rel="icon" href="favicon.ico"><meta name="mode" content="%MODE%"></head>',
+      ),
+      'src/main.js': '',
+    })
+    const { url, vite, warnings } = await start(root, {
+      environments: {
+        client: { build: { rolldownOptions: { input: 'src/index.oxc.html' } } },
+        ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+      },
+    })
+    for (const path of ['/', '/created']) {
+      const { text } = await get(url + path)
+      expect(text).toContain(`<app-root>server ${path}</app-root>`)
+      // The file next to the page, and the one that is not there but may be in `public`.
+      expect(text).toContain('src="/src/main.js"')
+      expect(text).toContain('href="favicon.ico"')
+      expect(text).toContain('<base href="/">')
+      expect(text).toContain('/@vite/client')
+    }
+    expect(warnings).toEqual([])
+
+    const page = join(root, 'src/index.oxc.html')
+    writeFileSync(page, readFileSync(page, 'utf-8').replace('class="b"', 'class="changed"'))
+    vite.watcher.emit('change', normalizePath(page))
+    await vi.waitFor(async () => expect((await get(url)).text).toContain('class="changed"'), 10_000)
+  })
+
+  it('finds an HTML input that starts at the root, as Vite does', async () => {
+    const root = project({
+      ...FILES,
+      'src/app.html': PAGE.replace('class="b"', 'class="app"'),
+    })
+    const absolute = normalizePath(join(root, 'src/app.html'))
+    for (const [input, text] of [
+      ['/index.html', 'class="b"'],
+      [{ main: '/src/app.html' }, 'class="app"'],
+      [absolute, 'class="app"'],
+    ] as const) {
+      const { url, warnings } = await start(root, {
+        environments: {
+          client: { build: { rolldownOptions: { input } } },
+          ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+        },
+      })
+      const { text: page } = await get(url)
+      expect(page).toContain(text)
+      expect(page).toContain('src="/main.js"')
+      expect(warnings).toEqual([])
+    }
+    // The `input` of an environment, since Vite 8.3.
+    const { url, vite } = await start(root, {
+      environments: {
+        client: { input: 'src/app.html' } as object,
+        ssr: { build: { rolldownOptions: { input: { server: 'src/server.ts' } } } },
+      },
+    })
+    if (!('input' in vite.environments.client.config)) return
+    expect((await get(url)).text).toContain('class="app"')
+  })
+
   it('renders with the changed files', async () => {
     const root = project(FILES)
     const { url, vite } = await start(root)

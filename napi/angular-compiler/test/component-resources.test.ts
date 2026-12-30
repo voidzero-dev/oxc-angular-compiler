@@ -110,6 +110,7 @@ async function transform(plugin: Plugin, source: string, path: string) {
     } as any,
     source,
     path,
+    {} as any,
   )) as { code: string } | undefined
   return { code: result?.code ?? '', errors }
 }

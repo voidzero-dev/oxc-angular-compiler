@@ -40,6 +40,8 @@ export interface StartTag {
    * parse5 drops it.
    */
   attrs: ReadonlyMap<string, string>
+  /** The `<` of the tag. */
+  start: number
   /** Where an attribute added to the tag goes (see BodyStartTag). */
   attrsEnd: number
   /** After the `>` of the tag. */
@@ -75,6 +77,7 @@ export function forEachStartTag(html: string, visit: (tag: StartTag) => boolean 
   let tagName = ''
   let attrs = new Map<string, string>()
   let selfClosing = false
+  let tagStart = 0
   let nameEnd = 0
   let attrsEnd = 0
   let missingValue = false
@@ -149,6 +152,7 @@ export function forEachStartTag(html: string, visit: (tag: StartTag) => boolean 
       case 'TAG_OPEN':
         if (isAsciiLetter(c)) {
           createTag(true)
+          tagStart = i - 1
           state = 'TAG_NAME'
         } else if (c === EXCLAMATION) {
           state = 'MARKUP_DECLARATION_OPEN'
@@ -569,8 +573,8 @@ export function forEachStartTag(html: string, visit: (tag: StartTag) => boolean 
         feedback.onEndTag(tagName)
       } else {
         // `i` is past the `>` that emits the tag.
-        const tag = { name: tagName, attrs, attrsEnd: missingValue ? nameEnd : attrsEnd, end: i }
-        if (visit(tag)) return
+        const end = missingValue ? nameEnd : attrsEnd
+        if (visit({ name: tagName, attrs, start: tagStart, attrsEnd: end, end: i })) return
         lastStartTagName = tagName
         state = feedback.onStartTag(tagName, attrs, selfClosing) ?? state
       }

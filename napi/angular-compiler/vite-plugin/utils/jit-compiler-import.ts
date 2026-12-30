@@ -9,6 +9,8 @@
  * linked) calls the compiler when its module runs.
  */
 
+import type { Insertions } from './insertions.js'
+
 export const JIT_COMPILER_MODULE = 'virtual:@oxc-angular/jit-compiler'
 export const RESOLVED_JIT_COMPILER_MODULE = `\0${JIT_COMPILER_MODULE}`
 
@@ -238,8 +240,10 @@ function isWordChar(char: number): boolean {
  * file, while a transform's map must map to the code the transform got.
  * Vite and Rolldown combine it with the maps of the plugins before, which
  * then count twice.
+ *
+ * `added`: the texts of one line that the transform put into `code`.
  */
-export function identitySourceMap(code: string, source: string): string {
+export function identitySourceMap(code: string, source: string, added: Insertions = []): string {
   let mappings = ''
   let line = 0
   let column = 0
@@ -248,13 +252,22 @@ export function identitySourceMap(code: string, source: string): string {
   let previousSourceColumn = 0
   let lineStart = true
   let inWord = false
+  let next = 0
+  let nextAt = added[0]?.[0]
+  /** How far the texts before it have moved the rest of the line. */
+  let moved = 0
   for (let i = 0; i < code.length; i++) {
     const char = code.charCodeAt(i)
+    while (i === nextAt) {
+      moved += added[next][1].length
+      nextAt = added[++next]?.[0]
+    }
     if (char === 10) {
       mappings += ';'
       line++
       column = 0
       previousColumn = 0
+      moved = 0
       lineStart = true
       inWord = false
       continue
@@ -263,11 +276,11 @@ export function identitySourceMap(code: string, source: string): string {
     if (!word || !inWord) {
       if (!lineStart) mappings += ','
       mappings +=
-        vlq(column - previousColumn) +
+        vlq(column + moved - previousColumn) +
         'A' +
         vlq(line - previousSourceLine) +
         vlq(column - previousSourceColumn)
-      previousColumn = column
+      previousColumn = column + moved
       previousSourceLine = line
       previousSourceColumn = column
       lineStart = false

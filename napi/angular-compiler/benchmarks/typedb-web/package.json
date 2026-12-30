@@ -45,7 +45,7 @@
     "@types/fontfaceobserver": "2.1.3",
     "@types/node": "^22.19.3",
     "@types/prismjs": "1.26.6",
-    "sass": "^1.97.2",
+    "sass": "^2.0.0",
     "tsx": "^4.21.0",
     "typescript": "catalog:",
     "vite": "catalog:",

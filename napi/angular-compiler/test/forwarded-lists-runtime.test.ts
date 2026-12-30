@@ -59,6 +59,7 @@ const IMPORTS: [string, string][] = [
   ['[forwardRef(() => PLAIN)]', 'x y'],
   ['[forwardRef(() => lists.PLAIN)]', 'x y'],
   ['[FORWARDED]', 'x y'],
+  ['[Renamed]', 'x y'],
   ['[...FORWARDED, forwardRef(() => B)]', 'b x y'],
   ['[forwardRef(() => TWICE.both)]', 'x y'],
   ['[forwardRef(() => M)]', 'a'],
@@ -68,7 +69,7 @@ const IMPORTS: [string, string][] = [
 ]
 
 const COMPONENTS = `import { Component, Directive, NgModule, forwardRef } from '@angular/core'
-import { X, Y, PLAIN, FORWARDED, TWICE, LATE } from './lists.mjs'
+import { X, Y, PLAIN, FORWARDED, FORWARDED as Renamed, TWICE, LATE } from './lists.mjs'
 import * as lists from './lists.mjs'
 const EARLY = forwardRef(() => [A, B])
 const NESTED = { all: [EARLY, [forwardRef(() => [X, EARLY])]] }

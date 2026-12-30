@@ -1,0 +1,96 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="860" height="792" viewBox="0 0 860 792" role="img" aria-label="Type check and build times" font-family="system-ui, -apple-system, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif">
+<rect width="860" height="792" rx="8" fill="#0d1117"/>
+<text x="24" y="34" font-size="18" fill="#efefef" font-weight="600" text-anchor="start">Type check and build times of open source Angular projects</text>
+<text x="24" y="56" font-size="13" fill="#9198a1" font-weight="400" text-anchor="start">Seconds, shorter is faster. Cold runs without caches, median of 3, on 4 cores.</text>
+<rect x="24" y="72" width="12" height="12" rx="3" fill="#59626d"/>
+<text x="42" y="82" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">ngc, Angular CLI and webpack</text>
+<rect x="256" y="72" width="12" height="12" rx="3" fill="#338ced"/>
+<text x="274" y="82" font-size="13" fill="#efefef" font-weight="400" text-anchor="start">@oxc-angular/vite 0.1.0 and oxc-ngc</text>
+<text x="24" y="122" font-size="15" fill="#efefef" font-weight="600" text-anchor="start">Type check</text>
+<text x="836" y="122" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">ngc --noEmit and oxc-ngc</text>
+<text x="222" y="151" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">Artemis</text>
+<text x="222" y="167" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">23× faster</text>
+<path d="M236 143h81.6a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-81.6z" fill="#59626d"/>
+<text x="328.6" y="153" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">49.7 s</text>
+<path d="M236 157h1.9a1.9 1.9 0 0 1 1.9 1.9v8.2a1.9 1.9 0 0 1 -1.9 1.9h-1.9z" fill="#338ced"/>
+<text x="246.8" y="167" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">2.2 s</text>
+<text x="222" y="193" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">ThingsBoard</text>
+<text x="222" y="209" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">22× faster</text>
+<path d="M236 185h71.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-71.9z" fill="#59626d"/>
+<text x="318.9" y="195" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">44.0 s</text>
+<path d="M236 199h1.7a1.7 1.7 0 0 1 1.7 1.7v8.6a1.7 1.7 0 0 1 -1.7 1.7h-1.7z" fill="#338ced"/>
+<text x="246.4" y="209" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">2.0 s</text>
+<text x="222" y="235" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">Bitwarden web vault</text>
+<text x="222" y="251" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">20× faster</text>
+<path d="M236 227h50.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-50.5z" fill="#59626d"/>
+<text x="297.5" y="237" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">31.7 s</text>
+<path d="M236 241h1.3a1.3 1.3 0 0 1 1.3 1.3v9.3a1.3 1.3 0 0 1 -1.3 1.3h-1.3z" fill="#338ced"/>
+<text x="245.7" y="251" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">1.6 s</text>
+<text x="222" y="277" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">SAP Spartacus</text>
+<text x="222" y="293" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">17× faster</text>
+<path d="M236 269h39.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-39.5z" fill="#59626d"/>
+<text x="286.5" y="279" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">25.2 s</text>
+<path d="M236 283h1.3a1.3 1.3 0 0 1 1.3 1.3v9.4a1.3 1.3 0 0 1 -1.3 1.3h-1.3z" fill="#338ced"/>
+<text x="245.6" y="293" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">1.5 s</text>
+<text x="222" y="319" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">PeerTube</text>
+<text x="222" y="335" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">22× faster</text>
+<path d="M236 311h32.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-32.1z" fill="#59626d"/>
+<text x="279.1" y="321" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">21.0 s</text>
+<path d="M236 325h1.2a0.8 0.8 0 0 1 0.8 0.8v10.4a0.8 0.8 0 0 1 -0.8 0.8h-1.2z" fill="#338ced"/>
+<text x="245" y="335" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">1.0 s</text>
+<text x="222" y="361" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">DSpace</text>
+<text x="222" y="377" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">17× faster</text>
+<path d="M236 353h30.8a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-30.8z" fill="#59626d"/>
+<text x="277.8" y="363" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">20.2 s</text>
+<path d="M236 367h1.0a1.0 1.0 0 0 1 1.0 1.0v9.9a1.0 1.0 0 0 1 -1.0 1.0h-1.0z" fill="#338ced"/>
+<text x="245.1" y="377" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">1.2 s</text>
+<text x="222" y="403" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">Angular Components</text>
+<text x="222" y="419" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">23× faster</text>
+<path d="M236 395h20.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-20.7z" fill="#59626d"/>
+<text x="267.7" y="405" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">14.4 s</text>
+<path d="M236 409h1.5a0.5 0.5 0 0 1 0.5 0.5v10.9a0.5 0.5 0 0 1 -0.5 0.5h-1.5z" fill="#338ced"/>
+<text x="245" y="419" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">0.6 s</text>
+<path d="M235.5 138V428" stroke="#474747"/>
+<text x="24" y="462" font-size="15" fill="#efefef" font-weight="600" text-anchor="start">Production build, with type check</text>
+<text x="836" y="462" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">ng build (esbuild) and vite build</text>
+<text x="222" y="491" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">ThingsBoard</text>
+<text x="222" y="507" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">4.1× faster</text>
+<path d="M236 483h190.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-190.0z" fill="#59626d"/>
+<text x="437.0" y="493" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">112.6 s</text>
+<path d="M236 497h43.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-43.7z" fill="#338ced"/>
+<text x="290.7" y="507" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">27.7 s</text>
+<text x="222" y="533" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">Artemis</text>
+<text x="222" y="549" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">4.3× faster</text>
+<path d="M236 525h159.5a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-159.5z" fill="#59626d"/>
+<text x="406.5" y="535" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">94.9 s</text>
+<path d="M236 539h33.7a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-33.7z" fill="#338ced"/>
+<text x="280.7" y="549" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">21.9 s</text>
+<text x="222" y="575" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">SAP Spartacus</text>
+<text x="222" y="591" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">7.7× faster</text>
+<path d="M236 567h104.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-104.9z" fill="#59626d"/>
+<text x="351.9" y="577" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">63.2 s</text>
+<path d="M236 581h10.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-10.1z" fill="#338ced"/>
+<text x="257.1" y="591" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">8.2 s</text>
+<text x="222" y="617" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">PeerTube, 41 languages</text>
+<text x="222" y="633" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">1.8× faster</text>
+<path d="M236 609h102.8a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-102.8z" fill="#59626d"/>
+<text x="349.8" y="619" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">62.0 s</text>
+<path d="M236 623h54.9a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-54.9z" fill="#338ced"/>
+<text x="301.9" y="633" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">34.2 s</text>
+<text x="222" y="659" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">PeerTube</text>
+<text x="222" y="675" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">2.6× faster</text>
+<path d="M236 651h57.1a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-57.1z" fill="#59626d"/>
+<text x="304.1" y="661" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">35.4 s</text>
+<path d="M236 665h19.6a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-19.6z" fill="#338ced"/>
+<text x="266.6" y="675" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">13.7 s</text>
+<path d="M235.5 478V684" stroke="#474747"/>
+<text x="24" y="718" font-size="15" fill="#efefef" font-weight="600" text-anchor="start">Production build of a webpack project, with type check</text>
+<text x="836" y="718" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">webpack and vite build</text>
+<text x="222" y="747" font-size="13" fill="#efefef" font-weight="400" text-anchor="end">Bitwarden web vault</text>
+<text x="222" y="763" font-size="12" fill="#9198a1" font-weight="400" text-anchor="end">16× faster</text>
+<path d="M236 739h520.0a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-520.0z" fill="#59626d"/>
+<text x="767.0" y="749" font-size="12" fill="#9198a1" font-weight="400" text-anchor="start">304.1 s</text>
+<path d="M236 753h27.8a4.0 4.0 0 0 1 4.0 4.0v4.0a4.0 4.0 0 0 1 -4.0 4.0h-27.8z" fill="#338ced"/>
+<text x="274.8" y="763" font-size="12" fill="#efefef" font-weight="600" text-anchor="start">18.5 s</text>
+<path d="M235.5 734V772" stroke="#474747"/>
+</svg>

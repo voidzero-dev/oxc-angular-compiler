@@ -240,9 +240,12 @@ fn jit_sourcemap_below_the_helpers() {
             );
             // Nothing in the helpers comes from the source.
             let start = result.code.find("var __decorate = ").expect("the helper");
-            let end = result.code.find("import ").expect("the import");
-            assert_eq!(result.code[start..end].matches("var __").count(), helpers);
-            let lines = js_position(&result.code, start).0..js_position(&result.code, end).0;
+            let import = result.code.find("import ").expect("the import");
+            let above_import = &result.code[start..import];
+            assert_eq!(above_import.matches("var __").count(), helpers);
+            // Comments of the import can be between the helpers and the import.
+            let end = start + above_import.rfind("\n};").expect("the end of the helpers") + 1;
+            let lines = js_position(&result.code, start).0..=js_position(&result.code, end).0;
             let json = result.map.expect("map requested");
             let map = oxc_sourcemap::SourceMap::from_json_string(&json).unwrap();
             let mapped: Vec<_> = map

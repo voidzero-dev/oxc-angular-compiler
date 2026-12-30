@@ -76,7 +76,7 @@ interface RouteMetadata {
 }
 
 /** The HTML of a route. */
-interface Page {
+export interface Page {
   /** Its path in the client's directory, such as `item/3/index.html`. */
   file: string
   /** The name of the server asset that @angular/ssr looks up for the route. */

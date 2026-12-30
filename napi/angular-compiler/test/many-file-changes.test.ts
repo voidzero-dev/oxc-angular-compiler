@@ -503,4 +503,32 @@ describe('a file that is saved twice in a moment while many others change', () =
     await new Promise((resolve) => setImmediate(resolve))
     expect(reported).not.toHaveBeenCalled()
   })
+
+  // Another plugin may also write another text for each report, which would never end.
+  it('is reported later each time if every report leads to another change', async () => {
+    const root = realpathSync.native(mkdtempSync(join(tmpdir(), 'many-file-changes-')))
+    cleanups.push(() => rmSync(root, { recursive: true, force: true, maxRetries: 5 }))
+    const file = normalizePath(join(root, 'a.ts'))
+    const changes = new FileChanges(
+      () => new Set(),
+      async () => {},
+    )
+    const server = { watcher: new EventEmitter() } as unknown as ViteDevServer
+    const reports: number[] = []
+    const change = async () => {
+      const { setTold } = await changes.add(file, true, server)
+      setTold()
+      // The watcher does not report this.
+      if (reports.length < 6) writeFileSync(file, `text-${reports.length}`)
+    }
+    server.watcher.on('change', () => {
+      reports.push(performance.now())
+      void change()
+    })
+    writeFileSync(file, 'text')
+    await change()
+    // The last one as well.
+    await vi.waitFor(() => expect(reports).toHaveLength(6), 30_000)
+    expect(reports[5]! - reports[4]!).toBeGreaterThan(400)
+  })
 })

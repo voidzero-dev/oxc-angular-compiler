@@ -21,7 +21,6 @@ export default defineConfig(({ command }) => ({
     angular({
       tsconfig: 'tsconfig.app.json',
       typeCheck: true,
-      strictInjectionParameters: true,
       outputMode: 'server',
     }),
   ],
@@ -61,7 +60,7 @@ with zone.js imports it only in `src/main.ts`: the server gets `zone.js/node` by
 | --- | --- |
 | `outputMode: "static"` with an `ssr.entry` | `outputMode: 'static'`, and `environments.ssr.build.outDir: '.angular/server'`. The build still needs a server, but you do not deploy it |
 | `outputMode: "static"` without one | The same, with the file [below](#a-static-site-without-srcserverts) as `input` |
-| `externalDependencies` | `environments.ssr.resolve.external: ['express']`, next to `noExternal: true` |
+| `externalDependencies` | `environments.ssr.resolve.external: ['express']`, next to `noExternal: true`. Never a package with Angular code, which needs the linker |
 | `ssr.platform: "neutral"` | `environments.ssr.build.rolldownOptions.platform: 'neutral'`, and a `server.ts` with `AngularAppEngine` and `createRequestHandler` |
 | `extractLicenses` | `environments.client.build.license: { fileName: '3rdpartylicenses.txt' }`. In the `build` at the top, the server gets a file, too |
 
@@ -103,17 +102,19 @@ export const reqHandler = createRequestHandler((request) => angularApp.handle(re
 - `prerender.format: "file"`: a page is always `<route>/index.html`.
 - `prerendered-routes.json` is not written.
 - `vite build --watch` prerenders nothing. The server renders these pages then.
-- `security.autoCsp`: set a nonce with `ngCspNonce`.
+- `security.autoCsp`: the pages have inline scripts, also `index.csr.html`. Put `ngCspNonce="…"` on the app root and
+  allow this nonce in the policy. If the app uses no event replay and no `@defer (hydrate …)`,
+  `angular({ inlineCriticalCss: false })` is enough: the pages then have no inline script that runs.
 
 ## Check
 
 1. `npx vite build` says how many routes it prerendered. It has to be the number of the CLI. If a page throws there,
-   the build fails, but the files of that build are in the output folders already: never deploy them.
+   the build fails and removes the files that it wrote. To look at that server, build it with `prerender: false` and
+   without `outputMode`.
 2. `node dist/blog/server/server.mjs`, and for each kind of route (prerendered, server, client, redirect, 404, API)
    compare the status, the headers and the HTML with those of the CLI's server. These differences are fine: names and
-   full paths of the assets, `crossorigin`, the module scripts in the `<head>`, no `modulepreload` for lazy routes, no
-   inlined CSS on pages that only the client renders, and other numbers in the IDs of `ng-state`. `vite preview` is no
-   check: it shows the home page for a prerendered `/about`.
+   full paths of the assets, `crossorigin`, the module scripts in the `<head>`, and other numbers in the IDs of
+   `ng-state`. `vite preview` is no check: it shows the home page for a prerendered `/about`.
 3. The same in the dev server, `npx vite`, with a cold cache (delete `node_modules/.vite` first). Its lines
    `Sourcemap for "…/@angular/platform-server/…" points to …` are harmless.
 4. In a browser: the page hydrates (a click works), and the console is empty.

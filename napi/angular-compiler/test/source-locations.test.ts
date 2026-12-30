@@ -39,6 +39,7 @@ async function transform(options: PluginOptions, root: string, id: string): Prom
     } as any,
     SOURCE,
     id,
+    {} as any,
   )
   if (!result || typeof result !== 'object' || !('code' in result)) {
     throw new Error('Expected transform result with code')
