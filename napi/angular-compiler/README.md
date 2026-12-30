@@ -568,6 +568,8 @@ interface TransformOptions {
   // Compilation mode
   jit?: boolean
   hmr?: boolean
+  // With `hmr`, compile each template again for the values of `templateUpdates` (default: true)
+  hmrTemplateCode?: boolean
   advancedOptimizations?: boolean
   // 'partial' is for a library: ɵɵngDeclareComponent, ... (default: 'full')
   compilationMode?: 'full' | 'partial'

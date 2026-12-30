@@ -1385,6 +1385,12 @@ export interface TransformOptions {
    * (19.0.0, and before 19.1.2 a component with a shadow root).
    */
   hmr?: boolean
+  /**
+   * With `hmr`, also compile each component's template on its own for the
+   * values of `templateUpdates`. When false, the values are empty strings
+   * and each template is compiled once. Defaults to true.
+   */
+  hmrTemplateCode?: boolean
   /** Enable advanced optimizations. */
   advancedOptimizations?: boolean
   /**

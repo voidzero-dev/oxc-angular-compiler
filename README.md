@@ -135,6 +135,9 @@ interface TransformOptions {
   // Enable Hot Module Replacement
   hmr?: boolean
 
+  // With `hmr`, compile each template again for the values of `templateUpdates` (default: true)
+  hmrTemplateCode?: boolean
+
   // Evaluate decorator metadata imported from other files, and leave out imports
   // and exports of their types (as ngtsc does)
   resolveImportedValues?: boolean

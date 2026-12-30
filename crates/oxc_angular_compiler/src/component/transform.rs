@@ -148,6 +148,12 @@ pub struct TransformOptions {
     /// When true, generates HMR initialization and update code.
     pub hmr: bool,
 
+    /// With [`Self::hmr`], also compile each component's template on its own
+    /// for [`TransformResult::template_updates`]. When false, the map still has
+    /// an entry for each component, with an empty value, and the template is
+    /// compiled once. True by default.
+    pub hmr_template_code: bool,
+
     /// Enable advanced optimizations.
     /// When true, applies additional optimizations like constant folding.
     pub advanced_optimizations: bool,
@@ -572,6 +578,7 @@ impl Default for TransformOptions {
             sourcemap: false,
             jit: false,
             hmr: false,
+            hmr_template_code: true,
             advanced_optimizations: false,
             i18n_use_external_ids: true,    // Angular's JIT default
             angular_version: None,          // None means assume latest (v19+ behavior)
@@ -755,7 +762,8 @@ pub struct TransformResult {
 
     /// Template updates for HMR.
     /// Maps component ID (path@ClassName, the path relative to the root
-    /// directories) to compiled template function.
+    /// directories) to compiled template function, or to an empty string
+    /// without [`TransformOptions::hmr_template_code`].
     pub template_updates: IndexMap<String, String>,
 
     /// Style updates for HMR.
@@ -12516,7 +12524,7 @@ fn compile_component_full<'a>(
     // The ɵcmp already contains the template function inline. Only the HMR
     // `template_updates` map reads it, so skip the second template compile
     // otherwise.
-    let template_js = if options.hmr && hmr_update.is_none() {
+    let template_js = if options.hmr && options.hmr_template_code && hmr_update.is_none() {
         Some(
             // Same Angular version and optional-chaining mode as the ɵcmp, so
             // version-gated emit (such as `--%NS%x` style bindings or `?.`)
