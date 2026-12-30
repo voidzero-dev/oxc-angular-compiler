@@ -5,6 +5,7 @@
 //!
 //! Ported from Angular's `constant_pool.ts`.
 
+use std::fmt::Write as _;
 use std::hash::Hasher;
 use std::rc::Rc;
 
@@ -661,26 +662,40 @@ pub fn is_long_string_literal(expr: &OutputExpression<'_>) -> bool {
 
 /// Generates a string key from an OutputExpression for deduplication.
 fn expression_to_key(expr: &OutputExpression<'_>) -> String {
-    use crate::output::ast::*;
+    let mut key = String::new();
+    write_expression_key(expr, &mut key);
+    key
+}
 
-    match expr {
+/// Appends the [`expression_to_key`] of `expr` to `key`.
+///
+/// A component's styles are pooled literals, so a string is copied as it is,
+/// after its length, instead of being escaped.
+fn write_expression_key(expr: &OutputExpression<'_>, key: &mut String) {
+    // Writing to a `String` cannot fail.
+    let _ = match expr {
         OutputExpression::Literal(lit) => match &lit.value {
-            LiteralValue::Null => "null".to_string(),
-            LiteralValue::Undefined => "undefined".to_string(),
-            LiteralValue::Boolean(b) => format!("bool:{}", b),
-            LiteralValue::Number(n) => format!("num:{}", n),
-            // Quoted and escaped, so no string can read as several entries.
-            LiteralValue::String(s) => format!("str:{s:?}"),
+            LiteralValue::Null => key.write_str("null"),
+            LiteralValue::Undefined => key.write_str("undefined"),
+            LiteralValue::Boolean(b) => write!(key, "bool:{b}"),
+            LiteralValue::Number(n) => write!(key, "num:{n}"),
+            // With its length, no string can read as several entries.
+            LiteralValue::String(s) => write!(key, "str:{}:{s}", s.len()),
         },
         OutputExpression::LiteralArray(arr) => {
-            let entries: std::vec::Vec<String> =
-                arr.entries.iter().map(expression_to_key).collect();
-            format!("[{}]", entries.join(","))
+            key.push('[');
+            for (index, entry) in arr.entries.iter().enumerate() {
+                if index > 0 {
+                    key.push(',');
+                }
+                write_expression_key(entry, key);
+            }
+            key.write_char(']')
         }
-        OutputExpression::ReadVar(rv) => format!("var:{}", rv.name),
+        OutputExpression::ReadVar(rv) => write!(key, "var:{}", rv.name),
         // For other types, use a unique identifier to prevent false matches
-        _ => format!("expr:{:p}", expr),
-    }
+        _ => write!(key, "expr:{expr:p}"),
+    };
 }
 
 /// A literal pooled by [`ConstantPool::get_const_literal`].
