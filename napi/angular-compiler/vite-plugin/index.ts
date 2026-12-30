@@ -2195,6 +2195,8 @@ function pluginsOfBuild(options: PluginOptions, shared: SharedState): Plugin[] {
       angularVersion: pluginOptions.angularVersion,
       ...minifyOptionsFor(context),
       emitClassMetadata: pluginOptions.emitClassMetadata,
+      // Of two files that import each other, the first one to run can name a class of the other.
+      lazyClassReferences: !hasStaticDependencies(),
       compilationMode: pluginOptions.compilationMode,
       ...compilerOptions,
       ...templateCheckOptions,

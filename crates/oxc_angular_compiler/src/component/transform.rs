@@ -322,6 +322,19 @@ pub struct TransformOptions {
     /// Default: true — matches `ngc`, which always emits class metadata.
     pub emit_class_metadata: bool,
 
+    /// Have the runtime read the classes that `ɵsetClassMetadata` and `ɵɵsetNgModuleScope` name
+    /// when it needs them. The arguments of the decorators are getters then
+    /// (`get args() { return [...]; }`), and the lists of the scope functions.
+    ///
+    /// Of two files that import each other, the first one to run may name a class of the other that
+    /// does not exist yet. ngtsc reads it at once, which goes well in the bundle of a dev build:
+    /// it is `undefined` there, and only TestBed reads it. Where each file is a module of its own,
+    /// as with a dev server, it is an error, and the runtime reads the scope of what Oxc compiles.
+    ///
+    /// With [`Self::static_dependencies`], the lists of a scope that the runtime reads are
+    /// functions anyway. No effect on partial compilation. Default: false
+    pub lazy_class_references: bool,
+
     /// Minify final component styles before emitting them into `styles: [...]`.
     ///
     /// This runs after Angular style encapsulation, so it applies to the same
@@ -590,6 +603,7 @@ impl Default for TransformOptions {
             // Class metadata for TestBed support — matches ngc, which always emits
             // it; production bundles strip the guarded call via tree-shaking.
             emit_class_metadata: true,
+            lazy_class_references: false,
             minify_component_styles: false,
             component_style_targets: None,
             processed_styles: None,
@@ -1588,7 +1602,7 @@ fn build_set_class_metadata_decls<'a>(
         ReadVarExpr { name: Ident::from(class_name), source_span: None },
         &allocator,
     ));
-    let class_metadata = R3ClassMetadata {
+    let mut class_metadata = R3ClassMetadata {
         r#type: type_expr,
         decorators: build_decorator_metadata_array(
             &allocator,
@@ -1616,6 +1630,9 @@ fn build_set_class_metadata_decls<'a>(
             Some(string_consts),
         ),
     };
+    if options.lazy_class_references && !options.compilation_mode.is_partial() {
+        class_metadata.read_args_later();
+    }
     let core_namespace = namespace_registry.angular_core_ns().as_str();
     let metadata_expr = match options.compilation_mode {
         crate::CompilationMode::Full => {
@@ -8407,6 +8424,9 @@ fn transform_angular_file_aot(
                         );
                     }
 
+                    ng_module_metadata.reads_scope_later =
+                        options.lazy_class_references || options.resolves_scopes();
+
                     // Compile NgModule and generate all definitions as external property assignments
                     if let Some(definition) = generate_full_ng_module_definition(
                         &allocator,
@@ -10375,7 +10395,7 @@ fn component_class_metadata<'a>(
     }
     // Constructor deps and the namespace registry give imported types their
     // namespace (`i1.SomeService` instead of `SomeService`).
-    let class_metadata = R3ClassMetadata {
+    let mut class_metadata = R3ClassMetadata {
         r#type: OutputExpression::ReadVar(oxc_allocator::Box::new_in(
             ReadVarExpr { name: metadata.class_name, source_span: None },
             &allocator,
@@ -10406,6 +10426,9 @@ fn component_class_metadata<'a>(
             Some(string_consts),
         ),
     };
+    if options.lazy_class_references && !options.compilation_mode.is_partial() {
+        class_metadata.read_args_later();
+    }
     // With `deferredImports` and a `@defer` that loads them, the metadata
     // comes from `ɵsetClassMetadataAsync`: its callback gets the loaded classes
     // as parameters, so nothing else names the imports and bundlers drop them.

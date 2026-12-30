@@ -1713,6 +1713,20 @@ export interface TransformOptions {
    */
   emitClassMetadata?: boolean
   /**
+   * Have the runtime read the classes that `ɵsetClassMetadata()` and `ɵɵsetNgModuleScope()` name
+   * when it needs them. The arguments of the decorators are getters then
+   * (`get args() { return [...]; }`), and the lists of the scope functions.
+   *
+   * Set it when each file runs as a module of its own, as with a dev server, and when the
+   * runtime finds the directives and pipes of components (without `staticDependencies`). Else,
+   * two files that import each other can fail with `Cannot access 'X' before initialization`:
+   * a component and its NgModule, or a parent with `@ViewChild(Child)` and a child that injects
+   * it. `ngc` does not write it like this.
+   *
+   * No effect on partial compilation. Default: false
+   */
+  lazyClassReferences?: boolean
+  /**
    * Minify final component styles before emitting them into `styles: [...]`.
    *
    * This runs after Angular style encapsulation, so it applies to the same

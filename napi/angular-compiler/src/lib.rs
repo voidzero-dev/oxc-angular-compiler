@@ -630,6 +630,19 @@ pub struct TransformOptions {
     /// Default: true — matches `ngc`, which always emits class metadata.
     pub emit_class_metadata: Option<bool>,
 
+    /// Have the runtime read the classes that `ɵsetClassMetadata()` and `ɵɵsetNgModuleScope()` name
+    /// when it needs them. The arguments of the decorators are getters then
+    /// (`get args() { return [...]; }`), and the lists of the scope functions.
+    ///
+    /// Set it when each file runs as a module of its own, as with a dev server, and when the
+    /// runtime finds the directives and pipes of components (without `staticDependencies`). Else,
+    /// two files that import each other can fail with `Cannot access 'X' before initialization`:
+    /// a component and its NgModule, or a parent with `@ViewChild(Child)` and a child that injects
+    /// it. `ngc` does not write it like this.
+    ///
+    /// No effect on partial compilation. Default: false
+    pub lazy_class_references: Option<bool>,
+
     /// Minify final component styles before emitting them into `styles: [...]`.
     ///
     /// This runs after Angular style encapsulation, so it applies to the same
@@ -746,6 +759,7 @@ impl From<TransformOptions> for RustTransformOptions {
             resolved_imports: options.resolved_imports,
             // Class metadata for TestBed support
             emit_class_metadata: options.emit_class_metadata.unwrap_or(true),
+            lazy_class_references: options.lazy_class_references.unwrap_or(false),
             minify_component_styles: options.minify_component_styles.unwrap_or(false),
             component_style_targets: Some(style_targets(
                 options.component_style_targets,

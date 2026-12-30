@@ -29,6 +29,28 @@ pub struct R3ClassMetadata<'a> {
     pub prop_decorators: Option<OutputExpression<'a>>,
 }
 
+impl R3ClassMetadata<'_> {
+    /// Has the arguments of the decorators made when something reads them, see
+    /// [`TransformOptions::lazy_class_references`](crate::TransformOptions::lazy_class_references).
+    /// The types of the constructor's parameters are in a function anyway.
+    pub(crate) fn read_args_later(&mut self) {
+        /// `decorators` is a list of `{ type, args }`.
+        fn defer(decorators: &mut OutputExpression<'_>) {
+            let OutputExpression::LiteralArray(decorators) = decorators else { return };
+            for decorator in &mut decorators.entries {
+                let OutputExpression::LiteralMap(decorator) = decorator else { continue };
+                for entry in decorator.entries.iter_mut().filter(|entry| entry.key == "args") {
+                    entry.is_getter = true;
+                }
+            }
+        }
+        defer(&mut self.decorators);
+        if let Some(OutputExpression::LiteralMap(members)) = &mut self.prop_decorators {
+            members.entries.iter_mut().for_each(|member| defer(&mut member.value));
+        }
+    }
+}
+
 /// Metadata for a deferred dependency in a component.
 ///
 /// Corresponds to Angular's `R3DeferPerComponentDependency` interface, but

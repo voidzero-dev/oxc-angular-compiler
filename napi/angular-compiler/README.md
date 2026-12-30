@@ -573,6 +573,10 @@ interface TransformOptions {
   compilationMode?: 'full' | 'partial'
   // ɵsetClassMetadata() for TestBed, guarded by `ngDevMode` (default: true)
   emitClassMetadata?: boolean
+  // Have the runtime read the classes in ɵsetClassMetadata() and ɵɵsetNgModuleScope() when it needs
+  // them, for files that import each other and run as modules of their own, as in a dev server
+  // (default: false, as ngc writes them)
+  lazyClassReferences?: boolean
 
   // i18n (note the capital N, as the N-API bindings generate it)
   i18NUseExternalIds?: boolean

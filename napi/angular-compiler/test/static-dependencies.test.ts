@@ -171,6 +171,8 @@ describe('the dependencies of components', () => {
       expect(directives(component).sort()).toEqual(['Far', 'Old', 'Other', 'Used'])
     }
     expect(code).toContain('of OtherPipe')
+    const cyclic = await buildApp(config, options, 'cyclic.ts')
+    expect(cyclic.directives('Cyclic')).toEqual(['Used', 'Other', 'Cyclic'])
   })
 
   it('are read later when the file of a component loads that of its NgModule', async () => {

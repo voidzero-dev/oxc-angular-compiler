@@ -91,6 +91,11 @@ pub struct R3NgModuleMetadata<'a> {
     /// Whether any declarations/imports/exports contain forward references.
     /// If true, arrays are wrapped in arrow functions.
     pub contains_forward_decls: bool,
+
+    /// Whether the lists of a scope that is not only for JIT are functions, which the runtime calls
+    /// when it first needs them. The file of a declared component may import that of the NgModule:
+    /// its class does not exist yet when the call runs if the component's file is loaded first.
+    pub reads_scope_later: bool,
 }
 
 impl<'a> R3NgModuleMetadata<'a> {
@@ -144,6 +149,7 @@ pub struct R3NgModuleMetadataBuilder<'a> {
     id: Option<OutputExpression<'a>>,
     selector_scope_mode: R3SelectorScopeMode,
     contains_forward_decls: bool,
+    reads_scope_later: bool,
 }
 
 impl<'a> R3NgModuleMetadataBuilder<'a> {
@@ -162,6 +168,7 @@ impl<'a> R3NgModuleMetadataBuilder<'a> {
             id: None,
             selector_scope_mode: R3SelectorScopeMode::Inline,
             contains_forward_decls: false,
+            reads_scope_later: false,
         }
     }
 
@@ -237,6 +244,12 @@ impl<'a> R3NgModuleMetadataBuilder<'a> {
         self
     }
 
+    /// Set whether the runtime calls a function for the scope.
+    pub fn reads_scope_later(mut self, is_later: bool) -> Self {
+        self.reads_scope_later = is_later;
+        self
+    }
+
     /// Build the metadata.
     ///
     /// Returns None if the required type is missing.
@@ -256,6 +269,7 @@ impl<'a> R3NgModuleMetadataBuilder<'a> {
             id: self.id,
             selector_scope_mode: self.selector_scope_mode,
             contains_forward_decls: self.contains_forward_decls,
+            reads_scope_later: self.reads_scope_later,
         })
     }
 }

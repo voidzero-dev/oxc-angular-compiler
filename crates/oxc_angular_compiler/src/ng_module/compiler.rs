@@ -245,6 +245,7 @@ fn create_define_ng_module_call<'a>(
 /// the deps tracker). The Vite plugin defines `ngJitMode` as `false` in
 /// production, so a guarded call would leave every component that is declared
 /// in, or imports, an Oxc-compiled NgModule without its directives and pipes.
+/// With `reads_scope_later`, the lists of that call are functions.
 pub(super) fn create_set_scope_side_effect<'a>(
     allocator: &'a Allocator,
     core_namespace: &'a str,
@@ -263,7 +264,9 @@ pub(super) fn create_set_scope_side_effect<'a>(
         let value = match raw {
             Some(raw) => raw.clone_in(allocator),
             None if !refs.is_empty() => {
-                create_reference_array(allocator, refs, metadata.contains_forward_decls)
+                let is_lazy =
+                    metadata.contains_forward_decls || metadata.reads_scope_later && !is_jit_only;
+                create_reference_array(allocator, refs, is_lazy)
             }
             None => continue,
         };
