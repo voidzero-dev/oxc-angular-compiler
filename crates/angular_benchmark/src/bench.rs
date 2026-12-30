@@ -140,7 +140,9 @@ fn plugin_options(root: &std::path::Path, serve: bool) -> TransformOptions {
         // The plugin asks for the inline styles, to preprocess them.
         processed_styles: Some(Vec::new()),
         emit_class_metadata: true,
+        lazy_class_references: serve,
         resolve_imported_values: true,
+        static_dependencies: !serve,
         root_dirs: Some(vec![root.to_string_lossy().into_owned()]),
         ..plain_options()
     }

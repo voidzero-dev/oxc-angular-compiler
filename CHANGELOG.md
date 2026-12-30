@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.1.1 - 2026-12-30
 
 - Made production builds smaller: a component lists the directives and pipes that its template uses, as `ngc` writes them, so that the bundle does not have the others of an NgModule or of a list in `imports`. If your app compiles templates at run time that use NgModules, set `define: { ngJitMode: 'true' }`.
 - Dropped `async` functions that nothing uses from the bundles of apps with zone.js.
 - Started the first type check of the dev server after the page has loaded, so that `typeCheck` does not slow the page down.
+- Made the dev server faster: it compiles the template of each component once, not twice. The compiler has the option `hmrTemplateCode: false` for this.
+- Made the scoping of component styles a little faster.
 - Used `tsconfig.app.json` for `typeCheck` when `tsconfig.json` has only references. Before, this was an error.
 - Fixed builds with Sass that never ended when the project has another copy of Vite than the plugin.
 - Fixed `Cannot access 'X' before initialization` in the dev server for two files that import each other, such as a component and its NgModule, or a child that injects its parent and a parent with `@ViewChild(Child)`.

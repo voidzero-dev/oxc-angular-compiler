@@ -31,7 +31,6 @@ use std::{fmt::Write as _, ops::Range, sync::LazyLock};
 use memchr::memmem;
 
 use super::replace::replace_all;
-
 use crate::component::{AngularVersion, Prerelease};
 use crate::parser::{depth_limit_reached, depth_limits};
 
