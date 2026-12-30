@@ -1,6 +1,6 @@
-use super::replace::replace_all;
 use lightningcss::stylesheet::{MinifyOptions, ParserOptions, PrinterOptions, StyleSheet};
 
+use super::replace::replace_all;
 use crate::component::AngularVersion;
 use crate::parser::{depth_limit_reached, depth_limits};
 
