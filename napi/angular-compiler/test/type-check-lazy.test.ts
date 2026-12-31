@@ -25,11 +25,11 @@ function run<T>(code: string): T {
   return JSON.parse(stdout)
 }
 
-/** The number of threads, and whether the arena of tsrs is there: on arm64 it is at another place. */
+/** The number of threads, and whether the arena of tsrs is there: on arm64 it has no fixed place. */
 const measure = `
   const { readdirSync, readFileSync } = await import('node:fs')
   const measure = () => {
-    const hasArena = /^(400100000000|1100000000)-/m.test(readFileSync('/proc/self/maps', 'utf8'))
+    const hasArena = /^400100000000-/m.test(readFileSync('/proc/self/maps', 'utf8'))
     return { threads: readdirSync('/proc/self/task').length, hasArena }
   }`
 
@@ -51,7 +51,7 @@ it.runIf(process.platform === 'linux')(
     expect(loaded).toEqual(before)
     expect(created).toEqual(before)
     // Or this would not measure anything.
-    expect(checked.hasArena).toBe(true)
+    expect(checked.hasArena).toBe(process.arch !== 'arm64')
     expect(checked.threads).toBeGreaterThan(before.threads)
   },
 )

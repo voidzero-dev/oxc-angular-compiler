@@ -47,6 +47,10 @@ tsrs_scanner = "=7.1.0"
 tsrs_tsoptions = "=7.1.0"
 tsrs_vfs = "=7.1.0"
 
+# V8 can put its heap in the fixed address range of the compressed pointers, and then tsrs aborts.
+[target.'cfg(all(target_os = "linux", target_arch = "aarch64"))'.dependencies]
+tsrs_core = { version = "=7.1.0", features = ["plain-ptrs"] }
+
 [dev-dependencies]
 mimalloc-safe = { workspace = true }
 oxc_str = { workspace = true }
